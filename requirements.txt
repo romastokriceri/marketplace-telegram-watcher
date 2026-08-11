@@ -1,0 +1,8 @@
+aiosqlite
+httpx
+pytest
+pytest-asyncio
+python-dotenv
+python-telegram-bot
+requests
+respx
