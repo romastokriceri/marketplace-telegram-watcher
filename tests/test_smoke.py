@@ -9,10 +9,11 @@ from telegram import InlineKeyboardMarkup
 
 from base import Item
 from config import Config
-from db import Watch
+from db import Watch, create_watch, delete_watch, get_watches, set_active
 from dedupe import Dedupe
 from ebay_parser import EbayParser
 from scheduler import Scheduler
+from telegram_bot import parse_watch_args
 from telegram_poster import post_item
 from vinted_parser import VintedParser
 
@@ -265,3 +266,47 @@ async def test_scheduler_watch_lifecycle(monkeypatch, tmp_path):
     assert fetched_params == [
         {"keywords": ["omega"], "price_min": 10, "category_ids": "31387"}
     ]
+
+
+def test_telegram_bot_parse_watch_args_for_ebay():
+    parsed = parse_watch_args(
+        [
+            "ebay",
+            "omega",
+            "seamaster",
+            "price_min=100",
+            "price_max=500",
+            "category_ids=31387",
+            "tag=omega",
+        ]
+    )
+
+    assert parsed.platform == "ebay"
+    assert parsed.tag == "omega"
+    assert json.loads(parsed.params_json) == {
+        "price_min": 100.0,
+        "price_max": 500.0,
+        "category_ids": "31387",
+        "keywords": ["omega", "seamaster"],
+    }
+
+
+def test_db_watch_lifecycle(tmp_path):
+    db_path = str(tmp_path / "items.db")
+    watch_id = create_watch(
+        platform="vinted",
+        params_json=json.dumps({"keywords": ["casio"]}),
+        tag="casio",
+        db_path=db_path,
+    )
+
+    watches = get_watches(db_path)
+    assert len(watches) == 1
+    assert watches[0].id == watch_id
+    assert watches[0].active is True
+
+    set_active(watch_id, False, db_path)
+    assert get_watches(db_path)[0].active is False
+
+    delete_watch(watch_id, db_path)
+    assert get_watches(db_path) == []

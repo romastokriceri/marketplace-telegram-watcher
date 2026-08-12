@@ -32,6 +32,26 @@ POLL_JITTER_SECONDS=15
 python scheduler.py
 ```
 
+## Telegram Bot
+
+Run the command interface in a separate process:
+
+```powershell
+.\venv\Scripts\Activate.ps1
+python telegram_bot.py
+```
+
+Commands:
+
+```text
+/watch ebay omega seamaster price_min=100 price_max=500 category_ids=31387 tag=omega
+/watch vinted casio price_min=10 catalog_ids=123 tag=casio
+/watches
+/pause <id>
+/resume <id>
+/delete <id>
+```
+
 ## Test
 
 ```powershell

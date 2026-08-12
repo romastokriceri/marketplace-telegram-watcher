@@ -88,6 +88,19 @@ def get_tags(db_path: str = DEFAULT_DB_PATH) -> list[str]:
     return [str(row["tag"]) for row in rows]
 
 
+def get_watches(db_path: str = DEFAULT_DB_PATH) -> list[Watch]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, platform, url, params_json, tag, active, created_at
+            FROM watches
+            ORDER BY active DESC, id
+            """
+        ).fetchall()
+    return [_watch_from_row(row) for row in rows]
+
+
 async def get_active_watches(db_path: str = DEFAULT_DB_PATH) -> list[Watch]:
     return await asyncio.to_thread(_get_active_watches_sync, db_path)
 
@@ -103,15 +116,16 @@ def _get_active_watches_sync(db_path: str) -> list[Watch]:
             ORDER BY id
             """
         ).fetchall()
-    return [
-        Watch(
-            id=int(row["id"]),
-            platform=str(row["platform"]),
-            url=str(row["url"]),
-            params_json=str(row["params_json"]),
-            tag=str(row["tag"]),
-            active=bool(row["active"]),
-            created_at=str(row["created_at"]),
-        )
-        for row in rows
-    ]
+    return [_watch_from_row(row) for row in rows]
+
+
+def _watch_from_row(row: sqlite3.Row) -> Watch:
+    return Watch(
+        id=int(row["id"]),
+        platform=str(row["platform"]),
+        url=str(row["url"]),
+        params_json=str(row["params_json"]),
+        tag=str(row["tag"]),
+        active=bool(row["active"]),
+        created_at=str(row["created_at"]),
+    )
