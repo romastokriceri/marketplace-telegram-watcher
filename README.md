@@ -2,6 +2,27 @@
 
 Async watcher for eBay and Vinted listings with SQLite dedupe and Telegram posting.
 
+## Podman deploy
+
+On the server:
+
+```sh
+unzip vinted_ebay_autopost_podman.zip
+cd vinted_ebay_autopost
+cp .env.example .env
+vi .env
+chmod +x deploy-podman.sh
+./deploy-podman.sh
+```
+
+Useful commands:
+
+```sh
+podman ps --filter name=vinted-ebay-autopost
+podman logs -f --tail 100 vinted-ebay-autopost
+podman stop vinted-ebay-autopost
+```
+
 ## Install
 
 ```powershell
@@ -19,7 +40,8 @@ EBAY_CLIENT_ID=
 EBAY_CLIENT_SECRET=
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
-DB_PATH=items.db
+DB_PATH=data/watches.db
+DEDUPE_DB_PATH=data/dedupe.db
 EBAY_POLL_SECONDS=300
 VINTED_POLL_SECONDS=300
 POLL_JITTER_SECONDS=15

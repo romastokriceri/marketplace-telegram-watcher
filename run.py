@@ -1,0 +1,62 @@
+"""
+Єдина точка входу vinted_ebay_autopost.
+Запускає: ініціалізацію БД (watches + dedupe), Telegram-бот (polling) і Scheduler — паралельно, один event loop.
+
+Запуск:
+    python run.py
+"""
+import asyncio
+import logging
+import sys
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler("run.log", encoding="utf-8"),
+    ],
+)
+logger = logging.getLogger("run")
+
+from db import init_db
+from dedupe import Dedupe
+from scheduler import Scheduler
+from telegram_bot import run_bot
+from config import load_config
+
+
+async def main() -> None:
+    config = load_config()
+
+    logger.info("Ініціалізація watches DB: %s", config.db_path)
+    init_db(config.db_path)
+
+    dedupe = Dedupe(db_path=config.dedupe_db_path)
+    await dedupe.init_db()
+    logger.info("Dedupe DB готова: %s", config.dedupe_db_path)
+
+    # Scheduler освіжає список watches з цим інтервалом (не плутати з EBAY/VINTED_POLL_SECONDS -
+    # ті стосуються самих запитів до API всередині парсерів, якщо парсер це підтримує).
+    scheduler = Scheduler(config)
+
+    logger.info("Запуск бота + scheduler паралельно...")
+    try:
+        await asyncio.gather(
+            run_bot(),
+            scheduler.run(),
+        )
+    except asyncio.CancelledError:
+        logger.info("Зупинка...")
+        raise
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Зупинено користувачем (Ctrl+C)")

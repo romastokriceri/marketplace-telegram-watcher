@@ -1,13 +1,44 @@
-.env
-*.db
-*.sqlite
-*.sqlite3
-__pycache__/
-.pytest_cache/
+# Virtual environment
 venv/
+env/
 .venv/
+
+# Python cache
+__pycache__/
 *.pyc
 *.pyo
-*.pyd
+
+# Pytest
+.pytest_cache/
+
+# Environment secrets
+.env
 vinted_cookies.txt
-vinted_home.html
+*.cookies
+
+# Database
+*.db
+items.db
+
+# Logs
+*.log
+run.log
+
+# Data directory (runtime state, not source)
+data/
+
+# Build/dist artifacts
+_dist/
+*.zip
+
+# Scraper debug dumps
+*.html
+
+# Deploy configs (local-only, not tracked)
+docker-compose.yml
+podman-compose.yml
+deploy-podman.sh
+
+# IDE
+.vscode/
+.idea/

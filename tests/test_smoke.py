@@ -8,12 +8,12 @@ from httpx import Response
 from telegram import InlineKeyboardMarkup
 
 from base import Item
-from config import Config
+from config import Config, load_config
 from db import Watch, create_watch, delete_watch, get_watches, set_active
 from dedupe import Dedupe
 from ebay_parser import EbayParser
 from scheduler import Scheduler
-from telegram_bot import parse_watch_args
+from telegram_bot import parse_ebay_link, parse_vinted_link
 from telegram_poster import post_item
 from vinted_parser import VintedParser
 
@@ -27,6 +27,24 @@ def make_item(platform: str = "ebay", item_id: str = "1", image_url: str = "http
         currency="USD",
         url="https://item.test/1",
         image_url=image_url,
+    )
+
+
+def make_config(tmp_path) -> Config:
+    return Config(
+        ebay_client_id="client-id",
+        ebay_client_secret="client-secret",
+        telegram_bot_token="token",
+        telegram_chat_id="chat",
+        db_path=str(tmp_path / "watches.db"),
+        dedupe_db_path=str(tmp_path / "dedupe.db"),
+        access_db_path=str(tmp_path / "access.db"),
+        stats_db_path=str(tmp_path / "stats.db"),
+        owner_chat_id=111,
+        owner_client_chat_id=222,
+        ebay_poll_seconds=300,
+        vinted_poll_seconds=300,
+        poll_jitter_seconds=0,
     )
 
 
@@ -245,18 +263,14 @@ async def test_scheduler_watch_lifecycle(monkeypatch, tmp_path):
     monkeypatch.setattr("scheduler.VintedParser", lambda: FakeParser())
     monkeypatch.setattr("scheduler.get_active_watches", fake_get_active_watches)
 
-    scheduler = Scheduler(
-        Config(
-            ebay_client_id="client-id",
-            ebay_client_secret="client-secret",
-            telegram_bot_token="token",
-            telegram_chat_id="chat",
-            db_path=str(tmp_path / "items.db"),
-            ebay_poll_seconds=300,
-            vinted_poll_seconds=300,
-            poll_jitter_seconds=0,
-        )
+    config = make_config(tmp_path)
+    config = Config(
+        **{
+            **config.__dict__,
+            "db_path": str(tmp_path / "items.db"),
+        }
     )
+    scheduler = Scheduler(config)
 
     await scheduler.sync_watches()
     await asyncio.wait_for(fetch_started.wait(), timeout=1)
@@ -268,26 +282,128 @@ async def test_scheduler_watch_lifecycle(monkeypatch, tmp_path):
     ]
 
 
-def test_telegram_bot_parse_watch_args_for_ebay():
-    parsed = parse_watch_args(
-        [
-            "ebay",
-            "omega",
-            "seamaster",
-            "price_min=100",
-            "price_max=500",
-            "category_ids=31387",
-            "tag=omega",
-        ]
+@pytest.mark.asyncio
+async def test_scheduler_dedupe_flow(monkeypatch, tmp_path):
+    new_item = make_item(platform="ebay", item_id="new")
+    old_item = make_item(platform="ebay", item_id="old")
+
+    class FakeParser:
+        async def fetch(self, **params):
+            return [new_item, old_item]
+
+    class FakeDedupe:
+        async def init_db(self):
+            pass
+
+        async def is_new(self, item):
+            return item.item_id == "new"
+
+        mark_posted = AsyncMock()
+
+    post_item_mock = AsyncMock(return_value=True)
+
+    monkeypatch.setattr("scheduler.EbayParser", lambda app_id, app_secret: FakeParser())
+    monkeypatch.setattr("scheduler.VintedParser", lambda: FakeParser())
+    monkeypatch.setattr("scheduler.post_item", post_item_mock)
+
+    scheduler = Scheduler(make_config(tmp_path))
+    scheduler.dedupe = FakeDedupe()
+    watch = Watch(
+        id=1,
+        platform="ebay",
+        url="https://www.ebay.de/sch/i.html?_nkw=omega",
+        params_json=json.dumps({"keywords": ["omega"]}),
+        tag="omega",
+        active=True,
+        created_at="2026-08-12 00:00:00",
     )
 
-    assert parsed.platform == "ebay"
-    assert parsed.tag == "omega"
-    assert json.loads(parsed.params_json) == {
+    await scheduler._run_watch(watch)
+
+    post_item_mock.assert_awaited_once_with(new_item, "token", "chat")
+    scheduler.dedupe.mark_posted.assert_awaited_once_with(new_item)
+
+
+def test_config_env_names(monkeypatch):
+    expected = {
+        "EBAY_CLIENT_ID",
+        "EBAY_CLIENT_SECRET",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "DB_PATH",
+        "DEDUPE_DB_PATH",
+        "ACCESS_DB_PATH",
+        "STATS_DB_PATH",
+        "OWNER_CHAT_ID",
+        "OWNER_CLIENT_CHAT_ID",
+        "EBAY_POLL_SECONDS",
+        "VINTED_POLL_SECONDS",
+        "POLL_JITTER_SECONDS",
+    }
+    env_example_keys = {
+        line.split("=", 1)[0]
+        for line in open(".env.example", encoding="utf-8")
+        if line.strip() and not line.startswith("#")
+    }
+
+    for key in expected:
+        monkeypatch.setenv(key, {
+            "EBAY_CLIENT_ID": "client-id",
+            "EBAY_CLIENT_SECRET": "client-secret",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_CHAT_ID": "chat",
+            "DB_PATH": "data/watches.db",
+            "DEDUPE_DB_PATH": "data/dedupe.db",
+            "ACCESS_DB_PATH": "data/access.db",
+            "STATS_DB_PATH": "data/stats.db",
+            "OWNER_CHAT_ID": "111",
+            "OWNER_CLIENT_CHAT_ID": "222",
+            "EBAY_POLL_SECONDS": "11",
+            "VINTED_POLL_SECONDS": "22",
+            "POLL_JITTER_SECONDS": "3",
+        }[key])
+
+    config = load_config()
+
+    assert env_example_keys == expected
+    assert config.ebay_client_id == "client-id"
+    assert config.ebay_client_secret == "client-secret"
+    assert config.telegram_bot_token == "token"
+    assert config.telegram_chat_id == "chat"
+    assert config.db_path == "data/watches.db"
+    assert config.dedupe_db_path == "data/dedupe.db"
+    assert config.access_db_path == "data/access.db"
+    assert config.stats_db_path == "data/stats.db"
+    assert config.owner_chat_id == 111
+    assert config.owner_client_chat_id == 222
+    assert config.ebay_poll_seconds == 11
+    assert config.vinted_poll_seconds == 22
+    assert config.poll_jitter_seconds == 3
+
+
+def test_link_parsing_roundtrip():
+    vinted_url = (
+        "https://www.vinted.de/catalog?"
+        "search_text=casio+watch&price_from=10&price_to=50&catalog[]=123&catalog[]=456"
+    )
+    ebay_url = (
+        "https://www.ebay.de/sch/i.html?"
+        "_nkw=omega+seamaster&_udlo=100&_udhi=500&_sacat=31387"
+    )
+
+    assert parse_vinted_link(vinted_url) == {
+        "domain": "de",
+        "keywords": ["casio", "watch"],
+        "price_min": 10.0,
+        "price_max": 50.0,
+        "catalog_ids": "123,456",
+    }
+    assert parse_ebay_link(ebay_url) == {
+        "marketplace": "de",
+        "keywords": ["omega", "seamaster"],
         "price_min": 100.0,
         "price_max": 500.0,
         "category_ids": "31387",
-        "keywords": ["omega", "seamaster"],
     }
 
 
@@ -296,6 +412,7 @@ def test_db_watch_lifecycle(tmp_path):
     watch_id = create_watch(
         platform="vinted",
         params_json=json.dumps({"keywords": ["casio"]}),
+        owner_chat_id=123,
         tag="casio",
         db_path=db_path,
     )
