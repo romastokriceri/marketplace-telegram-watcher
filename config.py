@@ -7,14 +7,17 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-def _int_or_none(value: str) -> int | None:
-    value = value.strip()
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
+def _optional_int(raw: str) -> int | None:
+    raw = raw.strip()
+    return int(raw) if raw else None
+
+
+def _bool_env(raw: str) -> bool:
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_model_list(raw: str) -> list[str]:
+    return [m.strip() for m in raw.split(",") if m.strip()]
 
 
 @dataclass(frozen=True)
@@ -23,31 +26,94 @@ class Config:
     ebay_client_secret: str
     telegram_bot_token: str
     telegram_chat_id: str
+    telegram_chat_id_filtered: str
     db_path: str
-    dedupe_db_path: str
     access_db_path: str
     stats_db_path: str
+    dedupe_db_path: str
     owner_chat_id: int | None
     owner_client_chat_id: int | None
+    # eBay OAuth (3-legged, per-user) — окремо від client_credentials App-токена
+    ebay_ru_name: str          # RuName з кабінету розробника eBay (redirect_uri)
+    ebay_oauth_scope: str
+    ebay_environment: str      # "production" або "sandbox"
+    oauth_state_secret: str    # ключ для підпису state-параметра (HMAC)
+    oauth_callback_port: int
+    oauth_callback_base_url: str  # публічний https-URL вашого callback-сервера
+    accounts_db_path: str
+    accounts_encryption_key: str  # Fernet-ключ для шифрування токенів у БД
+    snipes_db_path: str
+    snipe_default_fire_offset_ms: int  # за скільки мс до кінця лоту стріляти
+    ebay_daily_budget: int
     ebay_poll_seconds: int
     vinted_poll_seconds: int
+    kleinanzeigen_poll_seconds: int
     poll_jitter_seconds: int
+    ai_filter_enabled: bool
+    openrouter_api_key: str
+    openrouter_model: str      # DEPRECATED: більше не читається AiFilter'ом
+                                # напряму, лишено для сумісності зі старими
+                                # .env/тестами. Список моделей і ротація —
+                                # через openrouter_models / OPENROUTER_MODELS.
+    openrouter_models: list[str]  # OPENROUTER_MODELS з .env, через кому.
+                                   # Порожній список -> AiFilter бере свій
+                                   # вбудований DEFAULT_MODELS (актуальні
+                                   # безкоштовні vision-моделі OpenRouter).
+    ai_filter_prefs_db_path: str  # per-owner_chat_id on/off перемикач
+                                   # (/ai_filter on|off), незалежний від
+                                   # глобального AI_FILTER_ENABLED — той
+                                   # лишається головним рубильником.
+    day_start_hour: int
+    night_start_hour: int
+    day_target_rpm: float  # DEPRECATED: більше не читається scheduler'ом,
+                            # лишено для сумісності зі старими .env/тестами.
+                            # Ліміт eBay тепер керується через ebay_daily_budget.
+    timezone: str
+    group_topics_db_path: str
 
 
 def load_config() -> Config:
-    telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
     return Config(
-        ebay_client_id=os.getenv("EBAY_CLIENT_ID") or os.getenv("EBAY_APP_ID", ""),
+        ebay_client_id=os.getenv("EBAY_CLIENT_ID", ""),
         ebay_client_secret=os.getenv("EBAY_CLIENT_SECRET", ""),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
-        telegram_chat_id=telegram_chat_id,
-        db_path=os.getenv("DB_PATH") or os.getenv("VINTED_EBAY_AUTOPOST_DB", "data/watches.db"),
-        dedupe_db_path=os.getenv("DEDUPE_DB_PATH", "data/dedupe.db"),
+        telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
+        telegram_chat_id_filtered=os.getenv("TELEGRAM_CHAT_ID_FILTERED", ""),
+        db_path=os.getenv("DB_PATH", "data/items.db"),
         access_db_path=os.getenv("ACCESS_DB_PATH", "data/access.db"),
         stats_db_path=os.getenv("STATS_DB_PATH", "data/stats.db"),
-        owner_chat_id=_int_or_none(os.getenv("OWNER_CHAT_ID", "")) or _int_or_none(telegram_chat_id),
-        owner_client_chat_id=_int_or_none(os.getenv("OWNER_CLIENT_CHAT_ID", "")),
+        dedupe_db_path=os.getenv("DEDUPE_DB_PATH", "data/dedupe.db"),
+        owner_chat_id=_optional_int(os.getenv("OWNER_CHAT_ID", "")),
+        owner_client_chat_id=_optional_int(os.getenv("OWNER_CLIENT_CHAT_ID", "")),
+        ebay_ru_name=os.getenv("EBAY_RU_NAME", ""),
+        ebay_oauth_scope=os.getenv(
+            "EBAY_OAUTH_SCOPE",
+            "https://api.ebay.com/oauth/api_scope "
+            "https://api.ebay.com/oauth/api_scope/buy.order",
+        ),
+        ebay_environment=os.getenv("EBAY_ENVIRONMENT", "production"),
+        oauth_state_secret=os.getenv("OAUTH_STATE_SECRET", ""),
+        oauth_callback_port=int(os.getenv("OAUTH_CALLBACK_PORT", "8443")),
+        oauth_callback_base_url=os.getenv("OAUTH_CALLBACK_BASE_URL", ""),
+        accounts_db_path=os.getenv("ACCOUNTS_DB_PATH", "data/accounts.db"),
+        accounts_encryption_key=os.getenv("ACCOUNTS_ENCRYPTION_KEY", ""),
+        snipes_db_path=os.getenv("SNIPES_DB_PATH", "data/snipes.db"),
+        snipe_default_fire_offset_ms=int(os.getenv("SNIPE_DEFAULT_FIRE_OFFSET_MS", "3000")),
+        ebay_daily_budget=int(os.getenv("EBAY_DAILY_BUDGET", "4800")),
         ebay_poll_seconds=int(os.getenv("EBAY_POLL_SECONDS", "300")),
-        vinted_poll_seconds=int(os.getenv("VINTED_POLL_SECONDS", "300")),
-        poll_jitter_seconds=int(os.getenv("POLL_JITTER_SECONDS", "15")),
+        vinted_poll_seconds=int(os.getenv("VINTED_POLL_SECONDS", "5")),
+        kleinanzeigen_poll_seconds=int(os.getenv("KLEINANZEIGEN_POLL_SECONDS", "60")),
+        poll_jitter_seconds=int(os.getenv("POLL_JITTER_SECONDS", "2")),
+        ai_filter_enabled=_bool_env(os.getenv("AI_FILTER_ENABLED", "0")),
+        openrouter_api_key=os.getenv("OPENROUTER_API_KEY", ""),
+        openrouter_model=os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
+        openrouter_models=_parse_model_list(os.getenv("OPENROUTER_MODELS", "")),
+        ai_filter_prefs_db_path=os.getenv(
+            "AI_FILTER_PREFS_DB_PATH", "data/ai_filter_prefs.db"
+        ),
+        day_start_hour=int(os.getenv("DAY_START_HOUR", "8")),
+        night_start_hour=int(os.getenv("NIGHT_START_HOUR", "22")),
+        day_target_rpm=float(os.getenv("DAY_TARGET_RPM", "2.5")),
+        timezone=os.getenv("TIMEZONE", "Europe/Berlin"),
+        group_topics_db_path=os.getenv("GROUP_TOPICS_DB_PATH", "data/group_topics.db"),
     )

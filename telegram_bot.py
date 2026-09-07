@@ -1,8 +1,10 @@
 import asyncio
+import html
 import json
 import logging
 import re
 import sqlite3
+import group_topics
 from urllib.parse import parse_qs, urlparse
 
 from telegram import (
@@ -21,8 +23,21 @@ from telegram.ext import (
 )
 
 import access
+import ai_filter_prefs
+import accounts_db
+import vinted_extractors
 from config import Config, load_config
-from db import Watch, clone_watches, create_watch, delete_watch, get_tags, get_watches, set_active
+from db import (
+    Watch,
+    clone_watches,
+    create_watch,
+    delete_watch,
+    get_tags,
+    get_watches,
+    set_active,
+    set_require_pets_allowed,
+)
+from ebay_oauth import build_authorize_url
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +69,7 @@ EBAY_HOST_TO_MARKET = {
 
 MENU_NEW_SEARCH = "🔎 Новий пошук"
 MENU_MY_WATCHES = "📋 Мої підписки"
+MENU_ACCOUNTS = "🔐 Мої акаунти"
 MENU_ADMIN = "👥 Користувачі"
 
 ADMIN_ROLES = ("owner", "owner_client")
@@ -64,13 +80,13 @@ ADMIN_ROLES = ("owner", "owner_client")
 
 
 def main_menu_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
-    rows = [[MENU_NEW_SEARCH, MENU_MY_WATCHES]]
+    rows = [[MENU_NEW_SEARCH, MENU_MY_WATCHES], [MENU_ACCOUNTS]]
     if is_admin:
         rows.append([MENU_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-# ---------- access gate ----------
+# ---------- users ----------
 
 async def _get_active_user(chat_id: int, config: Config) -> access.AccessUser | None:
     user = access.get_user(chat_id, config.access_db_path)
@@ -79,16 +95,76 @@ async def _get_active_user(chat_id: int, config: Config) -> access.AccessUser | 
     return user
 
 
-async def _require_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> access.AccessUser | None:
-    config: Config = context.application.bot_data["config"]
-    chat_id = update.effective_chat.id
-    user = await _get_active_user(chat_id, config)
+async def _get_or_create_active_user(
+    chat_id: int, username: str, config: Config
+) -> access.AccessUser | None:
+    """Як _get_active_user, але для щойно побаченого chat_id одразу
+    відкриває доступ (без коду запрошення). Якщо користувач вже існує
+    і його явно деактивував адмін — доступ НЕ повертається автоматично."""
+    user = access.get_user(chat_id, config.access_db_path)
     if user is None:
-        await update.effective_message.reply_text(
-            "🔒 Немає доступу. Попроси код запрошення у власника бота."
+        access.add_user(
+            chat_id=chat_id,
+            username=username,
+            role="user",
+            invited_by=None,
+            db_path=config.access_db_path,
         )
+        return access.get_user(chat_id, config.access_db_path)
+    if not user.active:
         return None
     return user
+
+
+def _telegram_username(update: Update) -> str:
+    effective_user = update.effective_user
+    if effective_user is None:
+        return ""
+    return effective_user.username or effective_user.first_name or ""
+
+
+async def _require_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> access.AccessUser | None:
+    """Перевіряє доступ і сама надсилає повідомлення про відмову, якщо доступу нема.
+    Для повністю нового chat_id доступ відкривається автоматично."""
+    config: Config = context.application.bot_data["config"]
+    chat_id = update.effective_chat.id
+    username = _telegram_username(update)
+    user = await _get_or_create_active_user(chat_id, username, config)
+    if user is None:
+        await update.effective_message.reply_text("🔒 Доступ призупинено адміністратором.")
+        return None
+    return user
+
+
+async def _notify_admins_about_first_link(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    platform: str,
+    link: str,
+) -> None:
+    config: Config = context.application.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not access.mark_first_link_notified(chat_id, config.access_db_path):
+        return
+
+    username = _telegram_username(update)
+    display = f"@{username}" if username else str(chat_id)
+    admins = [
+        user.chat_id
+        for user in access.list_users(config.access_db_path)
+        if user.active and user.role in ADMIN_ROLES and user.chat_id != chat_id
+    ]
+    text = (
+        "Новий користувач почав користуватись ботом:\n"
+        f"{html.escape(display)} · id:{chat_id}\n"
+        f"Платформа: {html.escape(platform)}\n"
+        f"Посилання: {html.escape(link)}"
+    )
+    for admin_chat_id in sorted(set(admins)):
+        try:
+            await context.bot.send_message(chat_id=admin_chat_id, text=text)
+        except Exception:
+            logger.exception("Could not notify admin %s about new user %s", admin_chat_id, chat_id)
 
 
 # ---------- парсинг лінків ----------
@@ -154,6 +230,11 @@ def parse_ebay_link(url: str) -> dict:
 def parse_kleinanzeigen_link(url: str) -> dict:
     """Kleinanzeigen кодує ціну і ключове слово в шляху, не в query:
     /s-<keyword>/preis:<min>:<max>/k0
+
+    Використовується лише для показу короткого підсумку (ключові слова,
+    ціна) користувачу. Реальний запит до Kleinanzeigen робиться по
+    ПОВНОМУ оригінальному посиланню (watch.url) — з усіма фільтрами
+    (район, кімнати, площа тощо), які цей парсер не розбирає.
     """
     parsed = urlparse(url)
     path = parsed.path
@@ -195,9 +276,13 @@ PLATFORM_ICONS = {"vinted": "🛍", "ebay": "🅴", "kleinanzeigen": "📦"}
 def watch_summary_text(platform: str, params: dict) -> str:
     icon = PLATFORM_ICONS.get(platform, "🔎")
     keywords = " ".join(params.get("keywords", []))
+    if platform == "kleinanzeigen":
+        keyword_line = keywords or "(враховано весь фільтр з посилання)"
+    else:
+        keyword_line = keywords or "—"
     return (
         f"{icon} <b>{platform.capitalize()}</b>\n"
-        f"🔑 Ключові слова: {keywords or '—'}\n"
+        f"🔑 Ключові слова: {keyword_line}\n"
         f"💶 Ціна: {_price_range_str(params)}"
     )
 
@@ -205,12 +290,13 @@ def watch_summary_text(platform: str, params: dict) -> str:
 def format_watch_line(watch: Watch) -> str:
     icon = PLATFORM_ICONS.get(watch.platform, "🔎")
     status = "▶️" if watch.active else "⏸"
+    pets_mark = " 🐾" if watch.platform == "kleinanzeigen" and watch.require_pets_allowed else ""
     try:
         params = json.loads(watch.params_json)
     except json.JSONDecodeError:
         params = {}
     keywords = " ".join(params.get("keywords", []))
-    return f"{status} {icon} {keywords} · {_price_range_str(params)}"
+    return f"{status} {icon} {keywords} · {_price_range_str(params)}{pets_mark}"
 
 
 def watch_action_keyboard(watch_id: int, active: bool) -> InlineKeyboardMarkup:
@@ -279,6 +365,25 @@ def user_row_keyboard(u: access.AccessUser) -> InlineKeyboardMarkup:
     )
 
 
+def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup:
+    """Меню 'Мої акаунти': кожен користувач підключає СВІЙ eBay-акаунт
+    через OAuth (авторизація на сайті eBay, бот не бачить пароль).
+    Vinted поки не показуємо тут — для нього немає офіційного OAuth."""
+    rows = []
+    ebay_linked = accounts_db.has_account(chat_id, "ebay", config.accounts_db_path)
+    if ebay_linked:
+        rows.append(
+            [InlineKeyboardButton("✅ eBay підключено", callback_data="account:noop")]
+        )
+        rows.append(
+            [InlineKeyboardButton("🗑 Відключити eBay", callback_data="account:unlink:ebay")]
+        )
+    else:
+        auth_url = build_authorize_url(chat_id, config)
+        rows.append([InlineKeyboardButton("➕ Підключити eBay", url=auth_url)])
+    return InlineKeyboardMarkup(rows)
+
+
 # ---------- /start і access ----------
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -289,38 +394,51 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     context.user_data["awaiting"] = None
     context.user_data.pop("pending_watch", None)
 
-    user = await _get_active_user(chat_id, config)
-    if user is not None:
+    existing = access.get_user(chat_id, config.access_db_path)
+    code = context.args[0] if context.args else None
+
+    if existing is not None:
+        if not existing.active:
+            await update.effective_message.reply_text("🔒 Доступ призупинено адміністратором.")
+            return
         await update.effective_message.reply_text(
             "З поверненням! Обери дію знизу 👇",
-            reply_markup=main_menu_keyboard(user.role in ADMIN_ROLES),
+            reply_markup=main_menu_keyboard(existing.role in ADMIN_ROLES),
         )
         return
 
-    code = context.args[0] if context.args else None
-    if not code:
+    if code:
+        invite = access.get_invite(code, config.access_db_path)
+        if invite is None:
+            await update.effective_message.reply_text("Код невалідний або відкликаний.")
+            return
+
+        access.add_user(
+            chat_id=chat_id,
+            username=username,
+            role="user",
+            invited_by=invite["created_by"],
+            db_path=config.access_db_path,
+        )
+        cloned = clone_watches(invite["source_chat_id"], chat_id, config.db_path)
+
         await update.effective_message.reply_text(
-            "🔒 Немає доступу. Попроси код запрошення у власника бота\n"
-            "(4-значний код або посилання з кодом)."
+            f"✅ Доступ надано! Склоновано {cloned} підписок.\n\nОбери дію знизу 👇",
+            reply_markup=main_menu_keyboard(False),
         )
         return
 
-    invite = access.get_invite(code, config.access_db_path)
-    if invite is None:
-        await update.effective_message.reply_text("Код невалідний або відкликаний.")
-        return
-
+    # немає коду запрошення — новий користувач все одно отримує доступ одразу,
+    # просто без клонованих підписок
     access.add_user(
         chat_id=chat_id,
         username=username,
         role="user",
-        invited_by=invite["created_by"],
+        invited_by=None,
         db_path=config.access_db_path,
     )
-    cloned = clone_watches(invite["source_chat_id"], chat_id, config.db_path)
-
     await update.effective_message.reply_text(
-        f"✅ Доступ надано! Склоновано {cloned} підписок.\n\nОбери дію знизу 👇",
+        "Привіт! Доступ відкрито.\n\nОбери дію знизу 👇",
         reply_markup=main_menu_keyboard(False),
     )
 
@@ -336,11 +454,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if text == MENU_NEW_SEARCH:
         context.user_data["awaiting"] = "link"
-        await update.effective_message.reply_text("Встав посилання на пошук Vinted або eBay.")
+        await update.effective_message.reply_text("Встав посилання на пошук Vinted, eBay або Kleinanzeigen.")
         return
 
     if text == MENU_MY_WATCHES:
         await show_my_watches(update, context, user)
+        return
+
+    if text == MENU_ACCOUNTS:
+        await show_accounts_menu(update, context, user)
         return
 
     if text == MENU_ADMIN:
@@ -379,6 +501,14 @@ async def _handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
 
     context.user_data["pending_watch"] = {"platform": platform, "params": params, "url": text}
     context.user_data["awaiting"] = None
+
+    if platform == "kleinanzeigen":
+        # повне посилання (з усіма фільтрами користувача — район, кімнати,
+        # площа тощо) вже збережене в url і буде використане напряму
+        # планувальником; keywords тут потрібні лише для підсумку і НЕ
+        # блокують створення watch, якщо їх не вдалось розпізнати
+        await _show_summary_and_ask_tag(update, context)
+        return
 
     if not params.get("keywords"):
         if platform == "ebay":
@@ -564,6 +694,44 @@ async def tag_pauseall_callback(update: Update, context: ContextTypes.DEFAULT_TY
     await query.edit_message_text(f"⏸ Призупинено {len(matched)} підписок у тегу «{tag}».")
 
 
+# ---------- мої акаунти (OAuth) ----------
+
+async def show_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, user: access.AccessUser) -> None:
+    config: Config = context.application.bot_data["config"]
+    await update.effective_message.reply_text(
+        "🔐 <b>Мої акаунти</b>\n\n"
+        "Підключіть свій eBay-акаунт, щоб покупки йшли від вашого імені, "
+        "а не через акаунт власника бота. Бот ніколи не бачить ваш пароль — "
+        "авторизація відбувається напряму на сайті eBay.",
+        parse_mode="HTML",
+        reply_markup=accounts_menu_keyboard(user.chat_id, config),
+    )
+
+
+async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    config: Config = context.application.bot_data["config"]
+    chat_id = update.effective_chat.id
+
+    user = await _get_active_user(chat_id, config)
+    if user is None:
+        await query.edit_message_text("🔒 Немає доступу.")
+        return
+
+    data = query.data or ""
+    if data == "account:noop":
+        return
+
+    if data == "account:unlink:ebay":
+        accounts_db.delete_account(chat_id, "ebay", config.accounts_db_path)
+        await query.edit_message_text(
+            "🗑 eBay-акаунт відключено.",
+            reply_markup=accounts_menu_keyboard(chat_id, config),
+        )
+        return
+
+
 # ---------- адмінка: користувачі ----------
 
 async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -705,6 +873,69 @@ async def pause_tag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await update.effective_message.reply_text(f"Призупинено {len(matched)} watch(es) у тегу «{tag}».")
 
 
+async def approve_extractor_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.application.bot_data["config"]
+    caller = update.effective_user.id if update.effective_user else None
+    caller_access = access.get_user(caller, config.access_db_path) if caller else None
+    if caller_access is None or caller_access.role not in ADMIN_ROLES:
+        await update.effective_message.reply_text(
+            "Ця команда доступна лише адмінам."
+        )
+        return
+
+    if len(context.args) != 1:
+        await update.effective_message.reply_text("Format: /approve_extractor <id>")
+        return
+
+    pending = vinted_extractors.approve_pending_extractor(context.args[0])
+    if pending is None:
+        await update.effective_message.reply_text(
+            "Pending extractor was not found or was already applied."
+        )
+        return
+
+    await update.effective_message.reply_text(
+        "Extractor updated\n"
+        f"Field: {pending.field}\n"
+        f"Old path: {pending.old_path or '-'}\n"
+        f"New path: {pending.new_path}"
+    )
+
+
+async def ai_filter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Особистий перемикач AI-фільтра релевантності — на відміну від
+    /require_pets, діє одразу на ВСІ watches цього owner_chat_id, а не на
+    один конкретний watch. За замовчуванням увімкнений; вимикає й вмикає
+    сам юзер собі, без admin-обмежень (як /require_pets)."""
+    user = await _require_access(update, context)
+    if user is None:
+        return
+
+    config: Config = context.application.bot_data["config"]
+
+    if not context.args:
+        state = ai_filter_prefs.is_enabled(user.chat_id, config.ai_filter_prefs_db_path)
+        status = "увімкнений ✅" if state else "вимкнений"
+        await update.effective_message.reply_text(
+            f"AI-фільтр релевантності (для всіх твоїх watches): {status}\n"
+            "Змінити: /ai_filter on або /ai_filter off"
+        )
+        return
+
+    arg = context.args[0].strip().lower()
+    if arg not in {"on", "off"}:
+        await update.effective_message.reply_text("Формат: /ai_filter [on|off]")
+        return
+
+    ai_filter_prefs.set_enabled(
+        user.chat_id, arg == "on", config.ai_filter_prefs_db_path
+    )
+    status = "увімкнено ✅" if arg == "on" else "вимкнено"
+    await update.effective_message.reply_text(
+        f"AI-фільтр релевантності: {status} (для всіх твоїх watches)"
+    )
+
+
 async def remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = await _require_access(update, context)
     if user is None:
@@ -744,16 +975,105 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.effective_message.reply_text(f"📊 Сьогодні знайдено: {today}\nВсього за весь час: {total}")
 
 
+async def whoami_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    username = _telegram_username(update)
+    text = f"Твій chat_id: <code>{chat_id}</code>"
+    if username:
+        text += f"\nUsername: @{username}"
+    await update.effective_message.reply_text(text, parse_mode="HTML")
+
+async def register_topic_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Викликати ВСЕРЕДИНІ потрібної теми супергрупи:
+    /register_topic <vinted|ebay|kleinanzeigen|ai_rejected|system> <owner_chat_id>
+    owner_chat_id береться через /whoami тієї людини, чий фід сюди прив'язуємо."""
+    config: Config = context.application.bot_data["config"]
+    caller = update.effective_user.id
+    caller_access = access.get_user(caller, config.access_db_path)
+    if caller_access is None or caller_access.role not in ADMIN_ROLES:
+        return  # тихо ігноруємо в групі — не палимо адмінські команди стороннім
+
+    if len(context.args) != 2 or context.args[0] not in group_topics.TOPIC_KEYS:
+        await update.effective_message.reply_text(
+            f"Формат: /register_topic <{'|'.join(group_topics.TOPIC_KEYS)}> <owner_chat_id>"
+        )
+        return
+
+    topic_key, owner_arg = context.args
+    thread_id = update.effective_message.message_thread_id
+    if thread_id is None:
+        await update.effective_message.reply_text("Цю команду треба писати ВСЕРЕДИНІ конкретної теми, не в General.")
+        return
+
+    group_topics.set_topic(
+        owner_chat_id=int(owner_arg),
+        topic_key=topic_key,
+        group_chat_id=update.effective_chat.id,
+        message_thread_id=thread_id,
+        db_path=config.group_topics_db_path,
+    )
+    await update.effective_message.reply_text(f"✅ Тема «{topic_key}» прив'язана до owner {owner_arg}.")
+
+
+async def require_pets_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Персональний перемикач: постити з Kleinanzeigen лише оголошення,
+    де в описі згадано, що господар не проти домашніх тварин.
+    Впливає ТІЛЬКИ на watch того, хто викликав команду, — не на клієнтів,
+    навіть якщо вони склонували собі той самий watch за інвайтом."""
+    user = await _require_access(update, context)
+    if user is None:
+        return
+    watch_id = _watch_id_from_args(context.args)
+    if watch_id is None:
+        await update.effective_message.reply_text("Формат: /require_pets <id>")
+        return
+
+    config: Config = context.application.bot_data["config"]
+    own_watches = {w.id: w for w in get_watches(config.db_path, owner_chat_id=user.chat_id)}
+    watch = own_watches.get(watch_id)
+    if watch is None:
+        await update.effective_message.reply_text("Не знайдено серед твоїх підписок.")
+        return
+    if watch.platform != "kleinanzeigen":
+        await update.effective_message.reply_text("Цей фільтр працює тільки для Kleinanzeigen.")
+        return
+
+    new_value = not watch.require_pets_allowed
+    set_require_pets_allowed(watch_id, new_value, config.db_path)
+    state = (
+        "увімкнено ✅ (постить лише оголошення, де тварини дозволені)"
+        if new_value
+        else "вимкнено"
+    )
+    await update.effective_message.reply_text(f"Фільтр тварин для watch #{watch_id}: {state}")
+
+
+#--------тимчасовий блок ----------
+async def debug_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.info(
+        "DEBUG update: chat_id=%s chat_type=%s user_id=%s thread_id=%s text=%r",
+        update.effective_chat.id if update.effective_chat else None,
+        update.effective_chat.type if update.effective_chat else None,
+        update.effective_user.id if update.effective_user else None,
+        update.effective_message.message_thread_id if update.effective_message else None,
+        update.effective_message.text if update.effective_message else None,
+    )
+    
 # ---------- застосунок ----------
 
 def build_application(config: Config) -> Application:
     application = Application.builder().token(config.telegram_bot_token).build()
     application.bot_data["config"] = config
 
+    accounts_db.init_db(config.accounts_db_path)
+    ai_filter_prefs.init_db(config.ai_filter_prefs_db_path)
+
     # сідимо owner / owner_client з .env при кожному старті
     access.ensure_seed_user(config.owner_chat_id, "owner", "owner", config.access_db_path)
     access.ensure_seed_user(config.owner_client_chat_id, "owner_client", "owner_client", config.access_db_path)
-
+    
+    
+    application.add_handler(MessageHandler(filters.ALL, debug_any_update), group=-1)
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
     application.add_handler(CommandHandler("list", list_command))
@@ -762,10 +1082,16 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("pause_tag", pause_tag_command))
     application.add_handler(CommandHandler("remove", remove_command))
     application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("whoami", whoami_command))
+    application.add_handler(CommandHandler("require_pets", require_pets_command))
+    application.add_handler(CommandHandler("ai_filter", ai_filter_command))
+    application.add_handler(CommandHandler("register_topic", register_topic_command))
+    application.add_handler(CommandHandler("approve_extractor", approve_extractor_command))
 
     application.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^newwatch:"))
     application.add_handler(CallbackQueryHandler(tag_pauseall_callback, pattern=r"^tag:pauseall:"))
     application.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^admin:"))
+    application.add_handler(CallbackQueryHandler(account_callback, pattern=r"^account:"))
     application.add_handler(CallbackQueryHandler(watch_action_callback, pattern=r"^watch:"))
 
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))

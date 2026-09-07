@@ -21,10 +21,13 @@ logging.basicConfig(
         logging.FileHandler("run.log", encoding="utf-8"),
     ],
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("run")
 
 from db import init_db
 from dedupe import Dedupe
+from nightly_extractors import start_nightly_extractor_scheduler
 from scheduler import Scheduler
 from telegram_bot import run_bot
 from config import load_config
@@ -43,6 +46,7 @@ async def main() -> None:
     # Scheduler освіжає список watches з цим інтервалом (не плутати з EBAY/VINTED_POLL_SECONDS -
     # ті стосуються самих запитів до API всередині парсерів, якщо парсер це підтримує).
     scheduler = Scheduler(config)
+    extractor_scheduler = start_nightly_extractor_scheduler(config)
 
     logger.info("Запуск бота + scheduler паралельно...")
     try:
@@ -53,6 +57,8 @@ async def main() -> None:
     except asyncio.CancelledError:
         logger.info("Зупинка...")
         raise
+    finally:
+        extractor_scheduler.shutdown(wait=False)
 
 
 if __name__ == "__main__":

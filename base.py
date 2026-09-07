@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import List
+from dataclasses import dataclass, field
+from typing import List, Optional
 
 
 @dataclass
@@ -12,6 +12,8 @@ class Item:
     currency: str
     url: str
     image_url: str
+    is_apartment: Optional[bool] = None
+    pets_allowed: Optional[str] = None
 
 
 class Parser(ABC):

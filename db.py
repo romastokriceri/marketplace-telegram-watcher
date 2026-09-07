@@ -2,7 +2,6 @@ import asyncio
 import sqlite3
 from dataclasses import dataclass
 
-
 DEFAULT_DB_PATH = "items.db"
 
 
@@ -15,7 +14,8 @@ class Watch:
     tag: str
     active: bool
     created_at: str
-    owner_chat_id: int | None = None
+    owner_chat_id: int
+    require_pets_allowed: bool = False
 
 
 def _connect(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
@@ -35,16 +35,27 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
                 params_json TEXT NOT NULL,
                 tag TEXT NOT NULL DEFAULT '',
                 active INTEGER NOT NULL DEFAULT 1,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                owner_chat_id INTEGER
+                owner_chat_id INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
-        # Міграція для БД створених до появи owner_chat_id
+        # Міграція: multi-user підтримка (owner_chat_id)
         try:
-            conn.execute("ALTER TABLE watches ADD COLUMN owner_chat_id INTEGER")
+            conn.execute(
+                "ALTER TABLE watches ADD COLUMN owner_chat_id INTEGER NOT NULL DEFAULT 0"
+            )
         except sqlite3.OperationalError:
-            pass  # колонка вже є
+            pass
+
+        # Міграція: персональний фільтр "дозволено з тваринами" (Kleinanzeigen)
+        try:
+            conn.execute(
+                "ALTER TABLE watches ADD COLUMN require_pets_allowed INTEGER NOT NULL DEFAULT 0"
+            )
+        except sqlite3.OperationalError:
+            pass
+
         conn.commit()
 
 
@@ -55,16 +66,25 @@ def create_watch(
     tag: str = "",
     url: str = "",
     active: bool = True,
+    require_pets_allowed: bool = False,
     db_path: str = DEFAULT_DB_PATH,
 ) -> int:
     init_db(db_path)
     with _connect(db_path) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO watches (platform, url, params_json, tag, active, owner_chat_id)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO watches (platform, url, params_json, tag, active, owner_chat_id, require_pets_allowed)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (platform, url, params_json, tag, int(active), owner_chat_id),
+            (
+                platform,
+                url,
+                params_json,
+                tag,
+                int(active),
+                owner_chat_id,
+                int(require_pets_allowed),
+            ),
         )
         conn.commit()
         return int(cursor.lastrowid)
@@ -80,6 +100,18 @@ def set_active(watch_id: int, active: bool, db_path: str = DEFAULT_DB_PATH) -> N
         conn.commit()
 
 
+def set_require_pets_allowed(
+    watch_id: int, value: bool, db_path: str = DEFAULT_DB_PATH
+) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE watches SET require_pets_allowed = ? WHERE id = ?",
+            (int(value), watch_id),
+        )
+        conn.commit()
+
+
 def delete_watch(watch_id: int, db_path: str = DEFAULT_DB_PATH) -> None:
     init_db(db_path)
     with _connect(db_path) as conn:
@@ -87,38 +119,55 @@ def delete_watch(watch_id: int, db_path: str = DEFAULT_DB_PATH) -> None:
         conn.commit()
 
 
-def get_tags(db_path: str = DEFAULT_DB_PATH, owner_chat_id: int | None = None) -> list[str]:
+def get_tags(
+    db_path: str = DEFAULT_DB_PATH, owner_chat_id: int | None = None
+) -> list[str]:
     init_db(db_path)
-    query = "SELECT DISTINCT tag FROM watches WHERE tag != ''"
-    args: tuple = ()
-    if owner_chat_id is not None:
-        query += " AND owner_chat_id = ?"
-        args = (owner_chat_id,)
-    query += " ORDER BY tag"
     with _connect(db_path) as conn:
-        rows = conn.execute(query, args).fetchall()
+        if owner_chat_id is None:
+            rows = conn.execute(
+                "SELECT DISTINCT tag FROM watches WHERE tag != '' ORDER BY tag"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT tag FROM watches
+                WHERE tag != '' AND owner_chat_id = ?
+                ORDER BY tag
+                """,
+                (owner_chat_id,),
+            ).fetchall()
     return [str(row["tag"]) for row in rows]
 
 
-def get_watches(db_path: str = DEFAULT_DB_PATH, owner_chat_id: int | None = None) -> list[Watch]:
+def get_watches(
+    db_path: str = DEFAULT_DB_PATH, owner_chat_id: int | None = None
+) -> list[Watch]:
     init_db(db_path)
-    query = """
-        SELECT id, platform, url, params_json, tag, active, created_at, owner_chat_id
-        FROM watches
-    """
-    args: tuple = ()
-    if owner_chat_id is not None:
-        query += " WHERE owner_chat_id = ?"
-        args = (owner_chat_id,)
-    query += " ORDER BY active DESC, id"
     with _connect(db_path) as conn:
-        rows = conn.execute(query, args).fetchall()
+        if owner_chat_id is None:
+            rows = conn.execute(
+                """
+                SELECT id, platform, url, params_json, tag, active, created_at, owner_chat_id, require_pets_allowed
+                FROM watches
+                ORDER BY active DESC, id
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, platform, url, params_json, tag, active, created_at, owner_chat_id, require_pets_allowed
+                FROM watches
+                WHERE owner_chat_id = ?
+                ORDER BY active DESC, id
+                """,
+                (owner_chat_id,),
+            ).fetchall()
     return [_watch_from_row(row) for row in rows]
 
 
 async def get_active_watches(db_path: str = DEFAULT_DB_PATH) -> list[Watch]:
-    """Всі активні watches, БЕЗ фільтра власника — потрібен scheduler.py щоб постити
-    результат у чат конкретного owner_chat_id кожного watch."""
+    """Усі активні watches всіх користувачів (для scheduler.py)."""
     return await asyncio.to_thread(_get_active_watches_sync, db_path)
 
 
@@ -127,7 +176,7 @@ def _get_active_watches_sync(db_path: str) -> list[Watch]:
     with _connect(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, platform, url, params_json, tag, active, created_at, owner_chat_id
+            SELECT id, platform, url, params_json, tag, active, created_at, owner_chat_id, require_pets_allowed
             FROM watches
             WHERE active = 1
             ORDER BY id
@@ -136,26 +185,37 @@ def _get_active_watches_sync(db_path: str) -> list[Watch]:
     return [_watch_from_row(row) for row in rows]
 
 
-def clone_watches(source_chat_id: int, target_chat_id: int, db_path: str = DEFAULT_DB_PATH) -> int:
-    """Копіює всі АКТИВНІ watches source_chat_id у нові записи для target_chat_id.
-    Повертає кількість склонованих watches."""
+def clone_watches(
+    source_chat_id: int, dest_chat_id: int, db_path: str = DEFAULT_DB_PATH
+) -> int:
+    """При активації інвайту копіює всі активні watches джерела новому користувачу.
+    require_pets_allowed НЕ клонується (встановлюється в 0) — персональний фільтр."""
     init_db(db_path)
-    source_watches = get_watches(db_path, owner_chat_id=source_chat_id)
-    count = 0
-    for w in source_watches:
-        if not w.active:
-            continue
-        create_watch(
-            platform=w.platform,
-            params_json=w.params_json,
-            owner_chat_id=target_chat_id,
-            tag=w.tag,
-            url=w.url,
-            active=True,
-            db_path=db_path,
-        )
-        count += 1
-    return count
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT platform, url, params_json, tag
+            FROM watches
+            WHERE owner_chat_id = ? AND active = 1
+            """,
+            (source_chat_id,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """
+                INSERT INTO watches (platform, url, params_json, tag, active, owner_chat_id, require_pets_allowed)
+                VALUES (?, ?, ?, ?, 1, ?, 0)
+                """,
+                (
+                    row["platform"],
+                    row["url"],
+                    row["params_json"],
+                    row["tag"],
+                    dest_chat_id,
+                ),
+            )
+        conn.commit()
+        return len(rows)
 
 
 def _watch_from_row(row: sqlite3.Row) -> Watch:
@@ -167,5 +227,6 @@ def _watch_from_row(row: sqlite3.Row) -> Watch:
         tag=str(row["tag"]),
         active=bool(row["active"]),
         created_at=str(row["created_at"]),
-        owner_chat_id=row["owner_chat_id"],
+        owner_chat_id=int(row["owner_chat_id"]),
+        require_pets_allowed=bool(row["require_pets_allowed"]),
     )

@@ -42,3 +42,5 @@ deploy-podman.sh
 # IDE
 .vscode/
 .idea/
+
+response.json

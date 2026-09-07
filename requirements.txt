@@ -1,4 +1,6 @@
 aiosqlite
+APScheduler
+beautifulsoup4
 httpx
 pytest
 pytest-asyncio
@@ -6,3 +8,7 @@ python-dotenv
 python-telegram-bot
 requests
 respx
+cryptography
+fastapi
+uvicorn
+playwright

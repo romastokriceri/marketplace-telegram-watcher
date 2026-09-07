@@ -1,4 +1,5 @@
 import sqlite3
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 
@@ -24,6 +25,10 @@ def record_request(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
     with sqlite3.connect(db_path) as conn:
         conn.execute("INSERT INTO requests (platform) VALUES (?)", (platform,))
         conn.commit()
+
+
+async def record_request_async(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    await asyncio.to_thread(record_request, platform, db_path)
 
 
 def requests_per_minute(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> int:
