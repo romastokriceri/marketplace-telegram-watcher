@@ -1,0 +1,163 @@
+"""
+Легкий локальний пре-фільтр фото — щоб не витрачати запити на OpenRouter
+comp-vision моделі на завідомо нерелевантні картинки.
+
+Два етапи, від найдешевшого:
+  1. Прості евристики (розмір, пропорції, биті файли) — миттєво, без ML.
+  2. CLIP zero-shot класифікація — локально, без жодного API-виклику,
+     порівнює embedding фото з текстовими промптами ("що шукаємо" /
+     "що точно не підходить") і повертає найкращий збіг + впевненість.
+
+Ідея: тільки фото, які пройшли обидва етапи, відправляти далі в
+ai_filter.py (платну/лімітовану vision-модель) для фінального рішення.
+Або, якщо CLIP сам по собі впевнено класифікує — можна взагалі
+пропустити виклик vision-LLM для explicit-негативних кейсів.
+
+Встановлення:
+    pip install open_clip_torch torch pillow
+
+При першому запуску CLIP скачає ваги (ViT-B-32 ~350MB), далі працює
+повністю офлайн, на CPU — прийнятна швидкість (сотні мс на фото).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+from PIL import Image, UnidentifiedImageError
+import open_clip
+
+
+# ---- етап 1: дешеві евристики ---------------------------------------------
+
+MIN_WIDTH = 200
+MIN_HEIGHT = 200
+MAX_ASPECT_RATIO = 3.0  # відсікає банери/вузькі смуги-скріншоти
+
+
+def passes_basic_checks(path: str | Path) -> bool:
+    """Швидкий фільтр биті/занадто дрібні/дивної форми зображення."""
+    try:
+        with Image.open(path) as img:
+            img.verify()  # кине виняток, якщо файл битий/обрізаний
+        with Image.open(path) as img:  # verify() "з'їдає" handle, відкриваємо знову
+            w, h = img.size
+    except (UnidentifiedImageError, OSError):
+        return False
+
+    if w < MIN_WIDTH or h < MIN_HEIGHT:
+        return False
+    if max(w, h) / min(w, h) > MAX_ASPECT_RATIO:
+        return False
+    return True
+
+
+# ---- етап 2: CLIP zero-shot -------------------------------------------------
+
+# Ці негативні промпти застосовуються ЗАВЖДИ, незалежно від того, що шукає
+# конкретний watch — це загальний "сміттєвий" клас фото, який ніколи не
+# є валідним фото самого товару.
+#
+# "trading/character card" додано окремо: фото картки з намальованим
+# персонажем (колекційна картка типу Pokemon/аніме-картки тощо) регулярно
+# спливає в видачі за ключовими словами товару (продавці кладуть картку
+# поруч або взагалі продають лише картку під схожою назвою) — це не сам
+# товар, тож має відсіюватись на цьому етапі, ще до дорожчого vision-LLM.
+DEFAULT_NEGATIVE_PROMPTS: list[str] = [
+    "a photo of a person",
+    "a screenshot of text",
+    "a logo or banner image",
+    "a blank or empty image",
+    "a trading card or collectible card with a printed character illustration",
+]
+
+
+@dataclass
+class ClipVerdict:
+    label: str
+    score: float
+    passed: bool
+
+
+class PhotoPrefilter:
+    """
+    positive_prompts — текстові описи того, що ви ШУКАЄТЕ на фото
+                        (напр. "a photo of a car wheel", "a photo of a tire")
+    negative_prompts — ДОДАТКОВІ явні "не те" категорії, специфічні для
+                        цього конкретного пошуку, ПОНАД DEFAULT_NEGATIVE_PROMPTS
+                        (який підключається завжди автоматично)
+
+    CLIP порівнює фото з усіма промптами разом і обирає найближчий —
+    тому негативні приклади важливі, інакше він завжди "притягне" фото
+    до найближчого позитивного лейбла навіть коли це щось зовсім інше.
+    """
+
+    def __init__(
+        self,
+        positive_prompts: list[str],
+        negative_prompts: list[str] | None = None,
+        threshold: float = 0.5,
+        model_name: str = "ViT-B-32",
+        pretrained: str = "laion2b_s34b_b79k",
+    ):
+        self.model, _, self.preprocess = open_clip.create_model_and_transforms(
+            model_name, pretrained=pretrained
+        )
+        self.tokenizer = open_clip.get_tokenizer(model_name)
+        self.model.eval()
+
+        merged_negative = list(DEFAULT_NEGATIVE_PROMPTS)
+        for prompt in negative_prompts or []:
+            if prompt not in merged_negative:
+                merged_negative.append(prompt)
+
+        self.labels = positive_prompts + merged_negative
+        self.n_positive = len(positive_prompts)
+        self.threshold = threshold
+
+        with torch.no_grad():
+            tokens = self.tokenizer(self.labels)
+            text_features = self.model.encode_text(tokens)
+            self.text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+
+    def classify(self, path: str | Path) -> ClipVerdict:
+        image = self.preprocess(Image.open(path)).unsqueeze(0)
+        with torch.no_grad():
+            image_features = self.model.encode_image(image)
+            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+            similarity = (100.0 * image_features @ self.text_features.T).softmax(dim=-1)
+
+        best_idx = similarity.argmax().item()
+        score = similarity[0, best_idx].item()
+        is_positive = best_idx < self.n_positive
+        return ClipVerdict(
+            label=self.labels[best_idx],
+            score=score,
+            passed=is_positive and score >= self.threshold,
+        )
+
+
+def should_send_to_vision_model(path: str | Path, prefilter: PhotoPrefilter) -> bool:
+    """True → фото варте того, щоб витратити на нього виклик vision-LLM."""
+    if not passes_basic_checks(path):
+        return False
+    return prefilter.classify(path).passed
+
+
+if __name__ == "__main__":
+    # Приклад — підставте свої лейбли замість цих.
+    # DEFAULT_NEGATIVE_PROMPTS (картки з персонажами, скріншоти, людини,
+    # логотипи, порожні фото) підключаються автоматично, тут задаємо лише
+    # позитивні лейбли конкретного пошуку.
+    prefilter = PhotoPrefilter(
+        positive_prompts=[
+            "a photo of a car wheel",
+            "a photo of a tire",
+        ],
+    )
+
+    verdict = prefilter.classify("example.jpg")
+    print(f"label={verdict.label!r} score={verdict.score:.2f} passed={verdict.passed}")
+    print("send to vision model:", should_send_to_vision_model("example.jpg", prefilter))
