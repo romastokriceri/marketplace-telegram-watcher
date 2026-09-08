@@ -11,9 +11,25 @@ class EbayParser(Parser):
     SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
     TOKEN_TTL_SECONDS = 2 * 60 * 60
 
-    def __init__(self, app_id: str, app_secret: str):
-        self.app_id = app_id
-        self.app_secret = app_secret
+    # Коротні коди домену (ті самі, що використовує VintedParser і watch
+    # params, напр. domain=de) -> офіційний eBay marketplace ID для заголовка
+    # X-EBAY-C-MARKETPLACE-ID. Без цього заголовка Browse API мовчки шукає
+    # лише на EBAY_US, незалежно від того, який marketplace просив юзер.
+    MARKETPLACE_IDS = {
+        "de": "EBAY_DE",
+        "us": "EBAY_US",
+        "gb": "EBAY_GB",
+        "fr": "EBAY_FR",
+        "it": "EBAY_IT",
+        "es": "EBAY_ES",
+        "at": "EBAY_AT",
+        "ch": "EBAY_CH",
+    }
+
+    def __init__(self, client_id: str, client_secret: str, marketplace: str = "de"):
+        self.app_id = client_id
+        self.app_secret = client_secret
+        self.marketplace_id = self.MARKETPLACE_IDS.get(marketplace.lower(), "EBAY_DE")
         self._access_token: str | None = None
         self._token_expires_at = 0.0
 
@@ -48,8 +64,15 @@ class EbayParser(Parser):
         params = {
             "q": " ".join(keywords),
             "limit": "20",
+            # Без цього eBay сортує за "Best Match" (релевантність), а не за
+            # часом публікації — свіжі лоти могли не потрапляти в перші 20
+            # результатів, доки не наберуть активність. newlyListed = найновіші
+            # спершу, саме те, що треба для watcher-а нових оголошень.
+            "sort": "newlyListed",
         }
-        filters: list[str] = []
+        filters: list[str] = ["buyingOptions:{FIXED_PRICE|AUCTION}"]
+        # Без цього filter eBay за замовчуванням повертає лише Buy It Now
+        # (FIXED_PRICE) лоти — чисті аукціони мовчки випадали з видачі.
         if price_min is not None or price_max is not None:
             lower = "" if price_min is None else str(price_min)
             upper = "" if price_max is None else str(price_max)
@@ -64,7 +87,10 @@ class EbayParser(Parser):
             response = await client.get(
                 self.SEARCH_URL,
                 params=params,
-                headers={"Authorization": f"Bearer {token}"},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-EBAY-C-MARKETPLACE-ID": self.marketplace_id,
+                },
             )
             response.raise_for_status()
             data = response.json()

@@ -3,6 +3,8 @@ import json
 import logging
 import random
 
+import ai_filter_prefs
+from ai_filter import AiFilter
 from config import Config, load_config
 from db import Watch, get_active_watches
 from dedupe import Dedupe
@@ -27,11 +29,17 @@ class Scheduler:
         self._ebay_parsers: dict[str, EbayParser] = {}
         self._kleinanzeigen_parser = KleinanzeigenParser()
 
+        self.ai_filter = AiFilter(
+            api_key=config.openrouter_api_key,
+            enabled=config.ai_filter_enabled,
+        )
+
         self._tasks: dict[int, asyncio.Task] = {}
 
     async def init(self) -> None:
         await self.dedupe.init_db()
         stats.init_stats_db(self.config.stats_db_path)
+        ai_filter_prefs.init_db(self.config.ai_filter_prefs_db_path)
 
     async def sync_watches(self) -> None:
         watches = await get_active_watches(self.config.db_path)
@@ -55,8 +63,20 @@ class Scheduler:
 
     async def _watch_loop(self, watch: Watch) -> None:
         while True:
-            await self._run_watch(watch)
-            interval = self._interval_for(watch.platform)
+            try:
+                await self._run_watch(watch)
+                interval = self._interval_for(watch.platform)
+            except Exception:
+                # Раніше AttributeError (напр. відсутнє поле в Config) тут
+                # тихо вбивав цикл watch-а назавжди. Тепер логуємо і не даємо
+                # таску померти - опитування продовжиться зі стандартним інтервалом.
+                logger.exception(
+                    "Unhandled error in watch loop for watch %s (platform %s)",
+                    watch.id,
+                    watch.platform,
+                )
+                interval = 300
+
             jitter = (
                 random.uniform(0, self.config.poll_jitter_seconds)
                 if self.config.poll_jitter_seconds > 0
@@ -113,18 +133,76 @@ class Scheduler:
             # базова назва платформи для статистики, БЕЗ домену
             await stats.record_request_async(watch.platform, self.config.stats_db_path)
 
+            logger.info(
+                "Watch %s (%s): fetching with params=%s owner_chat_id=%s",
+                watch.id, watch.platform, params, watch.owner_chat_id,
+            )
+
             items = await parser.fetch(**params)
+            logger.info(
+                "Watch %s (%s): fetched %d item(s)",
+                watch.id, watch.platform, len(items),
+            )
+
+            keywords = params.get("keywords") or []
+            # Глобально ai_filter.enabled контролюється лише наявністю
+            # OPENROUTER_API_KEY/AI_FILTER у .env; is_enabled() накладає
+            # ще й персональний перемикач власника watch-а (/ai_filter off),
+            # який за замовчуванням УВІМКНЕНО, доки юзер сам не вимкнув.
+            filter_active = self.ai_filter.enabled and (
+                watch.owner_chat_id is None
+                or ai_filter_prefs.is_enabled(
+                    watch.owner_chat_id, self.config.ai_filter_prefs_db_path
+                )
+            )
+
+            new_count = 0
+            posted_count = 0
+            filtered_count = 0
             for item in items:
                 if await self.dedupe.is_new(item):
+                    new_count += 1
                     if watch.owner_chat_id is None:
+                        logger.warning(
+                            "Watch %s: new item %s found but owner_chat_id is None, cannot post",
+                            watch.id, item.item_id,
+                        )
                         continue
+
+                    if filter_active:
+                        relevant = await self.ai_filter.is_relevant(
+                            keywords, item.title, item.image_url or None
+                        )
+                        if not relevant:
+                            filtered_count += 1
+                            logger.info(
+                                "Watch %s: item %s filtered out by AI filter (title=%r)",
+                                watch.id, item.item_id, item.title,
+                            )
+                            # Позначаємо як опубліковане, щоб не ганяти той
+                            # самий нерелевантний лот крізь AI-фільтр щоразу
+                            # заново на наступних циклах опитування.
+                            await self.dedupe.mark_posted(item)
+                            continue
+
                     posted = await post_item(
                         item,
                         self.config.telegram_bot_token,
                         str(watch.owner_chat_id),
                     )
                     if posted:
+                        posted_count += 1
                         await self.dedupe.mark_posted(item)
+                    else:
+                        logger.warning(
+                            "Watch %s: post_item returned False for item %s",
+                            watch.id, item.item_id,
+                        )
+
+            logger.info(
+                "Watch %s (%s): %d new, %d filtered, %d posted",
+                watch.id, watch.platform, new_count, filtered_count, posted_count,
+            )
         except Exception:
             logger.exception("Error while running watch %s", watch.id)
 

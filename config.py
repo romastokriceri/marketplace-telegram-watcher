@@ -31,7 +31,11 @@ class Config:
     owner_client_chat_id: int | None
     ebay_poll_seconds: int
     vinted_poll_seconds: int
+    kleinanzeigen_poll_seconds: int
     poll_jitter_seconds: int
+    openrouter_api_key: str
+    ai_filter_enabled: bool
+    ai_filter_prefs_db_path: str
 
 
 def load_config() -> Config:
@@ -49,5 +53,9 @@ def load_config() -> Config:
         owner_client_chat_id=_int_or_none(os.getenv("OWNER_CLIENT_CHAT_ID", "")),
         ebay_poll_seconds=int(os.getenv("EBAY_POLL_SECONDS", "300")),
         vinted_poll_seconds=int(os.getenv("VINTED_POLL_SECONDS", "300")),
+        kleinanzeigen_poll_seconds=int(os.getenv("KLEINANZEIGEN_POLL_SECONDS", "300")),
         poll_jitter_seconds=int(os.getenv("POLL_JITTER_SECONDS", "15")),
+        openrouter_api_key=os.getenv("OPENROUTER_API_KEY", ""),
+        ai_filter_enabled=os.getenv("AI_FILTER", "").strip().lower() in ("1", "true", "yes"),
+        ai_filter_prefs_db_path=os.getenv("AI_FILTER_PREFS_DB_PATH", "data/ai_filter_prefs.db"),
     )
