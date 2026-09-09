@@ -14,6 +14,7 @@ class Item:
     image_url: str
     is_apartment: Optional[bool] = None
     pets_allowed: Optional[str] = None
+    description: str = ""
 
 
 class Parser(ABC):

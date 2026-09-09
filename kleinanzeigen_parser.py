@@ -8,6 +8,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+import kleinanzeigen_extractors as ka_extractors
 from base import Item, Parser
 
 logger = logging.getLogger(__name__)
@@ -219,9 +220,12 @@ class KleinanzeigenParser(Parser):
                 title_el = el.select_one(".ellipsis, .aditem-main--middle--headline, h2 a")
                 title = title_el.get_text(strip=True) if title_el else "-"
 
-                price_el = el.select_one(".aditem-main--middle--price-shipping--price, .price")
-                price_raw = price_el.get_text(strip=True) if price_el else ""
-                price = self._extract_price(price_raw)
+                # 10.09.2026: ціна тепер видобувається через
+                # kleinanzeigen_extractors.extract_price(), а не
+                # захардкодженим тут селектором — так нічна self-healing
+                # діагностика (approve_pending_ka_extractor) може підмінити
+                # PRICE_SELECTOR "наживо", без деплою нового парсера.
+                price = ka_extractors.extract_price(str(el))
 
                 link_el = el.select_one("a[href*='/s-anzeige/']")
                 if not link_el:
@@ -267,6 +271,7 @@ class KleinanzeigenParser(Parser):
         if not html:
             item.is_apartment = True   # немає даних — не блокуємо консервативно
             item.pets_allowed = PETS_UNKNOWN
+            item.description = ""
             return item
 
         soup = BeautifulSoup(html, "html.parser")
@@ -277,6 +282,7 @@ class KleinanzeigenParser(Parser):
 
         full_text = soup.get_text(" ", strip=True)
         item.pets_allowed = _detect_pets(full_text)
+        item.description = ka_extractors.extract_description(soup)
 
         return item
 
@@ -297,7 +303,30 @@ class KleinanzeigenParser(Parser):
                 logger.warning("Kleinanzeigen detail unexpected status %s for %s", response.status_code, url)
         return None
 
-    @staticmethod
-    def _extract_price(price_raw: str) -> float:
-        digits = re.sub(r"[^\d]", "", price_raw)
-        return float(digits) if digits else 0.0
+    async def fetch_raw_cards(
+        self,
+        keywords: list[str] | None = None,
+        price_min: float | None = None,
+        price_max: float | None = None,
+        url: str | None = None,
+    ) -> List[str]:
+        """Повертає сирий HTML (str(el)) кожної картки оголошення зі
+        сторінки пошуку — потрібно нічній self-healing діагностиці, щоб
+        зібрати fail-семпли для diagnose_price_selector() без дублювання
+        логіки походу на сайт/визначення антибот-блокування."""
+        search_url = _normalize_url(url) if url else build_search_url(keywords or [], price_min, price_max)
+        return await asyncio.to_thread(self._fetch_raw_cards_sync, search_url)
+
+    def _fetch_raw_cards_sync(self, url: str) -> List[str]:
+        html = self._fetch_page(url)
+        if not html:
+            return []
+        soup = BeautifulSoup(html, "html.parser")
+        elements = soup.select("article.aditem, li.aditem") or soup.select("[data-adid]")
+        return [str(el) for el in elements]
+
+    async def fetch_detail_html(self, url: str) -> str | None:
+        """Публічна обгортка над _fetch_page_detail — потрібна нічній
+        діагностиці, щоб дістати сирий HTML сторінки оголошення для
+        diagnose_description_selector(), не дублюючи retry/backoff логіку."""
+        return await asyncio.to_thread(self._fetch_page_detail, url)

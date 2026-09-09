@@ -1,6 +1,8 @@
 import json
 import logging
 
+from bs4 import BeautifulSoup
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -19,8 +21,16 @@ from vinted_extractors import (
 )
 from vinted_parser import VintedParser
 
+import kleinanzeigen_extractors as ka_extractors
+from kleinanzeigen_parser import KleinanzeigenParser, _resolve_item_url
+
 
 logger = logging.getLogger(__name__)
+
+# скільки карток зі сторінки пошуку брати на діагностику опису за ніч
+# (кожна вимагає окремого запиту на сторінку деталей — тримаємо невеликим,
+# щоб не збільшувати навантаження/ризик rate-limit на додачу до звичайних watches)
+KA_DESCRIPTION_SAMPLE_SIZE = 10
 
 
 def _is_valid_sample_value(field: str, value) -> bool:
@@ -183,14 +193,156 @@ async def run_vinted_extractor_diagnostics(config: Config) -> None:
         await parser.aclose()
 
 
+async def _send_ka_proposal_alert(config: Config, admin_chat_ids: list[str], pending) -> None:
+    text = (
+        "Kleinanzeigen extractor proposal\n"
+        f"Field: {pending.field}\n"
+        f"Old selector: {pending.old_selector}\n"
+        f"New selector: {pending.new_selector}\n"
+        f"Verify: ratio={pending.verify.ratio:.0%} "
+        f"{_verify_summary(pending.verify.errors)}\n"
+        f"Samples: {pending.sample_values}\n"
+        f"Approve: /approve_ka_extractor {pending.id}"
+    )
+    if not admin_chat_ids:
+        logger.warning(
+            "Kleinanzeigen extractor proposal created but no admin chat id "
+            "to notify: %s", text.replace("\n", " | ")
+        )
+        return
+    for chat_id in admin_chat_ids:
+        await send_alert(config.telegram_bot_token, chat_id, text)
+
+
+async def run_kleinanzeigen_extractor_diagnostics(config: Config) -> None:
+    """Аналог run_vinted_extractor_diagnostics, але:
+    - кандидат-селектор шукається евристикою (kleinanzeigen_extractors),
+      без AI-виклику;
+    - price діагностується на картках зі сторінки пошуку, description —
+      на невеликій вибірці сторінок деталей (KA_DESCRIPTION_SAMPLE_SIZE),
+      бо на відміну від Vinted тут для опису потрібен окремий HTTP-запит
+      на кожне оголошення, а не одне поле в тому самому raw item.
+    """
+    ka_extractors.purge_expired_ka_pending()
+
+    watches = [
+        watch
+        for watch in await get_active_watches(config.db_path)
+        if watch.platform == "kleinanzeigen" and watch.owner_chat_id
+    ]
+    if not watches:
+        logger.info("Kleinanzeigen extractor diagnostics: no active Kleinanzeigen watches")
+        return
+
+    admin_chat_ids = _admin_chat_ids(config)
+    parser = KleinanzeigenParser()
+
+    all_cards: list[str] = []
+    for watch in watches[:5]:
+        params = _watch_params(watch)
+        cards = await parser.fetch_raw_cards(url=watch.url or None, **({} if watch.url else params))
+        all_cards.extend(cards)
+
+    if not all_cards:
+        logger.info("Kleinanzeigen extractor diagnostics: no cards fetched, skipping")
+        return
+
+    # --- price: fail-семпли з карток пошуку ---
+    fail_cards = [card for card in all_cards if ka_extractors.extract_price(card) <= 0.0]
+    if not fail_cards:
+        logger.info("Kleinanzeigen extractor diagnostics: price ok on all %s cards", len(all_cards))
+    elif ka_extractors.has_recent_ka_pending("price") is not None:
+        logger.info("Kleinanzeigen extractor diagnostics: skipping price, pending proposal already open")
+    else:
+        diag = ka_extractors.diagnose_price_selector(fail_cards)
+        if not diag.new_selector:
+            logger.info(
+                "Kleinanzeigen extractor diagnostics: price broken on %s/%s cards, "
+                "but heuristic found no candidate selector - needs manual look",
+                len(fail_cards), len(all_cards),
+            )
+        else:
+            ok, ratio, errors = ka_extractors.verify_price_selector(diag.new_selector, all_cards)
+            if not ok:
+                logger.info(
+                    "Rejected Kleinanzeigen price proposal selector=%s errors=%s",
+                    diag.new_selector, errors,
+                )
+            else:
+                pending = ka_extractors.create_pending_ka_extractor(
+                    "price",
+                    diag.old_selector,
+                    diag.new_selector,
+                    ka_extractors.KaVerifyResult(ok=True, ratio=ratio, errors=[]),
+                    diag.sample_values,
+                )
+                await _send_ka_proposal_alert(config, admin_chat_ids, pending)
+
+    # --- description: fail-семпли з невеликої вибірки сторінок деталей ---
+    detail_htmls: list[str] = []
+    for card_html in all_cards[:KA_DESCRIPTION_SAMPLE_SIZE]:
+        soup = BeautifulSoup(card_html, "html.parser")
+        link_el = soup.select_one("a[href*='/s-anzeige/']")
+        if not link_el:
+            continue
+        item_url = _resolve_item_url(link_el.get("href", ""))
+        if not item_url:
+            continue
+        html = await parser.fetch_detail_html(item_url)
+        if html:
+            detail_htmls.append(html)
+
+    if not detail_htmls:
+        logger.info("Kleinanzeigen extractor diagnostics: no detail pages fetched, skipping description check")
+        return
+
+    fail_details = [html for html in detail_htmls if not ka_extractors.extract_description(html)]
+    if not fail_details:
+        logger.info(
+            "Kleinanzeigen extractor diagnostics: description ok on all %s sampled detail pages",
+            len(detail_htmls),
+        )
+        return
+    if ka_extractors.has_recent_ka_pending("description") is not None:
+        logger.info("Kleinanzeigen extractor diagnostics: skipping description, pending proposal already open")
+        return
+
+    diag = ka_extractors.diagnose_description_selector(fail_details)
+    if not diag.new_selector:
+        logger.info(
+            "Kleinanzeigen extractor diagnostics: description broken on %s/%s sampled pages, "
+            "but heuristic found no candidate container - needs manual look",
+            len(fail_details), len(detail_htmls),
+        )
+        return
+
+    pending = ka_extractors.create_pending_ka_extractor(
+        "description",
+        diag.old_selector,
+        diag.new_selector,
+        ka_extractors.KaVerifyResult(ok=True, ratio=diag.matched_fail / diag.total_fail, errors=[]),
+        diag.sample_values,
+    )
+    await _send_ka_proposal_alert(config, admin_chat_ids, pending)
+
+
 def start_nightly_extractor_scheduler(config: Config) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone=config.timezone)
-    trigger = CronTrigger(hour=23, minute=5, timezone=config.timezone)
     scheduler.add_job(
         run_vinted_extractor_diagnostics,
-        trigger=trigger,
+        trigger=CronTrigger(hour=23, minute=5, timezone=config.timezone),
         args=[config],
         id="vinted_extractor_diagnostics",
+        replace_existing=True,
+    )
+    # 23:35, а не 23:05 — навмисно рознесено з Vinted job, щоб обидві
+    # нічні перевірки (кожна з власними HTTP-запитами до сайтів) не
+    # стартували одночасно.
+    scheduler.add_job(
+        run_kleinanzeigen_extractor_diagnostics,
+        trigger=CronTrigger(hour=23, minute=35, timezone=config.timezone),
+        args=[config],
+        id="kleinanzeigen_extractor_diagnostics",
         replace_existing=True,
     )
     scheduler.start()
