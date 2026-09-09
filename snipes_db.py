@@ -27,6 +27,7 @@ class Snipe:
     status: str
     result_text: str
     created_at: str
+    marketplace: str = "de"
 
     def end_time_dt(self) -> datetime:
         return datetime.fromisoformat(self.item_end_time)
@@ -53,6 +54,7 @@ def init_db(db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
                 fire_offset_ms INTEGER NOT NULL DEFAULT 3000,
                 status TEXT NOT NULL DEFAULT 'pending',
                 result_text TEXT NOT NULL DEFAULT '',
+                marketplace TEXT NOT NULL DEFAULT 'de',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -61,6 +63,16 @@ def init_db(db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
             "CREATE INDEX IF NOT EXISTS idx_snipes_status_end "
             "ON snipes(status, item_end_time)"
         )
+        # Міграція для вже існуючих snipes.db, створених до появи marketplace:
+        # SQLite не підтримує "ADD COLUMN IF NOT EXISTS", тому просто ловимо
+        # OperationalError, якщо колонка вже є (напр. при кожному наступному
+        # запуску after перший раз).
+        try:
+            conn.execute(
+                "ALTER TABLE snipes ADD COLUMN marketplace TEXT NOT NULL DEFAULT 'de'"
+            )
+        except sqlite3.OperationalError:
+            pass
         conn.commit()
 
 
@@ -72,6 +84,7 @@ def create_snipe(
     currency: str = "EUR",
     title: str = "",
     fire_offset_ms: int = 3000,
+    marketplace: str = "de",
     db_path: str = DEFAULT_SNIPES_DB_PATH,
 ) -> int:
     init_db(db_path)
@@ -79,10 +92,10 @@ def create_snipe(
         cursor = conn.execute(
             """
             INSERT INTO snipes
-                (owner_chat_id, item_id, title, max_bid, currency, item_end_time, fire_offset_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (owner_chat_id, item_id, title, max_bid, currency, item_end_time, fire_offset_ms, marketplace)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (owner_chat_id, item_id, title, max_bid, currency, item_end_time, fire_offset_ms),
+            (owner_chat_id, item_id, title, max_bid, currency, item_end_time, fire_offset_ms, marketplace),
         )
         conn.commit()
         return int(cursor.lastrowid)
@@ -191,4 +204,5 @@ def _from_row(row: sqlite3.Row) -> Snipe:
         status=str(row["status"]),
         result_text=str(row["result_text"]),
         created_at=str(row["created_at"]),
+        marketplace=str(row["marketplace"]) if row["marketplace"] else "de",
     )

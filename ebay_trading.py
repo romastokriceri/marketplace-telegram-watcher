@@ -28,6 +28,36 @@ TRADING_API_COMPATIBILITY_LEVEL = "1423"
 
 NS = "urn:ebay:apis:eBLBaseComponents"
 
+# Ті самі короткі коди маркетплейсу, що й у ebay_parser.MARKETPLACE_IDS
+# (de/uk/fr/us/...), перетворені на числовий Trading API SiteID. Без цього
+# GetItemStatus/PlaceOffer завжди йшли на SiteID Німеччини (77), незалежно
+# від того, на якому реальному маркетплейсі виставлений лот — офіційні
+# значення звірені з developer.ebay.com/DevZone/XML/docs/Reference/ebay/types/SiteCodeType.html
+SITE_IDS_BY_MARKETPLACE = {
+    "us": "0",
+    "uk": "3",
+    "de": "77",
+    "fr": "71",
+    "it": "101",
+    "es": "186",
+    "at": "16",
+    "ch": "193",
+}
+DEFAULT_SITE_ID = "77"
+
+
+def resolve_site_id(marketplace: str | None) -> str:
+    if not marketplace:
+        return DEFAULT_SITE_ID
+    site_id = SITE_IDS_BY_MARKETPLACE.get(marketplace.lower())
+    if site_id is None:
+        logger.warning(
+            "Невідомий marketplace=%r для Trading API, використовую SiteID Німеччини (77)",
+            marketplace,
+        )
+        return DEFAULT_SITE_ID
+    return site_id
+
 
 class EbayTradingError(Exception):
     """Trading API повернув Ack=Failure або HTTP-помилку."""
@@ -73,11 +103,12 @@ async def get_item_status(
     item_id: str,
     iaf_token: str,
     environment: str = "production",
-    site_id: str = "77",  # 77 = Germany; звірити з ebay_parser.py/config, якщо марketplace інший
+    marketplace: str = "de",
     timeout: float = 10.0,
 ) -> ItemStatus:
     """GetItemStatus — легкий виклик, щоб дізнатись час завершення й поточну ціну.
     Не потребує прав продавця; працює і для чужих лотів."""
+    site_id = resolve_site_id(marketplace)
     body = f"""<?xml version="1.0" encoding="utf-8"?>
 <GetItemRequest xmlns="{NS}">
   <ItemID>{item_id}</ItemID>
@@ -130,12 +161,13 @@ async def place_bid(
     currency: str,
     iaf_token: str,
     environment: str = "production",
-    site_id: str = "77",
+    marketplace: str = "de",
     timeout: float = 8.0,
 ) -> PlaceOfferResult:
     """PlaceOffer з Action=Bid — eBay сам виконує проксі-ставку до max_bid.
     Короткий timeout навмисно: в момент пострілу довге очікування шкідливіше
     за помилку, яку можна retry-нути ще раз до кінця аукціону."""
+    site_id = resolve_site_id(marketplace)
     body = f"""<?xml version="1.0" encoding="utf-8"?>
 <PlaceOfferRequest xmlns="{NS}">
   <ItemID>{item_id}</ItemID>

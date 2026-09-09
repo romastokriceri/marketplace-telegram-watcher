@@ -43,6 +43,15 @@ async def _notify(bot_token: str, chat_id: int, text: str) -> None:
         logger.exception("Could not notify chat_id=%s", chat_id)
 
 
+async def _notify_owner_and_admin(config: Config, owner_chat_id: int, text: str) -> None:
+    """Шле повідомлення власнику снайпу, і ОКРЕМО — в особистий чат адміна
+    (config.owner_chat_id), якщо він заданий і не збігається з власником
+    (щоб не дублювати те саме повідомлення двічі в один чат)."""
+    await _notify(config.telegram_bot_token, owner_chat_id, text)
+    if config.owner_chat_id and config.owner_chat_id != owner_chat_id:
+        await _notify(config.telegram_bot_token, config.owner_chat_id, f"[admin] {text}")
+
+
 async def _fire(snipe: snipes_db.Snipe, config: Config) -> None:
     logger.info("Firing snipe #%s: item=%s max_bid=%s", snipe.id, snipe.item_id, snipe.max_bid)
 
@@ -52,8 +61,8 @@ async def _fire(snipe: snipes_db.Snipe, config: Config) -> None:
             snipe.id, snipes_db.STATUS_FAILED, "eBay-акаунт не підключений або токен недійсний",
             config.snipes_db_path,
         )
-        await _notify(
-            config.telegram_bot_token, snipe.owner_chat_id,
+        await _notify_owner_and_admin(
+            config, snipe.owner_chat_id,
             f"❌ Снайп #{snipe.id} ({snipe.item_id}) не вдався: підключи eBay-акаунт заново в «🔐 Мої акаунти».",
         )
         return
@@ -65,23 +74,32 @@ async def _fire(snipe: snipes_db.Snipe, config: Config) -> None:
             currency=snipe.currency,
             iaf_token=token,
             environment=config.ebay_environment,
+            marketplace=snipe.marketplace,
         )
         snipes_db.set_status(snipe.id, snipes_db.STATUS_FIRED, result.ack, config.snipes_db_path)
-        await _notify(
-            config.telegram_bot_token, snipe.owner_chat_id,
+        await _notify_owner_and_admin(
+            config, snipe.owner_chat_id,
             f"🎯 Ставку на {snipe.item_id} (до {snipe.max_bid} {snipe.currency}) відправлено "
             f"({result.ack}). Перевір результат на eBay після завершення лоту.",
         )
     except EbayTradingError as exc:
         logger.warning("Snipe #%s failed: %s", snipe.id, exc)
         snipes_db.set_status(snipe.id, snipes_db.STATUS_FAILED, str(exc), config.snipes_db_path)
-        await _notify(
-            config.telegram_bot_token, snipe.owner_chat_id,
+        await _notify_owner_and_admin(
+            config, snipe.owner_chat_id,
             f"❌ Снайп #{snipe.id} ({snipe.item_id}) не вдався: {exc}",
         )
     except Exception:
         logger.exception("Snipe #%s crashed unexpectedly", snipe.id)
         snipes_db.set_status(snipe.id, snipes_db.STATUS_FAILED, "internal error", config.snipes_db_path)
+        # Раніше цей блок нічого не повідомляв юзеру — людина думала, що
+        # ставка пішла, а насправді снайп мовчки провалився. Для дії, що
+        # торкається реальних грошей, мовчазний збій неприпустимий.
+        await _notify_owner_and_admin(
+            config, snipe.owner_chat_id,
+            f"❌ Снайп #{snipe.id} ({snipe.item_id}) не вдався через внутрішню помилку. "
+            f"Перевір лот вручну на eBay — ставка могла не пройти.",
+        )
 
 
 async def _schedule(snipe: snipes_db.Snipe, config: Config) -> None:
@@ -96,11 +114,21 @@ async def _schedule(snipe: snipes_db.Snipe, config: Config) -> None:
         token = await ensure_fresh_token(snipe.owner_chat_id, config)
         if token is not None:
             try:
-                status = await get_item_status(snipe.item_id, token, config.ebay_environment)
+                status = await get_item_status(
+                    snipe.item_id, token, config.ebay_environment, marketplace=snipe.marketplace
+                )
                 if status.listing_status != "Active":
                     snipes_db.set_status(
                         snipe.id, snipes_db.STATUS_FAILED, f"listing status: {status.listing_status}",
                         config.snipes_db_path,
+                    )
+                    # Раніше цей випадок (лот зняли/завершили достроково)
+                    # ніяк не повідомлявся — юзер думав, що снайп ще чекає
+                    # пострілу, аж поки сам не перевірить /snipes.
+                    await _notify_owner_and_admin(
+                        config, snipe.owner_chat_id,
+                        f"❌ Снайп #{snipe.id} ({snipe.item_id}) скасовано: лот більше не активний "
+                        f"(статус: {status.listing_status}).",
                     )
                     return
                 if status.end_time != snipe.end_time_dt():
@@ -111,7 +139,17 @@ async def _schedule(snipe: snipes_db.Snipe, config: Config) -> None:
                     await _schedule(snipe, config)  # перепланувати з новим часом
                     return
             except EbayTradingError:
+                # Precheck — це лише "звірка про всяк випадок", а не критичний
+                # крок: якщо він не пройшов, все одно стріляємо за розкладом.
+                # Але раніше про сам факт провалу precheck ніхто не дізнавався,
+                # окрім логів — додаю сповіщення, щоб адмін знав, що звірка
+                # не пройшла (можливо, тимчасовий збій eBay API).
                 logger.exception("Snipe #%s: precheck GetItemStatus failed, firing anyway", snipe.id)
+                await _notify_owner_and_admin(
+                    config, snipe.owner_chat_id,
+                    f"⚠️ Снайп #{snipe.id} ({snipe.item_id}): попередня звірка з eBay не пройшла, "
+                    f"постріл все одно відбудеться за розкладом.",
+                )
 
         fire_at = snipe.end_time_dt() - timedelta(milliseconds=snipe.fire_offset_ms)
         remaining = (fire_at - datetime.now(timezone.utc)).total_seconds()

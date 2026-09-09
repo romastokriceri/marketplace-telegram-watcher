@@ -31,6 +31,22 @@ logger = logging.getLogger(__name__)
 ITEM_ID_IN_URL_RE = re.compile(r"/itm/(?:[^/?]+/)?(\d+)")
 BARE_ITEM_ID_RE = re.compile(r"^\d{9,15}$")
 
+# Домен посилання -> той самий короткий код маркетплейсу, що й
+# ebay_parser.MARKETPLACE_IDS / ebay_trading.SITE_IDS_BY_MARKETPLACE.
+# Без цього PlaceOffer/GetItemStatus у сніпері завжди йшли на SiteID
+# Німеччини, незалежно від того, з якого домену юзер скопіював посилання.
+EBAY_DOMAIN_TO_MARKETPLACE = {
+    "ebay.de": "de",
+    "ebay.co.uk": "uk",
+    "ebay.com": "us",
+    "ebay.fr": "fr",
+    "ebay.it": "it",
+    "ebay.es": "es",
+    "ebay.at": "at",
+    "ebay.ch": "ch",
+}
+DEFAULT_MARKETPLACE = "de"
+
 
 def parse_ebay_item_id(text: str) -> str | None:
     text = text.strip()
@@ -38,6 +54,18 @@ def parse_ebay_item_id(text: str) -> str | None:
         return text
     match = ITEM_ID_IN_URL_RE.search(text)
     return match.group(1) if match else None
+
+
+def parse_ebay_marketplace(text: str) -> str:
+    """Якщо юзер кинув голий item_id без посилання — маркетплейс невідомий,
+    беремо DEFAULT_MARKETPLACE (той самий дефолт, що вже й був у
+    ebay_trading.py). Тому користувачам, чиї лоти НЕ на ebay.de, варто
+    завжди вставляти повне посилання, а не голий ID."""
+    match = re.search(r"ebay\.[a-z.]+", text.strip().lower())
+    if not match:
+        return DEFAULT_MARKETPLACE
+    domain = match.group(0)
+    return EBAY_DOMAIN_TO_MARKETPLACE.get(domain, DEFAULT_MARKETPLACE)
 
 
 def _fmt_end_time(dt: datetime) -> str:
@@ -65,6 +93,8 @@ async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    marketplace = parse_ebay_marketplace(context.args[0])
+
     try:
         max_bid = float(context.args[1].replace(",", "."))
     except ValueError:
@@ -88,7 +118,7 @@ async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     try:
-        status = await get_item_status(item_id, token, config.ebay_environment)
+        status = await get_item_status(item_id, token, config.ebay_environment, marketplace=marketplace)
     except EbayTradingError as exc:
         await update.effective_message.reply_text(f"Не вдалось отримати лот з eBay: {exc}")
         return
@@ -114,6 +144,7 @@ async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         currency=currency,
         title=status.title or "",
         fire_offset_ms=config.snipe_default_fire_offset_ms,
+        marketplace=marketplace,
         db_path=config.snipes_db_path,
     )
 
