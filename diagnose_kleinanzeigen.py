@@ -1,74 +1,103 @@
 """
-Діагностика блокування Kleinanzeigen. Запускати ЛОКАЛЬНО (там, де крутиться
-бот) — це середовище не має мережевого доступу до kleinanzeigen.de.
+Діагностика: чому Price: 0.00 EUR і немає опису для Kleinanzeigen-товарів.
 
-Що робить:
-1. Прогріває сесію заходом на головну (як у поточному парсері).
-2. Робить реальний пошуковий запит (підставте свій search_url нижче).
-3. Зберігає ПОВНЕ тіло відповіді у файл + друкує статус і заголовки.
+Запускати ЛОКАЛЬНО (не звідси — kleinanzeigen.de не в мережевому
+allowlist цього середовища). Скрипт:
+  1. Тягне сторінку пошуку і показує РЕАЛЬНИЙ HTML навколо ціни в картці
+     оголошення (щоб перевірити, чи актуальний ще
+     .aditem-main--middle--price-shipping--price / .price).
+  2. Заходить на сторінку конкретного оголошення і шукає опис кількома
+     типовими кандидатами (щоб визначити, який селектор реально працює
+     зараз, за зразком того, як get_ka.py вже робить для og:image/gallery/
+     json-ld для фото).
 
-Після запуску відкрийте response_body.html у браузері (просто подвійний клік
-по файлу) і подивіться, що там: капча/"Ласкаво просимо, підтвердіть, що ви
-не робот", звичайна сторінка з оголошеннями, чи щось третє.
+Не змінює kleinanzeigen_parser.py — лише друкує знахідки в консоль.
+Скинь мені повний вивід (stdout), і я вже поправлю реальні селектори.
 """
 
+import asyncio
+import sys
+
+from bs4 import BeautifulSoup
+
+from kleinanzeigen_parser import KleinanzeigenParser, HEADERS
 import httpx
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/122.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "keep-alive",
-    "Upgrade-Insecure-Requests": "1",
-    "Cache-Control": "no-cache",
-    "Pragma": "no-cache",
-    "DNT": "1",
-}
-
-# Підставте реальний search URL з вашого watch (той, що зараз віддає 403 /
-# 0 ads) — беріть прямо з логів чи з БД watches.
-SEARCH_URL = "https://www.kleinanzeigen.de/s-suche/k0"
+# Windows-консоль (і особливо `> file.txt` редирект) за замовчуванням
+# використовує cp1252, який не вміє кирилицю — саме тому попередній запуск
+# впав з UnicodeEncodeError на першому ж кириличному print(). UTF-8 тут
+# примусово, незалежно від локалі системи чи типу редиректу.
+if sys.stdout.encoding is None or sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
-def main() -> None:
-    with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=25) as client:
-        print("=== Крок 1: warmup (головна сторінка) ===")
-        warmup = client.get("https://www.kleinanzeigen.de/")
-        print("Status:", warmup.status_code)
-        print("Set-Cookie:", warmup.headers.get("set-cookie", "(немає)"))
-        print("Server:", warmup.headers.get("server", "(немає)"))
-        print()
+async def main() -> None:
+    p = KleinanzeigenParser()
+    try:
+        items = await p.fetch(keywords=["fahrrad"])
+        print("count:", len(items))
+        if not items:
+            print("Немає жодного оголошення — спершу перевір, що пошук взагалі щось знаходить.")
+            return
 
-        print("=== Крок 2: реальний пошуковий запит ===")
-        response = client.get(SEARCH_URL)
-        print("Status:", response.status_code)
-        print("Content-Length:", len(response.text))
-        print("Усі заголовки відповіді:")
-        for key, value in response.headers.items():
-            print(f"  {key}: {value}")
-        print()
+        # ---- 1. Ціна на сторінці ПОШУКУ (там, де зараз .price/.aditem-main--*) ----
+        search_url = "https://www.kleinanzeigen.de/s-fahrrad/k0"
+        async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
+            resp = await client.get(search_url)
+        soup = BeautifulSoup(resp.text, "html.parser")
 
-        with open("response_body.html", "w", encoding="utf-8") as f:
-            f.write(response.text)
-        print("Повне тіло відповіді збережено у response_body.html")
-
-        lowered = response.text.lower()
-        print()
-        print("=== Автовизначення типу сторінки ===")
-        if "captcha" in lowered or "hcaptcha" in lowered or "recaptcha" in lowered:
-            print("-> Схоже на CAPTCHA-виклик")
-        elif "sind sie ein mensch" in lowered or "bot" in lowered and "verification" in lowered:
-            print("-> Схоже на бот-верифікацію / JS challenge")
-        elif "aditem" in lowered or "data-adid" in lowered:
-            print("-> Схоже на нормальну сторінку з оголошеннями (парсер мав би знайти ads!)")
+        el = soup.select_one("article.aditem, li.aditem, [data-adid]")
+        if el is None:
+            print("Жодного article.aditem / [data-adid] не знайдено на сторінці пошуку — "
+                  "проблема ширша, ніж тільки ціна (селектори картки взагалі не збігаються).")
         else:
-            print("-> Незрозуміло автоматично — дивіться response_body.html вручну")
+            print("\n--- HTML однієї картки оголошення (для пошуку реального класу ціни) ---")
+            print(el.prettify()[:3000])
+
+            print("\n--- Кандидати на ціну всередині картки (усе, де є цифри й € або схоже) ---")
+            for tag in el.find_all(True):
+                text = tag.get_text(strip=True)
+                if text and any(ch.isdigit() for ch in text) and len(text) < 40:
+                    classes = tag.get("class")
+                    print(f"<{tag.name} class={classes}> -> {text!r}")
+
+        # ---- 2. Опис на сторінці ОГОЛОШЕННЯ ----
+        item = items[0]
+        print(f"\n--- Заходжу на сторінку оголошення: {item.url}")
+        async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=25) as client:
+            resp = await client.get(item.url)
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        candidates = {
+            "#viewad-description-text": soup.select_one("#viewad-description-text"),
+            ".articleContent (description)": soup.select_one(".articleContent"),
+            "[data-testid='description']": soup.select_one("[data-testid='description']"),
+            "meta[name=description]": soup.find("meta", attrs={"name": "description"}),
+            "meta[property=og:description]": soup.find("meta", attrs={"property": "og:description"}),
+        }
+        print("\n--- Кандидати на опис оголошення ---")
+        for label, node in candidates.items():
+            if node is None:
+                print(f"{label}: не знайдено")
+            elif node.name == "meta":
+                print(f"{label}: {node.get('content', '')[:200]!r}")
+            else:
+                print(f"{label}: {node.get_text(' ', strip=True)[:200]!r}")
+
+        print("\n--- Ціна на самій сторінці оголошення (може відрізнятись від картки в пошуку) ---")
+        price_candidates = {
+            "#viewad-price": soup.select_one("#viewad-price"),
+            ".boxedarticle--price": soup.select_one(".boxedarticle--price"),
+            "[data-testid='price']": soup.select_one("[data-testid='price']"),
+        }
+        for label, node in price_candidates.items():
+            print(f"{label}: {node.get_text(strip=True) if node else 'не знайдено'!r}")
+
+    finally:
+        aclose = getattr(p, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
