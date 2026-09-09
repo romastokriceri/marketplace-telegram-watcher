@@ -20,6 +20,7 @@ from telegram import Bot
 from telegram.error import TelegramError
 
 import snipes_db
+import stats
 from config import Config, load_config
 from ebay_token import ensure_fresh_token
 from ebay_trading import EbayTradingError, get_item_status, place_bid
@@ -61,6 +62,7 @@ async def _fire(snipe: snipes_db.Snipe, config: Config) -> None:
             snipe.id, snipes_db.STATUS_FAILED, "eBay-акаунт не підключений або токен недійсний",
             config.snipes_db_path,
         )
+        await stats.record_snipe_outcome_async("failed", config.stats_db_path)
         await _notify_owner_and_admin(
             config, snipe.owner_chat_id,
             f"❌ Снайп #{snipe.id} ({snipe.item_id}) не вдався: підключи eBay-акаунт заново в «🔐 Мої акаунти».",
@@ -77,6 +79,7 @@ async def _fire(snipe: snipes_db.Snipe, config: Config) -> None:
             marketplace=snipe.marketplace,
         )
         snipes_db.set_status(snipe.id, snipes_db.STATUS_FIRED, result.ack, config.snipes_db_path)
+        await stats.record_snipe_outcome_async("fired", config.stats_db_path)
         await _notify_owner_and_admin(
             config, snipe.owner_chat_id,
             f"🎯 Ставку на {snipe.item_id} (до {snipe.max_bid} {snipe.currency}) відправлено "
@@ -85,6 +88,7 @@ async def _fire(snipe: snipes_db.Snipe, config: Config) -> None:
     except EbayTradingError as exc:
         logger.warning("Snipe #%s failed: %s", snipe.id, exc)
         snipes_db.set_status(snipe.id, snipes_db.STATUS_FAILED, str(exc), config.snipes_db_path)
+        await stats.record_snipe_outcome_async("failed", config.stats_db_path)
         await _notify_owner_and_admin(
             config, snipe.owner_chat_id,
             f"❌ Снайп #{snipe.id} ({snipe.item_id}) не вдався: {exc}",
@@ -92,6 +96,7 @@ async def _fire(snipe: snipes_db.Snipe, config: Config) -> None:
     except Exception:
         logger.exception("Snipe #%s crashed unexpectedly", snipe.id)
         snipes_db.set_status(snipe.id, snipes_db.STATUS_FAILED, "internal error", config.snipes_db_path)
+        await stats.record_snipe_outcome_async("failed", config.stats_db_path)
         # Раніше цей блок нічого не повідомляв юзеру — людина думала, що
         # ставка пішла, а насправді снайп мовчки провалився. Для дії, що
         # торкається реальних грошей, мовчазний збій неприпустимий.
@@ -122,6 +127,7 @@ async def _schedule(snipe: snipes_db.Snipe, config: Config) -> None:
                         snipe.id, snipes_db.STATUS_FAILED, f"listing status: {status.listing_status}",
                         config.snipes_db_path,
                     )
+                    await stats.record_snipe_outcome_async("failed", config.stats_db_path)
                     # Раніше цей випадок (лот зняли/завершили достроково)
                     # ніяк не повідомлявся — юзер думав, що снайп ще чекає
                     # пострілу, аж поки сам не перевірить /snipes.
@@ -171,6 +177,7 @@ async def _schedule(snipe: snipes_db.Snipe, config: Config) -> None:
 async def run() -> None:
     config = load_config()
     snipes_db.init_db(config.snipes_db_path)
+    stats.init_stats_db(config.stats_db_path)
     scheduled: set[int] = set()
 
     logger.info("eBay sniper service started")

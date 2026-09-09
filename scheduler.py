@@ -11,6 +11,7 @@ except ImportError:  # pragma: no cover
     ZoneInfo = None
 
 import access
+import ai_filter_prefs
 import group_topics
 import stats
 from ai_filter import AiFilter
@@ -46,6 +47,12 @@ class Scheduler:
             models=config.openrouter_models or None,
             enabled=config.ai_filter_enabled,
         )
+        # 09.09.2026: раніше ai_filter_prefs.py (перемикач /ai_filter off на
+        # юзера) існував, мав робочу схему й функції, але ніде не викликався
+        # — перемикач не мав жодного ефекту незалежно від того, що юзер
+        # собі вставляв. config.ai_filter_prefs_db_path вже є в Config
+        # (AI_FILTER_PREFS_DB_PATH з .env) — просто ніхто його не читав.
+        self.ai_filter_prefs_db_path = config.ai_filter_prefs_db_path
         if config.ai_filter_enabled and not self.ai_filter.enabled:
             logger.warning(
                 "AI_FILTER_ENABLED=1 in config, but AiFilter.enabled is False "
@@ -85,6 +92,9 @@ class Scheduler:
         await self.dedupe.init_db()
         stats.init_stats_db(self.config.stats_db_path)
         group_topics.init_db(self.config.group_topics_db_path)
+        # 09.09.2026: init_db тут раніше не викликався взагалі — таблиця
+        # ai_filter_prefs могла просто не існувати на диску.
+        ai_filter_prefs.init_db(self.ai_filter_prefs_db_path)
 
     async def sync_watches(self) -> None:
         watches = await get_active_watches(self.config.db_path)
@@ -247,7 +257,17 @@ class Scheduler:
             )
 
     async def _post_to_group_owners(self, item: Item, group: WatchGroup) -> bool:
-        relevant = await self._is_relevant(item, group.params)
+        # 09.09.2026: групи наразі завжди мають рівно 1 watch (_run_watch
+        # завжди огортає одиночний watch у WatchGroup; _group_watches, що
+        # міг би об'єднати кількох власників в одну групу, ніде не
+        # викликається в поточному пайплайні). Тому безпечно рахувати
+        # relevant/ai_filter-prefs один раз на групу за власником першого
+        # (єдиного) watch. Якщо колись _group_watches почне реально
+        # використовуватись для кількох власників в одній групі — це
+        # припущення стане неправильним і relevant/prefs треба буде рахувати
+        # окремо на кожного watch у циклі нижче.
+        owner_chat_id = group.watches[0].owner_chat_id if group.watches else None
+        relevant = await self._is_relevant(item, group.params, owner_chat_id)
         posted_any = False
 
         for watch in group.watches:
@@ -312,13 +332,28 @@ class Scheduler:
             return False
         return True
 
-    async def _is_relevant(self, item: Item, params: dict) -> bool:
+    async def _is_relevant(
+        self, item: Item, params: dict, owner_chat_id: int | None
+    ) -> bool:
         if not self.ai_filter.enabled:
+            return True
+
+        # 09.09.2026: раніше цей перемикач ніде не перевірявся — юзер міг
+        # вимкнути собі AI-фільтр через /ai_filter off, і це не мало жодного
+        # ефекту, бо ai_filter_prefs.py не викликався звідси взагалі.
+        if owner_chat_id is not None and not ai_filter_prefs.is_enabled(
+            owner_chat_id, self.ai_filter_prefs_db_path
+        ):
             return True
 
         keywords = params.get("keywords", [])
         try:
-            return await self.ai_filter.is_relevant(keywords, item.title)
+            # 09.09.2026: image_url раніше не передавався взагалі — усі
+            # "vision"-моделі фактично класифікували лише за назвою
+            # оголошення, фото ніколи не йшло в запит.
+            return await self.ai_filter.is_relevant(
+                keywords, item.title, image_url=getattr(item, "image_url", None)
+            )
         except Exception:
             logger.exception("AI filter crashed unexpectedly; treating as relevant")
             return True

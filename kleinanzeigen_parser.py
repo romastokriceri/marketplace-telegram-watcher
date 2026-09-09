@@ -48,6 +48,23 @@ PETS_ALLOWED = "✅ Дозволено"
 PETS_FORBIDDEN_LABEL = "❌ Заборонено"
 PETS_UNKNOWN = "❓ Не вказано"
 
+# 09.09.2026: повернуто з попередньої версії парсера. Ознаки того, що сайт
+# віддав сторінку антибот-захисту/капчі, а не результати пошуку. У такому
+# випадку HTTP-статус часто все одно 200, тому по коду відповіді це не
+# відрізнити — треба дивитись у вміст сторінки. Без цієї перевірки лог
+# показував лише "found 0 ads" без жодної підказки, блокування це чи
+# застарілі селектори.
+_BLOCK_MARKERS = (
+    "captcha",
+    "datadome",
+    "access denied",
+    "zugriff verweigert",
+    "ungewöhnlicher datenverkehr",
+    "bot-erkennung",
+    "please verify you are a human",
+    "geo.captcha-delivery.com",
+)
+
 
 def _slugify(keywords: list[str]) -> str:
     text = " ".join(keywords).strip().lower()
@@ -124,8 +141,9 @@ class KleinanzeigenParser(Parser):
     def _fetch_sync(self, url: str) -> List[Item]:
         html = self._fetch_page(url)
         if not html:
+            logger.warning("Kleinanzeigen: no HTML received for %s (see errors above)", url)
             return []
-        return self._parse_listings(html)
+        return self._parse_listings(html, url)
 
     def _fetch_page(self, url: str) -> str | None:
         with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=25) as client:
@@ -158,14 +176,38 @@ class KleinanzeigenParser(Parser):
 
         return None
 
-    def _parse_listings(self, html: str) -> List[Item]:
+    def _parse_listings(self, html: str, url: str = "") -> List[Item]:
         soup = BeautifulSoup(html, "html.parser")
         items: List[Item] = []
         skipped_bad_url = 0
 
+        # 09.09.2026: перевіряємо на антибот/капчу ДО спроби парсити —
+        # status 200 не гарантує, що це справжня сторінка результатів.
+        lowered = html.lower()
+        hit = next((marker for marker in _BLOCK_MARKERS if marker in lowered), None)
+        if hit:
+            logger.error(
+                "Kleinanzeigen: response for %s looks like an anti-bot/captcha page "
+                "(matched marker: %r). Selectors will not find real ads here - "
+                "this is almost certainly why you see 0 ads. Page title: %r",
+                url, hit, (soup.title.get_text(strip=True) if soup.title else None),
+            )
+
         elements = soup.select("article.aditem, li.aditem")
         if not elements:
             elements = soup.select("[data-adid]")
+
+        if not elements and not hit:
+            # 09.09.2026: якщо елементів немає і жоден block-marker не
+            # спрацював, це або застарілі селектори, або справді 0
+            # результатів — без цього логу різницю було неможливо побачити.
+            logger.warning(
+                "Kleinanzeigen: 0 matching elements for %s. Page title: %r. "
+                "First 300 chars of body: %s",
+                url,
+                (soup.title.get_text(strip=True) if soup.title else None),
+                soup.get_text(" ", strip=True)[:300],
+            )
 
         for el in elements:
             try:

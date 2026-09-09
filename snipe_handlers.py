@@ -18,6 +18,7 @@ from telegram.ext import CommandHandler, ContextTypes
 
 import accounts_db
 import snipes_db
+import stats
 from config import Config
 from ebay_token import ensure_fresh_token
 from ebay_trading import EbayTradingError, get_item_status
@@ -198,6 +199,8 @@ async def cancel_snipe_command(update: Update, context: ContextTypes.DEFAULT_TYP
     config: Config = context.application.bot_data["config"]
     snipe_id = int(context.args[0])
     ok = snipes_db.cancel_snipe(snipe_id, user.chat_id, config.snipes_db_path)
+    if ok:
+        await stats.record_snipe_outcome_async("cancelled", config.stats_db_path)
     await update.effective_message.reply_text(
         f"Снайп #{snipe_id} скасовано." if ok else
         "Не знайдено серед твоїх активних снайпів (або вже вистрілив)."

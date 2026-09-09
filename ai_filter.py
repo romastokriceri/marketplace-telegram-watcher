@@ -16,18 +16,21 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # (вочевидь, видалена з тіру) — замінена на дійсно присутні зараз
 # vision-моделі, відсортовані за якістю в їхньому ж рейтингу.
 #
-# Порядок має значення: спершу якісніші vision-моделі, останнім —
-# openrouter/free (роутер OpenRouter, який сам підбирає доступну free
-# vision-модель) як універсальний fallback, коли всі перелічені вище
-# недоступні/видалені з тіру/вичерпали ліміт. Безкоштовний каталог
-# OpenRouter регулярно змінюється (моделі видаляють без попередження),
-# тому список краще тримати з кількома незалежними кандидатами, а не
-# з однієї моделі.
+# 09.09.2026: minimax/minimax-m3:free теж прибрано — модель більше не
+# доступна безкоштовно (404, "use minimax/minimax-m3 instead" — це вже
+# платний слаг). Порядок має значення: спершу якісніші vision-моделі,
+# останнім — openrouter/free (роутер OpenRouter, який сам підбирає
+# доступну free vision-модель) як універсальний fallback, коли всі
+# перелічені вище недоступні/видалені з тіру/вичерпали ліміт. Безкоштовний
+# каталог OpenRouter регулярно змінюється (моделі видаляють без
+# попередження), тому список краще тримати з кількома незалежними
+# кандидатами, а не з однієї моделі.
 DEFAULT_MODELS: tuple[str, ...] = (
-    "minimax/minimax-m3:free",
     "thinkingmachines/inkling-small:free",
+    "thinkingmachines/inkling:free",
     "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "dots-studio/dots-3-note-preview:free",
     "openrouter/free",
 )
 
@@ -208,8 +211,15 @@ class AiFilter:
             self._rotation_start = (self.models.index(model) + 1) % len(self.models)
 
             try:
+                # AttributeError додано 09.09.2026: OpenRouter іноді віддає
+                # HTTP 200 з "content": null (порожня відповідь моделі, не
+                # помилка формату) — KeyError/IndexError/TypeError це НЕ
+                # ловили, .strip() падав на None некотченим і вилітав аж до
+                # scheduler.py, де AI filter вважався "crashed" на кожному
+                # товарі й усе фейлилось у fail-open "relevant" без ротації
+                # на наступну модель.
                 answer = data["choices"][0]["message"]["content"].strip().lower()
-            except (KeyError, IndexError, TypeError):
+            except (KeyError, IndexError, TypeError, AttributeError):
                 logger.warning(
                     "AI filter: %s unexpected response shape %r; trying next model",
                     model,

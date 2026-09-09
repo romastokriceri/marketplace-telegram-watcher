@@ -5,6 +5,21 @@ from datetime import datetime, timedelta, timezone
 
 DEFAULT_STATS_DB_PATH = "stats.db"
 
+# ── event_type константи для таблиці events (нижче) ─────────────────────────
+# Навмисно рядки, а не enum — так простіше додавати нові типи подій, не
+# зачіпаючи схему БД.
+EVENT_ITEM_FOUND = "item_found"
+EVENT_ITEM_POSTED = "item_posted"
+EVENT_ITEM_AI_FILTERED = "item_ai_filtered"
+EVENT_SNIPE_OUTCOME = "snipe_outcome"
+EVENT_ERROR = "error"
+
+# Дозволені значення detail для EVENT_SNIPE_OUTCOME — тримаємо тут одним
+# місцем, щоб record_snipe_outcome і daily_summary завжди рахували ті самі
+# статуси (won/lost навмисно НЕ тут: вони наразі не визначаються
+# автоматично, див. README → eBay Auction Sniping).
+SNIPE_OUTCOMES = ("fired", "failed", "cancelled")
+
 
 def init_stats_db(db_path: str = DEFAULT_STATS_DB_PATH) -> None:
     with sqlite3.connect(db_path) as conn:
@@ -16,6 +31,25 @@ def init_stats_db(db_path: str = DEFAULT_STATS_DB_PATH) -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
+        )
+        # Генеричний журнал подій поверх requests (яку не чіпаємо, щоб не
+        # зламати вже наявні виклики record_request/requests_per_minute).
+        # platform і detail можуть бути порожніми — не всі події прив'язані
+        # до платформи (напр. record_error("sniper", ...)).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_type_created "
+            "ON events(event_type, created_at)"
         )
         conn.commit()
 
@@ -44,3 +78,184 @@ def requests_per_minute(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> 
             (platform, since.strftime("%Y-%m-%d %H:%M:%S")),
         ).fetchone()
     return int(row[0])
+
+
+# ── Генеричний журнал подій (нове) ───────────────────────────────────────────
+
+def record_event(
+    event_type: str,
+    platform: str = "",
+    detail: str = "",
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> None:
+    init_stats_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO events (event_type, platform, detail) VALUES (?, ?, ?)",
+            (event_type, platform, detail),
+        )
+        conn.commit()
+
+
+async def record_event_async(
+    event_type: str,
+    platform: str = "",
+    detail: str = "",
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> None:
+    await asyncio.to_thread(record_event, event_type, platform, detail, db_path)
+
+
+# ── Зручні обгортки під конкретні події (щоб виклики в коді читались, а не
+# розшифровувались) ──────────────────────────────────────────────────────────
+
+def record_item_found(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    record_event(EVENT_ITEM_FOUND, platform=platform, db_path=db_path)
+
+
+async def record_item_found_async(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    await record_event_async(EVENT_ITEM_FOUND, platform=platform, db_path=db_path)
+
+
+def record_item_posted(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    record_event(EVENT_ITEM_POSTED, platform=platform, db_path=db_path)
+
+
+async def record_item_posted_async(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    await record_event_async(EVENT_ITEM_POSTED, platform=platform, db_path=db_path)
+
+
+def record_item_ai_filtered(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    record_event(EVENT_ITEM_AI_FILTERED, platform=platform, db_path=db_path)
+
+
+async def record_item_ai_filtered_async(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    await record_event_async(EVENT_ITEM_AI_FILTERED, platform=platform, db_path=db_path)
+
+
+def record_snipe_outcome(status: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    """status: 'fired' | 'failed' | 'cancelled' (див. SNIPE_OUTCOMES).
+    'won'/'lost' навмисно не приймаються тут — вони не визначаються
+    автоматично (див. README), тож рахувати їх звідси було б оманливо."""
+    if status not in SNIPE_OUTCOMES:
+        raise ValueError(f"Невідомий snipe outcome {status!r}, очікувалось одне з {SNIPE_OUTCOMES}")
+    record_event(EVENT_SNIPE_OUTCOME, platform="ebay", detail=status, db_path=db_path)
+
+
+async def record_snipe_outcome_async(status: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    if status not in SNIPE_OUTCOMES:
+        raise ValueError(f"Невідомий snipe outcome {status!r}, очікувалось одне з {SNIPE_OUTCOMES}")
+    await record_event_async(EVENT_SNIPE_OUTCOME, platform="ebay", detail=status, db_path=db_path)
+
+
+def record_error(source: str, detail: str = "", db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    record_event(EVENT_ERROR, platform=source, detail=detail, db_path=db_path)
+
+
+async def record_error_async(source: str, detail: str = "", db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+    await record_event_async(EVENT_ERROR, platform=source, detail=detail, db_path=db_path)
+
+
+# ── Запити для відображення (напр. в /stats) ─────────────────────────────────
+
+def _since_str(hours: float) -> str:
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    return since.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def counts_per_platform(
+    event_type: str,
+    since_hours: float = 24.0,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> dict[str, int]:
+    """Скільки подій event_type за останні since_hours, згруповано по platform."""
+    init_stats_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT platform, COUNT(*)
+            FROM events
+            WHERE event_type = ? AND datetime(created_at) >= datetime(?)
+            GROUP BY platform
+            """,
+            (event_type, _since_str(since_hours)),
+        ).fetchall()
+    return {platform: int(count) for platform, count in rows}
+
+
+def snipe_outcome_counts(
+    since_hours: float = 24.0, db_path: str = DEFAULT_STATS_DB_PATH
+) -> dict[str, int]:
+    """{'fired': N, 'failed': N, 'cancelled': N} за останні since_hours —
+    завжди повертає всі три ключі, навіть якщо якийсь = 0."""
+    init_stats_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT detail, COUNT(*)
+            FROM events
+            WHERE event_type = ? AND datetime(created_at) >= datetime(?)
+            GROUP BY detail
+            """,
+            (EVENT_SNIPE_OUTCOME, _since_str(since_hours)),
+        ).fetchall()
+    counts = {status: 0 for status in SNIPE_OUTCOMES}
+    for status, count in rows:
+        if status in counts:
+            counts[status] = int(count)
+    return counts
+
+
+def error_counts(
+    since_hours: float = 24.0, db_path: str = DEFAULT_STATS_DB_PATH
+) -> dict[str, int]:
+    """{source: count} за останні since_hours."""
+    init_stats_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT platform, COUNT(*)
+            FROM events
+            WHERE event_type = ? AND datetime(created_at) >= datetime(?)
+            GROUP BY platform
+            """,
+            (EVENT_ERROR, _since_str(since_hours)),
+        ).fetchall()
+    return {source: int(count) for source, count in rows}
+
+
+def daily_summary(
+    platforms: tuple[str, ...] = ("ebay", "vinted", "kleinanzeigen"),
+    since_hours: float = 24.0,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> dict:
+    """Один словник з усім, що потрібно для тексту /stats — щоб не збирати
+    кожну цифру окремим викликом у telegram_bot.py:
+
+    {
+      "requests_per_minute": {"ebay": N, "vinted": N, "kleinanzeigen": N},
+      "items_found":         {...за since_hours...},
+      "items_posted":        {...},
+      "items_ai_filtered":   {...},
+      "snipe_outcomes":      {"fired": N, "failed": N, "cancelled": N},
+      "errors":              {source: N, ...},
+    }
+
+    Платформи, для яких за період не було жодної події, все одно присутні
+    в кожному словнику з 0 — щоб текст /stats не "стрибав" за структурою.
+    """
+    found = counts_per_platform(EVENT_ITEM_FOUND, since_hours, db_path)
+    posted = counts_per_platform(EVENT_ITEM_POSTED, since_hours, db_path)
+    ai_filtered = counts_per_platform(EVENT_ITEM_AI_FILTERED, since_hours, db_path)
+
+    def _fill(d: dict[str, int]) -> dict[str, int]:
+        return {p: d.get(p, 0) for p in platforms}
+
+    return {
+        "requests_per_minute": {p: requests_per_minute(p, db_path) for p in platforms},
+        "items_found": _fill(found),
+        "items_posted": _fill(posted),
+        "items_ai_filtered": _fill(ai_filtered),
+        "snipe_outcomes": snipe_outcome_counts(since_hours, db_path),
+        "errors": error_counts(since_hours, db_path),
+    }
