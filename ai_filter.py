@@ -126,14 +126,20 @@ class AiFilter:
 
     def _ordered_models(self) -> list[str]:
         """Round-robin починаючи з _rotation_start (рівномірний розподіл
-        навантаження між моделями), моделі в кулдауні — в кінець списку,
-        а не викидаються повністю (раптом інші теж впадуть)."""
+        навантаження між моделями). 09.09.2026: раніше моделі в кулдауні
+        просто відсувались у кінець списку, але й далі поверталися й
+        реально викликались у is_relevant()/chat_completion() — cooldown
+        рахувався, але ніде не перевірявся перед запитом. При масовому
+        напливі товарів це означало, що КОЖЕН айтем все одно бив по вже
+        відомо мертвій/залімітованій моделі, замість пропустити її до
+        завершення кулдауну. Тепер моделі в кулдауні виключаються з
+        видачі повністю; якщо в кулдауні всі - цикл у is_relevant() просто
+        не зробить жодної спроби й одразу піде у fail-open, не витрачаючи
+        зайвих запитів на моделі, які й так відхилять."""
         now = time.monotonic()
         n = len(self.models)
         rotated = [self.models[(self._rotation_start + i) % n] for i in range(n)]
-        ready = [m for m in rotated if self._cooldown_until.get(m, 0.0) <= now]
-        cooling = [m for m in rotated if m not in ready]
-        return ready + cooling
+        return [m for m in rotated if self._cooldown_until.get(m, 0.0) <= now]
 
     async def is_relevant(
         self, keywords: list[str], title: str, image_url: str | None = None

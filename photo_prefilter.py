@@ -81,6 +81,32 @@ class ClipVerdict:
     passed: bool
 
 
+# 09.09.2026: раніше кожен PhotoPrefilter() у __init__ викликав
+# open_clip.create_model_and_transforms() напряму — тобто вантажив ~350MB
+# ваг моделі з нуля. У продакшені PhotoPrefilter створюється ОКРЕМО на
+# кожен унікальний набір keywords (різні watches шукають різне), тож без
+# кешу кожен новий watch (і навіть один і той самий після рестарту
+# процесу) повторно тягнув би ваги з диска/мережі. Сам текстовий
+# embedding (encode_text) дешевий і рахується щоразу окремо — кешується
+# тільки важка частина (модель+preprocess+tokenizer), яка від
+# positive_prompts не залежить.
+_MODEL_CACHE: dict[tuple[str, str], tuple] = {}
+
+
+def _load_clip(model_name: str, pretrained: str):
+    key = (model_name, pretrained)
+    cached = _MODEL_CACHE.get(key)
+    if cached is None:
+        model, _, preprocess = open_clip.create_model_and_transforms(
+            model_name, pretrained=pretrained
+        )
+        tokenizer = open_clip.get_tokenizer(model_name)
+        model.eval()
+        cached = (model, preprocess, tokenizer)
+        _MODEL_CACHE[key] = cached
+    return cached
+
+
 class PhotoPrefilter:
     """
     positive_prompts — текстові описи того, що ви ШУКАЄТЕ на фото
@@ -102,11 +128,7 @@ class PhotoPrefilter:
         model_name: str = "ViT-B-32",
         pretrained: str = "laion2b_s34b_b79k",
     ):
-        self.model, _, self.preprocess = open_clip.create_model_and_transforms(
-            model_name, pretrained=pretrained
-        )
-        self.tokenizer = open_clip.get_tokenizer(model_name)
-        self.model.eval()
+        self.model, self.preprocess, self.tokenizer = _load_clip(model_name, pretrained)
 
         merged_negative = list(DEFAULT_NEGATIVE_PROMPTS)
         for prompt in negative_prompts or []:

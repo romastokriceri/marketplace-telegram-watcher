@@ -2,8 +2,13 @@ import asyncio
 import json
 import logging
 import random
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
 
 try:
     from zoneinfo import ZoneInfo
@@ -24,11 +29,27 @@ from kleinanzeigen_parser import KleinanzeigenParser
 from telegram_poster import post_item
 from vinted_parser import VintedParser
 
+# 09.09.2026: photo_prefilter.py потребує важких залежностей
+# (torch/open_clip/pillow), яких може не бути встановлено (це опційна
+# фіча, вмикається через PHOTO_PREFILTER_ENABLED). За тим самим
+# fail-safe принципом, що й решта інтеграцій тут — відсутність
+# залежностей не має валити увесь бот, лише вимикати саме цю фічу з
+# явним попередженням у лог (див. Scheduler.__init__).
+try:
+    from photo_prefilter import ClipVerdict, PhotoPrefilter, passes_basic_checks
+    _PHOTO_PREFILTER_IMPORT_ERROR: Exception | None = None
+except ImportError as exc:  # pragma: no cover
+    ClipVerdict = None  # type: ignore[assignment,misc]
+    PhotoPrefilter = None  # type: ignore[assignment,misc]
+    passes_basic_checks = None  # type: ignore[assignment]
+    _PHOTO_PREFILTER_IMPORT_ERROR = exc
+
 
 logger = logging.getLogger(__name__)
 
 NIGHT_PAUSE_PLATFORMS = frozenset({"ebay"})
 AI_REJECTED_TAG = "AI_FILTER_REJECTED"
+PHOTO_PREFILTER_DOWNLOAD_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass
@@ -65,6 +86,31 @@ class Scheduler:
             logger.info(
                 "AI filter enabled, models=%s", self.ai_filter.models
             )
+
+        # 09.09.2026: локальний CLIP-пре-фільтр фото (див. photo_prefilter.py)
+        # — відсіює завідомо нерелевантні фото (колекційні картки, скріншоти,
+        # людей, лого, порожні фото) ще ДО виклику лімітованого/платного
+        # vision-LLM у ai_filter.py, без жодного мережевого запиту. Сенс має
+        # лише разом з увімкненим AI-фільтром (інакше нема що економити).
+        self.photo_prefilter_enabled = (
+            config.photo_prefilter_enabled and PhotoPrefilter is not None
+        )
+        if config.photo_prefilter_enabled and PhotoPrefilter is None:
+            logger.warning(
+                "PHOTO_PREFILTER_ENABLED=1, but photo_prefilter.py dependencies "
+                "are not importable (%s) — photo pre-filtering is DISABLED, "
+                "every photo will go straight to the AI vision filter as "
+                "before. Run: pip install open_clip_torch torch pillow",
+                _PHOTO_PREFILTER_IMPORT_ERROR,
+            )
+        elif self.photo_prefilter_enabled:
+            logger.info("Photo pre-filter enabled (local CLIP zero-shot, no API calls)")
+        # Кеш PhotoPrefilter per унікальний набір keywords — побудова
+        # text-embedding для нового набору keywords дешева, але сама CLIP-
+        # модель (~350MB ваг) кешується всередині photo_prefilter._load_clip
+        # окремо і спільно для всіх записів цього словника.
+        self._photo_prefilters: dict[tuple[str, ...], "PhotoPrefilter"] = {}
+
         self.parsers: dict[str, Parser] = {
             "ebay": EbayParser(
                 app_id=config.ebay_client_id,
@@ -332,6 +378,109 @@ class Scheduler:
             return False
         return True
 
+    def _get_photo_prefilter(self, keywords: list[str]) -> "PhotoPrefilter | None":
+        """Лениво будує і кешує PhotoPrefilter для конкретного набору
+        keywords (звідси автоматично генеруються positive_prompts). Без
+        keywords (напр. Kleinanzeigen-watch, збережений лише як готовий
+        url без розпізнаного слова) будувати CLIP-промпти нема з чого —
+        пре-фільтр для такого watch просто пропускається (fallback на
+        звичайний ai_filter, як і раніше)."""
+        if not keywords:
+            return None
+        key = tuple(sorted(k.lower() for k in keywords))
+        prefilter = self._photo_prefilters.get(key)
+        if prefilter is not None:
+            return prefilter
+
+        positive_prompts = [f"a photo of {kw}" for kw in keywords]
+        try:
+            prefilter = PhotoPrefilter(positive_prompts=positive_prompts)
+        except Exception:
+            logger.exception(
+                "Photo pre-filter: failed to build CLIP prompts for "
+                "keywords=%s; skipping pre-filter for this watch",
+                keywords,
+            )
+            return None
+        self._photo_prefilters[key] = prefilter
+        return prefilter
+
+    async def _download_image(self, url: str) -> Path | None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=PHOTO_PREFILTER_DOWNLOAD_TIMEOUT_SECONDS
+            ) as client:
+                response = await client.get(url)
+                response.raise_for_status()
+        except Exception as exc:
+            logger.warning("Photo pre-filter: failed to download %s: %s", url, exc)
+            return None
+
+        suffix = Path(urlparse(url).path).suffix or ".jpg"
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        try:
+            tmp.write(response.content)
+        finally:
+            tmp.close()
+        return Path(tmp.name)
+
+    async def _photo_prefilter_verdict(
+        self, item: Item, keywords: list[str]
+    ) -> bool | None:
+        """None = непереконливо/пропущено (фіча вимкнена, немає фото,
+        завантаження/базові перевірки не пройшли) — за замовчуванням падає
+        назад на звичайний ai_filter, як і раніше.
+        True = CLIP вважає фото схожим на шуканий товар — теж падає далі
+        на ai_filter.is_relevant() як фінальну перевірку.
+        False = CLIP впевнено розпізнав явний "сміттєвий" клас (картка,
+        скріншот, людина, лого, порожнє фото) — готовий вердикт
+        "нерелевантно" без витрати ліміту vision-LLM."""
+        if not self.photo_prefilter_enabled:
+            return None
+
+        image_url = getattr(item, "image_url", None)
+        if not image_url:
+            return None
+
+        prefilter = self._get_photo_prefilter(keywords)
+        if prefilter is None:
+            return None
+
+        path = await self._download_image(image_url)
+        if path is None:
+            return None
+
+        try:
+            basic_ok = await asyncio.to_thread(passes_basic_checks, path)
+            if not basic_ok:
+                # Бите/занадто дрібне/дивної форми фото — це не сигнал про
+                # релевантність товару, лише про якість самого файлу.
+                # Не блокуємо на цьому, просто йдемо далі як зазвичай.
+                return None
+            verdict: ClipVerdict = await asyncio.to_thread(prefilter.classify, path)
+        except Exception:
+            logger.exception(
+                "Photo pre-filter: classify failed for %s:%s; skipping pre-filter",
+                item.platform,
+                item.item_id,
+            )
+            return None
+        finally:
+            path.unlink(missing_ok=True)
+
+        if verdict.passed:
+            return True
+
+        logger.info(
+            "Photo pre-filter: rejected %s:%s before AI filter "
+            "(label=%r, score=%.2f) — saved one vision-LLM call",
+            item.platform,
+            item.item_id,
+            verdict.label,
+            verdict.score,
+        )
+        return False
+
     async def _is_relevant(
         self, item: Item, params: dict, owner_chat_id: int | None
     ) -> bool:
@@ -347,6 +496,17 @@ class Scheduler:
             return True
 
         keywords = params.get("keywords", [])
+
+        # 09.09.2026: локальний CLIP пре-фільтр (без API-запитів) — якщо
+        # він впевнено каже "це не той товар" (картка/скріншот/лого/людина/
+        # порожнє фото), довіряємо цьому й НЕ витрачаємо виклик до
+        # лімітованого OpenRouter vision-фільтра. В усіх інших випадках
+        # (True або None) поведінка не змінюється — падаємо на ai_filter,
+        # як і раніше.
+        photo_verdict = await self._photo_prefilter_verdict(item, keywords)
+        if photo_verdict is False:
+            return False
+
         try:
             # 09.09.2026: image_url раніше не передавався взагалі — усі
             # "vision"-моделі фактично класифікували лише за назвою

@@ -231,15 +231,24 @@ def parse_kleinanzeigen_link(url: str) -> dict:
     """Kleinanzeigen кодує ціну і ключове слово в шляху, не в query:
     /s-<keyword>/preis:<min>:<max>/k0
 
-    Використовується лише для показу короткого підсумку (ключові слова,
-    ціна) користувачу. Реальний запит до Kleinanzeigen робиться по
-    ПОВНОМУ оригінальному посиланню (watch.url) — з усіма фільтрами
-    (район, кімнати, площа тощо), які цей парсер не розбирає.
+    keywords/price_min/price_max тут — лише для показу короткого підсумку
+    користувачу (watch_summary_text). Реальний запит планувальника має йти
+    по ПОВНОМУ оригінальному посиланню (з районом, кімнатами, площею тощо,
+    яких цей парсер не розбирає) — тому кладемо сирий url прямо в params.
+
+    09.09.2026: раніше url зберігався ОКРЕМИМ полем watch.url у БД, але
+    scheduler.py бере запит виключно з watch.params_json і ніколи не читав
+    watch.url — тому реальний HTTP-запит ішов по урізаному
+    keywords+price_min+price_max (build_search_url), без категорії,
+    локації й фільтрів користувача, і Kleinanzeigen повертав 0 оголошень
+    (бо "keyword" сприймався буквально, а не як фільтр). Тепер params["url"]
+    саме той ключ, який KleinanzeigenParser.fetch() перевіряє першим і
+    використовує напряму, якщо він є.
     """
     parsed = urlparse(url)
     path = parsed.path
 
-    params: dict = {}
+    params: dict = {"url": url}
 
     price_match = re.search(r"/preis:(\d*):(\d*)/", path)
     if price_match:

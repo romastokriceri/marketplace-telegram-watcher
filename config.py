@@ -63,6 +63,22 @@ class Config:
                                    # (/ai_filter on|off), незалежний від
                                    # глобального AI_FILTER_ENABLED — той
                                    # лишається головним рубильником.
+    photo_prefilter_enabled: bool  # локальний CLIP zero-shot пре-фільтр
+                                    # фото (photo_prefilter.py) — відсіює
+                                    # завідомо нерелевантні фото (картки,
+                                    # скріншоти, людей, лого) ще ДО
+                                    # виклику vision-LLM через AiFilter,
+                                    # без жодного мережевого запиту. Діє
+                                    # лише коли AI_FILTER_ENABLED теж
+                                    # увімкнено (сенс лише як економія
+                                    # перед ним) і лише для watches, де є
+                                    # keywords (з них будуються
+                                    # positive_prompts). Потребує важких
+                                    # залежностей (torch/open_clip/pillow)
+                                    # — якщо вони не встановлені,
+                                    # scheduler.py сам це виявить і
+                                    # відключить фічу з попередженням у
+                                    # лог, не падаючи.
     day_start_hour: int
     night_start_hour: int
     day_target_rpm: float  # DEPRECATED: більше не читається scheduler'ом,
@@ -111,6 +127,7 @@ def load_config() -> Config:
         ai_filter_prefs_db_path=os.getenv(
             "AI_FILTER_PREFS_DB_PATH", "data/ai_filter_prefs.db"
         ),
+        photo_prefilter_enabled=_bool_env(os.getenv("PHOTO_PREFILTER_ENABLED", "0")),
         day_start_hour=int(os.getenv("DAY_START_HOUR", "8")),
         night_start_hour=int(os.getenv("NIGHT_START_HOUR", "22")),
         day_target_rpm=float(os.getenv("DAY_TARGET_RPM", "2.5")),
