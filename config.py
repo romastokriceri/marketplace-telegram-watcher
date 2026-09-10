@@ -49,6 +49,14 @@ class Config:
     vinted_poll_seconds: int
     kleinanzeigen_poll_seconds: int
     poll_jitter_seconds: int
+    # 10.09.2026: eBay-аукціони (buyingOptions=AUCTION) раніше йшли в той
+    # самий потік, що й fixed-price лоти, невідрізненними одне від одного —
+    # окремого призначення для них не існувало. Коли True, ebay_parser
+    # позначені як AUCTION Item'и в scheduler._post_destination йдуть
+    # напряму в особистий чат власника watch (watch.owner_chat_id), а не в
+    # груповий "ebay"-топік — аукціон типово вимагає швидкої особистої
+    # реакції (сніп), тож не має сенсу губити його серед fixed-price потоку.
+    ebay_auction_to_owner_dm: bool
     ai_filter_enabled: bool
     openrouter_api_key: str
     openrouter_model: str      # DEPRECATED: більше не читається AiFilter'ом
@@ -120,6 +128,7 @@ def load_config() -> Config:
         vinted_poll_seconds=int(os.getenv("VINTED_POLL_SECONDS", "5")),
         kleinanzeigen_poll_seconds=int(os.getenv("KLEINANZEIGEN_POLL_SECONDS", "60")),
         poll_jitter_seconds=int(os.getenv("POLL_JITTER_SECONDS", "2")),
+        ebay_auction_to_owner_dm=_bool_env(os.getenv("EBAY_AUCTION_TO_OWNER_DM", "1")),
         ai_filter_enabled=_bool_env(os.getenv("AI_FILTER_ENABLED", "0")),
         openrouter_api_key=os.getenv("OPENROUTER_API_KEY", ""),
         openrouter_model=os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),

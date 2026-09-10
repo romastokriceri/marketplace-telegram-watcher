@@ -53,6 +53,15 @@ class EbayParser(Parser):
         "EBAY_US": "www.ebay.com",
     }
 
+    # 10.09.2026: без явного sort Browse API повертає Best Match — той самий
+    # топ-20/50 по релевантності майже не змінюється між циклами поллінгу,
+    # тож Dedupe відкидає майже все як "вже бачене" і нових оголошень
+    # практично не з'являється (звідси "4 в годину" замість очікуваних
+    # десятків). newlyListed сортує за часом виставлення лоту — саме це
+    # потрібно для watcher'а нових оголошень, а не для одноразового пошуку.
+    DEFAULT_SORT = "newlyListed"
+    DEFAULT_LIMIT = "50"
+
     def __init__(self, app_id: str, app_secret: str, environment: str | None = None):
         self.app_id = app_id
         self.app_secret = app_secret
@@ -128,6 +137,18 @@ class EbayParser(Parser):
         domain = self.MARKETPLACE_WEB_DOMAINS.get(marketplace_id, "www.ebay.com")
         return f"https://{domain}/itm/{legacy_id}"
 
+    @staticmethod
+    def _resolve_listing_type(raw: dict) -> str:
+        """buyingOptions від Browse API — список, напр. ["AUCTION"],
+        ["FIXED_PRICE"], або ["AUCTION", "FIXED_PRICE"] (лот з Buy It Now
+        поряд з аукціоном — CLASSIFIED_AD теж технічно можливий, але для
+        DE/UK/FR/US не зустрічається). Якщо AUCTION присутній у списку
+        взагалі — вважаємо лот аукціоном: саме ставки на нього потребують
+        окремої, швидшої уваги власника (див. scheduler._post_destination),
+        незалежно від того, чи є там ще й Buy It Now."""
+        buying_options = raw.get("buyingOptions") or []
+        return "AUCTION" if "AUCTION" in buying_options else "FIXED_PRICE"
+
     async def fetch(
         self,
         keywords: list[str],
@@ -138,7 +159,8 @@ class EbayParser(Parser):
     ) -> List[Item]:
         params = {
             "q": " ".join(keywords),
-            "limit": "20",
+            "limit": self.DEFAULT_LIMIT,
+            "sort": self.DEFAULT_SORT,
         }
         filters: list[str] = []
         if price_min is not None or price_max is not None:
@@ -186,14 +208,16 @@ class EbayParser(Parser):
 
         raw_items = data.get("itemSummaries", [])
         logger.info(
-            "eBay search q=%r marketplace=%s -> %d itemSummaries, total=%s",
+            "eBay search q=%r marketplace=%s sort=%s -> %d itemSummaries, total=%s",
             params["q"],
             marketplace_id,
+            params["sort"],
             len(raw_items),
             data.get("total"),
         )
         items: List[Item] = []
         skipped_bad_url = 0
+        auction_count = 0
         for raw in raw_items:
             price_raw = raw.get("price", {})
             try:
@@ -206,6 +230,9 @@ class EbayParser(Parser):
             image = raw.get("image") or {}
             image_url = _upsize_ebay_image(image.get("imageUrl", ""))
             currency = price_raw.get("currency", "")
+            listing_type = self._resolve_listing_type(raw)
+            if listing_type == "AUCTION":
+                auction_count += 1
 
             if not item_id:
                 continue
@@ -224,10 +251,13 @@ class EbayParser(Parser):
                     currency=currency,
                     url=url,
                     image_url=image_url,
+                    listing_type=listing_type,
                 )
             )
 
         if skipped_bad_url:
             logger.warning("eBay: skipped %s items with unresolvable item url", skipped_bad_url)
+        if auction_count:
+            logger.info("eBay: %d/%d items in this batch are AUCTION listings", auction_count, len(items))
 
         return items

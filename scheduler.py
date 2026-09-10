@@ -321,7 +321,7 @@ class Scheduler:
             if not self._owner_can_receive(watch):
                 continue
             tag = AI_REJECTED_TAG if not relevant else watch.tag or None
-            destination = self._post_destination(watch, group.platform, relevant)
+            destination = self._post_destination(watch, group.platform, relevant, item)
             posted = await post_item(
                 item,
                 self.config.telegram_bot_token,
@@ -334,8 +334,25 @@ class Scheduler:
         return posted_any
 
     def _post_destination(
-        self, watch: Watch, platform: str, relevant: bool
+        self, watch: Watch, platform: str, relevant: bool, item: Item | None = None
     ) -> tuple[int, int | None]:
+        # 10.09.2026: eBay-аукціони (Item.listing_type == "AUCTION", див.
+        # ebay_parser._resolve_listing_type) раніше йшли в той самий
+        # груповий "ebay"-топік, що й fixed-price лоти, невідрізненними від
+        # решти потоку — власник фізично не бачив їх окремо. Аукціон
+        # типово вимагає швидкої особистої реакції (можливий /snipe), тому
+        # він летить напряму в особисті власника watch, обходячи звичайну
+        # групову топік-логіку нижче (і тег "AI_FILTER_REJECTED", якщо
+        # AI визнав лот нерелевантним, все одно лишається — юзер бачить
+        # позначку, але не втрачає сам аукціон).
+        if (
+            item is not None
+            and platform == "ebay"
+            and getattr(item, "listing_type", "FIXED_PRICE") == "AUCTION"
+            and self.config.ebay_auction_to_owner_dm
+        ):
+            return watch.owner_chat_id, None
+
         topic_key = platform if relevant else "ai_rejected"
         destination = group_topics.get_destination(
             watch.owner_chat_id,
