@@ -16,21 +16,18 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # (вочевидь, видалена з тіру) — замінена на дійсно присутні зараз
 # vision-моделі, відсортовані за якістю в їхньому ж рейтингу.
 #
-# 09.09.2026: minimax/minimax-m3:free теж прибрано — модель більше не
-# доступна безкоштовно (404, "use minimax/minimax-m3 instead" — це вже
-# платний слаг). Порядок має значення: спершу якісніші vision-моделі,
-# останнім — openrouter/free (роутер OpenRouter, який сам підбирає
-# доступну free vision-модель) як універсальний fallback, коли всі
-# перелічені вище недоступні/видалені з тіру/вичерпали ліміт. Безкоштовний
-# каталог OpenRouter регулярно змінюється (моделі видаляють без
-# попередження), тому список краще тримати з кількома незалежними
-# кандидатами, а не з однієї моделі.
+# Порядок має значення: спершу якісніші vision-моделі, останнім —
+# openrouter/free (роутер OpenRouter, який сам підбирає доступну free
+# vision-модель) як універсальний fallback, коли всі перелічені вище
+# недоступні/видалені з тіру/вичерпали ліміт. Безкоштовний каталог
+# OpenRouter регулярно змінюється (моделі видаляють без попередження),
+# тому список краще тримати з кількома незалежними кандидатами, а не
+# з однієї моделі.
 DEFAULT_MODELS: tuple[str, ...] = (
+    "minimax/minimax-m3:free",
     "thinkingmachines/inkling-small:free",
-    "thinkingmachines/inkling:free",
     "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "dots-studio/dots-3-note-preview:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     "openrouter/free",
 )
 
@@ -126,20 +123,14 @@ class AiFilter:
 
     def _ordered_models(self) -> list[str]:
         """Round-robin починаючи з _rotation_start (рівномірний розподіл
-        навантаження між моделями). 09.09.2026: раніше моделі в кулдауні
-        просто відсувались у кінець списку, але й далі поверталися й
-        реально викликались у is_relevant()/chat_completion() — cooldown
-        рахувався, але ніде не перевірявся перед запитом. При масовому
-        напливі товарів це означало, що КОЖЕН айтем все одно бив по вже
-        відомо мертвій/залімітованій моделі, замість пропустити її до
-        завершення кулдауну. Тепер моделі в кулдауні виключаються з
-        видачі повністю; якщо в кулдауні всі - цикл у is_relevant() просто
-        не зробить жодної спроби й одразу піде у fail-open, не витрачаючи
-        зайвих запитів на моделі, які й так відхилять."""
+        навантаження між моделями), моделі в кулдауні — в кінець списку,
+        а не викидаються повністю (раптом інші теж впадуть)."""
         now = time.monotonic()
         n = len(self.models)
         rotated = [self.models[(self._rotation_start + i) % n] for i in range(n)]
-        return [m for m in rotated if self._cooldown_until.get(m, 0.0) <= now]
+        ready = [m for m in rotated if self._cooldown_until.get(m, 0.0) <= now]
+        cooling = [m for m in rotated if m not in ready]
+        return ready + cooling
 
     async def is_relevant(
         self, keywords: list[str], title: str, image_url: str | None = None
@@ -217,15 +208,8 @@ class AiFilter:
             self._rotation_start = (self.models.index(model) + 1) % len(self.models)
 
             try:
-                # AttributeError додано 09.09.2026: OpenRouter іноді віддає
-                # HTTP 200 з "content": null (порожня відповідь моделі, не
-                # помилка формату) — KeyError/IndexError/TypeError це НЕ
-                # ловили, .strip() падав на None некотченим і вилітав аж до
-                # scheduler.py, де AI filter вважався "crashed" на кожному
-                # товарі й усе фейлилось у fail-open "relevant" без ротації
-                # на наступну модель.
                 answer = data["choices"][0]["message"]["content"].strip().lower()
-            except (KeyError, IndexError, TypeError, AttributeError):
+            except (KeyError, IndexError, TypeError):
                 logger.warning(
                     "AI filter: %s unexpected response shape %r; trying next model",
                     model,

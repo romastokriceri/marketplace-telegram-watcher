@@ -43,4 +43,4 @@ deploy-podman.sh
 .vscode/
 .idea/
 
-response.json
+response.jsonscripts/diagnostics/

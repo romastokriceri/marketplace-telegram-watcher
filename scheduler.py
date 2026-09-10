@@ -27,6 +27,7 @@ from dedupe import Dedupe
 from ebay_parser import EbayParser
 from kleinanzeigen_parser import KleinanzeigenParser
 from telegram_poster import post_item
+from text_prefilter import text_verdict
 from vinted_parser import VintedParser
 
 # 09.09.2026: photo_prefilter.py потребує важких залежностей
@@ -496,6 +497,25 @@ class Scheduler:
             return True
 
         keywords = params.get("keywords", [])
+
+        # 10.09.2026: текстовий пре-фільтр (text_prefilter.py) — перший,
+        # найдешевший етап конвеєра (жодного мережевого запиту, рахується
+        # миттєво). False = впевнений reject за "сміттєвим" словом
+        # (дитячі товари/одяг/картки тощо, за спостереженнями власника
+        # бота) — далі НЕ йдемо ні на фото-пре-фільтр, ні на AI. True =
+        # впевнений accept (усі ключові слова в назві, жодного сміттєвого
+        # слова) — так само пропускаємо решту конвеєра. None = не
+        # переконливо, падаємо на фото-пре-фільтр, як і раніше.
+        text_result = text_verdict(item.title, keywords)
+        if text_result is not None:
+            logger.info(
+                "Text pre-filter: %s %s:%s before photo/AI (title=%r)",
+                "accepted" if text_result else "rejected",
+                item.platform,
+                item.item_id,
+                item.title,
+            )
+            return text_result
 
         # 09.09.2026: локальний CLIP пре-фільтр (без API-запитів) — якщо
         # він впевнено каже "це не той товар" (картка/скріншот/лого/людина/
