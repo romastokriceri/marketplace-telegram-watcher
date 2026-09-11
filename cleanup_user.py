@@ -37,6 +37,7 @@ TARGETS = [
     ("access_db_path", "users", "chat_id"),
     ("db_path", "watches", "owner_chat_id"),
     ("accounts_db_path", "user_accounts", "chat_id"),
+    ("accounts_db_path", "user_sessions", "chat_id"),
     ("snipes_db_path", "snipes", "owner_chat_id"),
 ]
 
@@ -94,17 +95,20 @@ def main() -> None:
 
     print(f"Прев'ю видалення для chat_id={args.chat_id}:\n")
     found_any = False
-    previews: dict[str, list[sqlite3.Row]] = {}
+    previews: dict[tuple[str, str], list[sqlite3.Row]] = {}
 
     for path_key, table, column in TARGETS:
         db_path = path_for[path_key]
         rows = _preview(db_path, table, column, args.chat_id)
-        previews[path_key] = rows
+        previews[(path_key, table)] = rows
         if rows:
             found_any = True
             print(f"  {db_path} :: {table} — {len(rows)} рядок(ів)")
             for row in rows:
-                print(f"      {dict(row)}")
+                shown = dict(row)
+                if shown.get("blob_enc"):
+                    shown["blob_enc"] = "<encrypted>"
+                print(f"      {shown}")
         else:
             print(f"  {db_path} :: {table} — нічого не знайдено")
 
@@ -130,7 +134,7 @@ def main() -> None:
 
     print()
     for path_key, table, column in TARGETS:
-        rows = previews[path_key]
+        rows = previews[(path_key, table)]
         if not rows:
             continue
         db_path = path_for[path_key]

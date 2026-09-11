@@ -314,7 +314,12 @@ class Scheduler:
         # припущення стане неправильним і relevant/prefs треба буде рахувати
         # окремо на кожного watch у циклі нижче.
         owner_chat_id = group.watches[0].owner_chat_id if group.watches else None
-        relevant = await self._is_relevant(item, group.params, owner_chat_id)
+        # 11.09.2026: тег теж беремо з watches[0] за тим самим припущенням
+        # "рівно 1 watch на групу" з коментаря вище — потрібен, щоб
+        # _is_relevant міг перевірити персональний виняток AI-фільтра саме
+        # для цього тегу (/ai_filter_tags), а не тільки глобальний /ai_filter.
+        tag_for_relevance = group.watches[0].tag if group.watches else None
+        relevant = await self._is_relevant(item, group.params, owner_chat_id, tag_for_relevance)
         posted_any = False
 
         for watch in group.watches:
@@ -500,7 +505,11 @@ class Scheduler:
         return False
 
     async def _is_relevant(
-        self, item: Item, params: dict, owner_chat_id: int | None
+        self,
+        item: Item,
+        params: dict,
+        owner_chat_id: int | None,
+        tag: str | None = None,
     ) -> bool:
         if not self.ai_filter.enabled:
             return True
@@ -508,10 +517,24 @@ class Scheduler:
         # 09.09.2026: раніше цей перемикач ніде не перевірявся — юзер міг
         # вимкнути собі AI-фільтр через /ai_filter off, і це не мало жодного
         # ефекту, бо ai_filter_prefs.py не викликався звідси взагалі.
-        if owner_chat_id is not None and not ai_filter_prefs.is_enabled(
-            owner_chat_id, self.ai_filter_prefs_db_path
-        ):
-            return True
+        # 11.09.2026: якщо у watch є тег — перевіряємо персональний виняток
+        # по тегу (/ai_filter_tags), який сам по собі вже враховує
+        # глобальний /ai_filter (is_tag_enabled falls back на is_enabled
+        # всередині). Без тегу (напр. Kleinanzeigen-watch без розпізнаного
+        # тегу) per-tag виключень бути не може — дивимось лише глобальний
+        # перемикач, як і раніше.
+        if owner_chat_id is not None:
+            filter_enabled_for_target = (
+                ai_filter_prefs.is_tag_enabled(
+                    owner_chat_id, tag, self.ai_filter_prefs_db_path
+                )
+                if tag
+                else ai_filter_prefs.is_enabled(
+                    owner_chat_id, self.ai_filter_prefs_db_path
+                )
+            )
+            if not filter_enabled_for_target:
+                return True
 
         keywords = params.get("keywords", [])
 

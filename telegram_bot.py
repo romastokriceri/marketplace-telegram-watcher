@@ -25,6 +25,7 @@ from telegram.ext import (
 import access
 import ai_filter_prefs
 import accounts_db
+import sessions_db
 import vinted_extractors
 from config import Config, load_config
 from db import (
@@ -73,6 +74,28 @@ MENU_ACCOUNTS = "🔐 Мої акаунти"
 MENU_ADMIN = "👥 Користувачі"
 
 ADMIN_ROLES = ("owner", "owner_client")
+
+VINTED_CONSENT_TEXT = (
+    "⚠️ <b>Vinted — custodial-сесія</b>\n\n"
+    "Це не OAuth. Бот збереже cookies вашого логіну (Playwright "
+    "storage_state) у зашифрованому вигляді. Той, хто має "
+    "<code>ACCOUNTS_ENCRYPTION_KEY</code> і файл БД, може діяти "
+    "від вашого імені на Vinted. Це суперечить ToS Vinted.\n\n"
+    "Логін у цьому меню не запускається. Спочатку "
+    "<code>python vinted_login_experiment.py login</code>, файл "
+    "<code>vinted_session.json</code> має лежати в теці бота на сервері, "
+    "потім — імпорт. Після імпорту видаліть plaintext-файл з диска.\n\n"
+    "Відключити = стерти сесію з БД."
+)
+
+ACCOUNTS_MENU_TEXT = (
+    "🔐 <b>Мої акаунти</b>\n\n"
+    "<b>eBay</b> — офіційний OAuth. Пароль бот не бачить, лише "
+    "токени з обмеженим scope.\n\n"
+    "<b>Vinted</b> — інша модель: зашифрована браузерна сесія, "
+    "не актор покупок (поки що). Підключення = згода, що оператор "
+    "може розшифрувати сесію."
+)
 
 # context.user_data keys:
 #   "pending_watch": {"platform": str, "params": dict, "url": str}
@@ -341,6 +364,26 @@ def tag_group_keyboard(watches: list[Watch], tag: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def ai_filter_tags_keyboard(
+    chat_id: int, tags: list[str], db_path: str
+) -> InlineKeyboardMarkup:
+    rows = []
+    for tag in tags:
+        enabled = ai_filter_prefs.is_tag_enabled(chat_id, tag, db_path)
+        icon = "✅" if enabled else "🚫"
+        safe_tag = tag.replace(":", "∶")
+        rows.append(
+            [InlineKeyboardButton(f"{icon} {tag}", callback_data=f"aifiltertag:toggle:{safe_tag}")]
+        )
+    rows.append(
+        [InlineKeyboardButton("🚫 Вимкнути на все одразу", callback_data="aifiltertag:all:off")]
+    )
+    rows.append(
+        [InlineKeyboardButton("✅ Увімкнути на все одразу", callback_data="aifiltertag:all:on")]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
 def delete_confirm_keyboard(watch_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -375,9 +418,7 @@ def user_row_keyboard(u: access.AccessUser) -> InlineKeyboardMarkup:
 
 
 def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup:
-    """Меню 'Мої акаунти': кожен користувач підключає СВІЙ eBay-акаунт
-    через OAuth (авторизація на сайті eBay, бот не бачить пароль).
-    Vinted поки не показуємо тут — для нього немає офіційного OAuth."""
+    """eBay — OAuth; Vinted — статус/згода/імпорт blob, без Playwright-актора."""
     rows = []
     ebay_linked = accounts_db.has_account(chat_id, "ebay", config.accounts_db_path)
     if ebay_linked:
@@ -390,6 +431,52 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
     else:
         auth_url = build_authorize_url(chat_id, config)
         rows.append([InlineKeyboardButton("➕ Підключити eBay", url=auth_url)])
+
+    vinted = sessions_db.list_sessions(
+        chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+    )
+    active = [s for s in vinted if s.status == sessions_db.STATUS_ACTIVE]
+    awaiting = [s for s in vinted if s.status == sessions_db.STATUS_AWAITING_IMPORT]
+    if active:
+        domains = ", ".join(s.domain for s in active)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"✅ Vinted ({domains})", callback_data="account:noop"
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🗑 Відключити Vinted", callback_data="account:unlink:vinted"
+                )
+            ]
+        )
+    elif awaiting:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "📥 Імпортувати vinted_session.json",
+                    callback_data="account:vinted:import",
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🗑 Скасувати Vinted", callback_data="account:unlink:vinted"
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "➕ Підключити Vinted", callback_data="account:vinted:consent"
+                )
+            ]
+        )
     return InlineKeyboardMarkup(rows)
 
 
@@ -708,12 +795,17 @@ async def tag_pauseall_callback(update: Update, context: ContextTypes.DEFAULT_TY
 async def show_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, user: access.AccessUser) -> None:
     config: Config = context.application.bot_data["config"]
     await update.effective_message.reply_text(
-        "🔐 <b>Мої акаунти</b>\n\n"
-        "Підключіть свій eBay-акаунт, щоб покупки йшли від вашого імені, "
-        "а не через акаунт власника бота. Бот ніколи не бачить ваш пароль — "
-        "авторизація відбувається напряму на сайті eBay.",
+        ACCOUNTS_MENU_TEXT,
         parse_mode="HTML",
         reply_markup=accounts_menu_keyboard(user.chat_id, config),
+    )
+
+
+async def _edit_accounts_menu(query, chat_id: int, config: Config, text: str) -> None:
+    await query.edit_message_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=accounts_menu_keyboard(chat_id, config),
     )
 
 
@@ -734,9 +826,82 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if data == "account:unlink:ebay":
         accounts_db.delete_account(chat_id, "ebay", config.accounts_db_path)
+        await _edit_accounts_menu(
+            query, chat_id, config, "🗑 eBay-акаунт відключено.\n\n" + ACCOUNTS_MENU_TEXT
+        )
+        return
+
+    if data == "account:vinted:consent":
         await query.edit_message_text(
-            "🗑 eBay-акаунт відключено.",
-            reply_markup=accounts_menu_keyboard(chat_id, config),
+            VINTED_CONSENT_TEXT,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "Так, зберігайте сесію",
+                            callback_data="account:vinted:consent_yes",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "Ні", callback_data="account:vinted:consent_no"
+                        )
+                    ],
+                ]
+            ),
+        )
+        return
+
+    if data == "account:vinted:consent_no":
+        await _edit_accounts_menu(query, chat_id, config, ACCOUNTS_MENU_TEXT)
+        return
+
+    if data == "account:vinted:consent_yes":
+        sessions_db.record_consent(
+            chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+        )
+        await _edit_accounts_menu(
+            query,
+            chat_id,
+            config,
+            "Згоду записано. Покладіть <code>vinted_session.json</code> "
+            "у робочу теку бота і натисніть імпорт.\n\n" + ACCOUNTS_MENU_TEXT,
+        )
+        return
+
+    if data == "account:vinted:import":
+        try:
+            domain = sessions_db.import_storage_state_file(
+                chat_id,
+                config.accounts_encryption_key,
+                path=sessions_db.DEFAULT_SESSION_IMPORT_PATH,
+                db_path=config.accounts_db_path,
+            )
+        except (sessions_db.SessionImportError, ValueError) as exc:
+            await _edit_accounts_menu(
+                query,
+                chat_id,
+                config,
+                f"Імпорт не вдався: {html.escape(str(exc))}\n\n" + ACCOUNTS_MENU_TEXT,
+            )
+            return
+        await _edit_accounts_menu(
+            query,
+            chat_id,
+            config,
+            f"✅ Vinted ({html.escape(domain)}) збережено зашифровано. "
+            "Видаліть <code>vinted_session.json</code> з диска сервера. "
+            "Покупок бот ще не робить.\n\n" + ACCOUNTS_MENU_TEXT,
+        )
+        return
+
+    if data == "account:unlink:vinted":
+        sessions_db.delete_platform(
+            chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+        )
+        await _edit_accounts_menu(
+            query, chat_id, config, "🗑 Vinted-сесію стерто.\n\n" + ACCOUNTS_MENU_TEXT
         )
         return
 
@@ -945,6 +1110,64 @@ async def ai_filter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     )
 
 
+async def ai_filter_tags_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Меню для точкового вимкнення/увімкнення AI-фільтра по обраних тегах
+    (на відміну від /ai_filter, який діє одразу на все). Показує кожен тег
+    юзера окремою кнопкою-перемикачем плюс "на все одразу" знизу."""
+    user = await _require_access(update, context)
+    if user is None:
+        return
+
+    config: Config = context.application.bot_data["config"]
+    tags = get_tags(config.db_path, owner_chat_id=user.chat_id)
+    if not tags:
+        await update.effective_message.reply_text(
+            "У тебе ще немає жодного тегу — спочатку додай watch."
+        )
+        return
+
+    await update.effective_message.reply_text(
+        "AI-фільтр релевантності по тегах.\n"
+        "✅ — фільтр працює на цьому тегу, 🚫 — вимкнений саме для нього.\n"
+        "Тисни на тег, щоб перемкнути.",
+        reply_markup=ai_filter_tags_keyboard(user.chat_id, tags, config.ai_filter_prefs_db_path),
+    )
+
+
+async def ai_filter_tag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    config: Config = context.application.bot_data["config"]
+    chat_id = update.effective_chat.id
+
+    user = await _get_active_user(chat_id, config)
+    if user is None:
+        await query.edit_message_text("🔒 Немає доступу.")
+        return
+
+    parts = (query.data or "").split(":", 2)
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "all":
+        turn_on = len(parts) > 2 and parts[2] == "on"
+        # "на все одразу" скидає персональні винятки по тегах і керує лише
+        # глобальним /ai_filter — щоб старі тег-виключення не заважали
+        # читати новий загальний стан.
+        ai_filter_prefs.clear_tag_overrides(chat_id, config.ai_filter_prefs_db_path)
+        ai_filter_prefs.set_enabled(chat_id, turn_on, config.ai_filter_prefs_db_path)
+    elif action == "toggle" and len(parts) > 2:
+        tag = parts[2].replace("∶", ":")
+        current = ai_filter_prefs.is_tag_enabled(chat_id, tag, config.ai_filter_prefs_db_path)
+        ai_filter_prefs.set_tag_enabled(
+            chat_id, tag, not current, config.ai_filter_prefs_db_path
+        )
+
+    tags = get_tags(config.db_path, owner_chat_id=chat_id)
+    await query.edit_message_reply_markup(
+        reply_markup=ai_filter_tags_keyboard(chat_id, tags, config.ai_filter_prefs_db_path)
+    )
+
+
 async def remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = await _require_access(update, context)
     if user is None:
@@ -1075,6 +1298,7 @@ def build_application(config: Config) -> Application:
     application.bot_data["config"] = config
 
     accounts_db.init_db(config.accounts_db_path)
+    sessions_db.init_db(config.accounts_db_path)
     ai_filter_prefs.init_db(config.ai_filter_prefs_db_path)
 
     # сідимо owner / owner_client з .env при кожному старті
@@ -1094,11 +1318,13 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("whoami", whoami_command))
     application.add_handler(CommandHandler("require_pets", require_pets_command))
     application.add_handler(CommandHandler("ai_filter", ai_filter_command))
+    application.add_handler(CommandHandler("ai_filter_tags", ai_filter_tags_command))
     application.add_handler(CommandHandler("register_topic", register_topic_command))
     application.add_handler(CommandHandler("approve_extractor", approve_extractor_command))
 
     application.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^newwatch:"))
     application.add_handler(CallbackQueryHandler(tag_pauseall_callback, pattern=r"^tag:pauseall:"))
+    application.add_handler(CallbackQueryHandler(ai_filter_tag_callback, pattern=r"^aifiltertag:"))
     application.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^admin:"))
     application.add_handler(CallbackQueryHandler(account_callback, pattern=r"^account:"))
     application.add_handler(CallbackQueryHandler(watch_action_callback, pattern=r"^watch:"))
