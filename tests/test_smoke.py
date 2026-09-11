@@ -55,19 +55,27 @@ def make_config(tmp_path) -> Config:
         oauth_callback_base_url="https://example.test",
         accounts_db_path=str(tmp_path / "accounts.db"),
         accounts_encryption_key="",
+        snipes_db_path=str(tmp_path / "snipes.db"),
+        snipe_default_fire_offset_ms=3000,
+        purchase_intents_db_path=str(tmp_path / "purchase_intents.db"),
         ebay_daily_budget=4800,
         ebay_poll_seconds=300,
         vinted_poll_seconds=300,
         kleinanzeigen_poll_seconds=60,
         poll_jitter_seconds=0,
+        ebay_auction_to_owner_dm=True,
         ai_filter_enabled=False,
         openrouter_api_key="",
         openrouter_model="meta-llama/llama-3.3-70b-instruct:free",
+        openrouter_models=[],
+        ai_filter_prefs_db_path=str(tmp_path / "ai_filter_prefs.db"),
+        photo_prefilter_enabled=False,
         day_start_hour=0,
         night_start_hour=0,
         day_target_rpm=0,
         timezone="Europe/Berlin",
         group_topics_db_path=str(tmp_path / "group_topics.db"),
+        enable_buy_button=True,
     )
 
 
@@ -659,11 +667,17 @@ def test_config_env_names(monkeypatch):
         "AI_FILTER_ENABLED",
         "OPENROUTER_API_KEY",
         "OPENROUTER_MODEL",
+        "DEBUG_DUMP_DIR",
+        "DEBUG_DUMP_ENABLED",
         "DAY_START_HOUR",
         "NIGHT_START_HOUR",
         "DAY_TARGET_RPM",
         "TIMEZONE",
         "GROUP_TOPICS_DB_PATH",
+        "PURCHASE_INTENTS_DB_PATH",
+        "SNIPES_DB_PATH",
+        "SNIPE_DEFAULT_FIRE_OFFSET_MS",
+        "ENABLE_BUY_BUTTON",
     }
     env_example_keys = {
         line.split("=", 1)[0]
@@ -671,8 +685,7 @@ def test_config_env_names(monkeypatch):
         if line.strip() and not line.startswith("#")
     }
 
-    for key in expected:
-        monkeypatch.setenv(key, {
+    values = {
             "EBAY_CLIENT_ID": "client-id",
             "EBAY_CLIENT_SECRET": "client-secret",
             "TELEGRAM_BOT_TOKEN": "token",
@@ -700,16 +713,26 @@ def test_config_env_names(monkeypatch):
             "AI_FILTER_ENABLED": "1",
             "OPENROUTER_API_KEY": "openrouter-key",
             "OPENROUTER_MODEL": "test-model",
+            "DEBUG_DUMP_DIR": "debug_dumps",
+            "DEBUG_DUMP_ENABLED": "1",
             "DAY_START_HOUR": "7",
             "NIGHT_START_HOUR": "23",
             "DAY_TARGET_RPM": "1.5",
             "TIMEZONE": "Europe/Berlin",
             "GROUP_TOPICS_DB_PATH": "data/group_topics.db",
-        }[key])
+            "PURCHASE_INTENTS_DB_PATH": "data/purchase_intents.db",
+            "SNIPES_DB_PATH": "data/snipes.db",
+            "SNIPE_DEFAULT_FIRE_OFFSET_MS": "3000",
+            "ENABLE_BUY_BUTTON": "1",
+        }
+    for key in expected:
+        monkeypatch.setenv(key, values[key])
 
     config = load_config()
 
     assert env_example_keys == expected
+    assert config.purchase_intents_db_path == "data/purchase_intents.db"
+    assert config.snipes_db_path == "data/snipes.db"
     assert config.ebay_client_id == "client-id"
     assert config.ebay_client_secret == "client-secret"
     assert config.telegram_bot_token == "token"

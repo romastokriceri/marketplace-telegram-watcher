@@ -39,6 +39,7 @@ TARGETS = [
     ("accounts_db_path", "user_accounts", "chat_id"),
     ("accounts_db_path", "user_sessions", "chat_id"),
     ("snipes_db_path", "snipes", "owner_chat_id"),
+    ("purchase_intents_db_path", "purchase_intents", "posted_chat_id"),
 ]
 
 
@@ -91,6 +92,7 @@ def main() -> None:
         "db_path": config.db_path,
         "accounts_db_path": config.accounts_db_path,
         "snipes_db_path": config.snipes_db_path,
+        "purchase_intents_db_path": config.purchase_intents_db_path,
     }
 
     print(f"Прев'ю видалення для chat_id={args.chat_id}:\n")

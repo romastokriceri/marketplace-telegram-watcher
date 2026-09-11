@@ -1,15 +1,25 @@
 import asyncio
 import logging
+import os
 import time
 from typing import List
 
 import requests
 
 from base import Item, Parser
-from vinted_extractors import extract_field
+from vinted_extractors import extract_field, get_path
 
 
 logger = logging.getLogger(__name__)
+
+
+def _latency_log_enabled() -> bool:
+    return os.getenv("VINTED_LATENCY_LOG", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 class VintedParser(Parser):
@@ -221,6 +231,45 @@ class VintedParser(Parser):
         'full_size_url' — оригінал без обрізки розміру. Пріоритет — оригінал."""
         return photo.get("full_size_url") or photo.get("url", "")
 
+    @staticmethod
+    def _published_at_ts(raw: dict) -> float | None:
+        candidates: list = []
+        photo = raw.get("photo")
+        if isinstance(photo, dict):
+            hr = photo.get("high_resolution")
+            if isinstance(hr, dict):
+                candidates.append(hr.get("timestamp"))
+        candidates.append(raw.get("created_at_ts"))
+        candidates.append(get_path(raw, "photo.high_resolution.timestamp"))
+        for value in candidates:
+            if value is None or value == "":
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def _seller_meta(raw: dict) -> dict:
+        user = raw.get("user")
+        if not isinstance(user, dict):
+            return {}
+        keys_of_interest = (
+            "id",
+            "login",
+            "feedback_count",
+            "positive_feedback_count",
+            "feedback_reputation",
+            "created_at",
+            "created_at_ts",
+            "item_count",
+            "is_account_banned",
+        )
+        meta = {k: user.get(k) for k in keys_of_interest if k in user}
+        meta["_user_keys"] = sorted(user.keys())
+        return meta
+
     def _parse_item(self, raw: dict) -> Item | None:
         price_raw = extract_field(raw, "price")
         price_container = raw.get("price")
@@ -246,6 +295,37 @@ class VintedParser(Parser):
         if not item_id or not url:
             return None
 
+        published_at_ts = self._published_at_ts(raw)
+        seller_meta = self._seller_meta(raw)
+        seen_at = time.time()
+
+        if _latency_log_enabled() and published_at_ts is not None:
+            try:
+                from debug_dump import append_jsonl
+
+                append_jsonl(
+                    "vinted_latency.jsonl",
+                    {
+                        "item_id": item_id,
+                        "published_at_ts": published_at_ts,
+                        "seen_at_ts": seen_at,
+                        "lag_seconds": round(seen_at - published_at_ts, 1),
+                        "seller": {
+                            k: seller_meta.get(k)
+                            for k in (
+                                "id",
+                                "feedback_count",
+                                "created_at_ts",
+                                "created_at",
+                            )
+                            if k in seller_meta
+                        },
+                        "seller_user_keys": seller_meta.get("_user_keys", []),
+                    },
+                )
+            except Exception:
+                logger.debug("vinted latency dump failed", exc_info=True)
+
         return Item(
             platform="vinted",
             item_id=item_id,
@@ -254,6 +334,8 @@ class VintedParser(Parser):
             currency=currency,
             url=url,
             image_url=image_url,
+            published_at_ts=published_at_ts,
+            seller_meta={k: v for k, v in seller_meta.items() if k != "_user_keys"},
         )
 
     async def aclose(self) -> None:

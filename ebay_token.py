@@ -15,6 +15,7 @@ import httpx
 
 import accounts_db
 from config import Config
+from ebay_oauth import effective_oauth_scope
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ async def _refresh_token(refresh_token: str, config: Config) -> dict:
             data={
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
-                "scope": config.ebay_oauth_scope,
+                "scope": effective_oauth_scope(config.ebay_oauth_scope),
             },
         )
     if resp.status_code != 200:

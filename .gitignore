@@ -28,6 +28,9 @@ run.log
 # Data directory (runtime state, not source)
 data/
 
+# Debug dumps (WARNING/ERROR + diagnostic JSONL — share folder when debugging)
+debug_dumps/
+
 # Build/dist artifacts
 _dist/
 *.zip

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import tempfile
 from dataclasses import dataclass
@@ -48,7 +49,9 @@ except ImportError as exc:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-NIGHT_PAUSE_PLATFORMS = frozenset({"ebay"})
+# README / .env: нічна пауза стосується всіх трьох платформ одночасно
+# (економія eBay-квоти + менше IP/fingerprint-ризику для скрейпу вночі).
+NIGHT_PAUSE_PLATFORMS = frozenset({"ebay", "vinted", "kleinanzeigen"})
 AI_REJECTED_TAG = "AI_FILTER_REJECTED"
 PHOTO_PREFILTER_DOWNLOAD_TIMEOUT_SECONDS = 10.0
 
@@ -265,6 +268,25 @@ class Scheduler:
                 group.watches.append(watch)
         return groups
 
+    def _should_skip_vinted_seller(self, item: Item) -> bool:
+        """Опційний фільтр: VINTED_SKIP_ZERO_FEEDBACK=1 пропускає продавців
+        з feedback_count==0, якщо поле взагалі є в catalog JSON. Якщо поля
+        немає — не фільтруємо (див. debug_dumps/vinted_latency.jsonl)."""
+        if os.getenv("VINTED_SKIP_ZERO_FEEDBACK", "0").strip().lower() not in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return False
+        meta = getattr(item, "seller_meta", None) or {}
+        if "feedback_count" not in meta:
+            return False
+        try:
+            return int(meta["feedback_count"]) <= 0
+        except (TypeError, ValueError):
+            return False
+
     async def _run_group(self, group: WatchGroup) -> None:
         parser = self.parsers.get(group.platform)
         if parser is None:
@@ -284,6 +306,17 @@ class Scheduler:
             items = await parser.fetch(**group.params)
             for item in items:
                 if await self.dedupe.is_new(item):
+                    if (
+                        group.platform == "vinted"
+                        and self._should_skip_vinted_seller(item)
+                    ):
+                        logger.info(
+                            "Skip Vinted %s: seller filter %s",
+                            item.item_id,
+                            item.seller_meta,
+                        )
+                        await self.dedupe.mark_posted(item)
+                        continue
                     if fetch_detail is not None:
                         try:
                             item = await fetch_detail(item)
@@ -333,6 +366,8 @@ class Scheduler:
                 str(destination[0]),
                 tag=tag,
                 message_thread_id=destination[1],
+                purchase_intents_db_path=self.config.purchase_intents_db_path,
+                enable_buy_button=self.config.enable_buy_button,
             )
             posted_any = posted_any or posted
 

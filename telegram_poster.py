@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import RetryAfter, TelegramError
@@ -22,28 +24,45 @@ REQUEST_TIMEOUT = HTTPXRequest(
     pool_timeout=5.0,
 )
 
-# Flood control найчастіше "лікується" реальним очікуванням (Telegram сам
-# каже скільки саме — 10-12с у наших логах), не фіксованим бекоффом. Тому
-# MAX_RETRIES піднято: 2 спроби були гарантовано замало, якщо кожне
-# очікування — 10+ секунд, а не 2-4.
 MAX_RETRIES = 5
-RETRY_BACKOFF_SECONDS = 2.0  # тільки для НЕ-flood-control помилок
-# Верхня межа очікування за одну RetryAfter-відповідь, щоб один "гарячий"
-# чат/сплеск не міг заблокувати воркер на довільно довгий час.
+RETRY_BACKOFF_SECONDS = 2.0
 MAX_RETRY_AFTER_WAIT_SECONDS = 30.0
-
-# Telegram Bot API офіційно дозволяє ~1 повідомлення/сек у приватний чат,
-# але супергрупи мають значно жорсткіший практичний ліміт — приблизно
-# 20 повідомлень/хв на весь чат (незалежно від тем/топіків усередині нього).
-# 1.1с (~54/хв) був розрахований під приватний чат і систематично пробивав
-# групову стелю — звідси лавини RetryAfter, коли кілька watches постили в
-# один і той самий супергруповий chat_id одночасно. 3.1с (~19/хв) вкладається
-# в реальний ліміт групи з невеликим запасом.
 MIN_INTERVAL_PER_CHAT_SECONDS = 3.1
 
 _last_sent_at: dict[str, float] = {}
 _chat_locks: dict[str, asyncio.Lock] = {}
 _chat_locks_guard = asyncio.Lock()
+
+# pay.ebay.* host for historical xo?action=create deep links (BIN).
+_EBAY_PAY_HOST_BY_SITE = {
+    "ebay.com": "pay.ebay.com",
+    "www.ebay.com": "pay.ebay.com",
+    "ebay.de": "pay.ebay.de",
+    "www.ebay.de": "pay.ebay.de",
+    "ebay.co.uk": "pay.ebay.co.uk",
+    "www.ebay.co.uk": "pay.ebay.co.uk",
+    "ebay.fr": "pay.ebay.fr",
+    "www.ebay.fr": "pay.ebay.fr",
+    "ebay.it": "pay.ebay.it",
+    "www.ebay.it": "pay.ebay.it",
+    "ebay.es": "pay.ebay.es",
+    "www.ebay.es": "pay.ebay.es",
+    "ebay.at": "pay.ebay.at",
+    "www.ebay.at": "pay.ebay.at",
+    "ebay.ch": "pay.ebay.ch",
+    "www.ebay.ch": "pay.ebay.ch",
+}
+
+
+def buy_buttons_enabled(config_flag: bool | None = None) -> bool:
+    if config_flag is not None:
+        return bool(config_flag)
+    return os.getenv("ENABLE_BUY_BUTTON", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 async def _lock_for_chat(chat_id: str) -> asyncio.Lock:
@@ -73,8 +92,6 @@ async def _throttled(chat_id: str):
         try:
             yield
         finally:
-            # Час фіксуємо і після невдалого виклику: сам факт HTTP-запиту
-            # до Telegram API вже "коштує" ліміту, незалежно від результату.
             _last_sent_at[chat_id] = time.monotonic()
 
 
@@ -138,18 +155,144 @@ def build_caption(item: Item, tag: str | None = None) -> str:
     return "\n".join(lines)
 
 
-def build_keyboard(item: Item) -> InlineKeyboardMarkup | None:
-    if not _is_valid_item_url(item.url):
+def _with_query(url: str, **params: str) -> str:
+    parsed = urlparse(url)
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query.update({k: v for k, v in params.items() if v is not None})
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+# measured: 2 taps in browser after Telegram opens listing —
+# (1) «Buy now» → (2) land on checkout where payment method is chosen.
+# tested 2026-09-12 (manual path on vinted.de help + listing UX).
+# No public checkout deep link / stable vinted://buy scheme for Telegram
+# URL buttons (Bot API allows http/https only). App universal links may
+# open the app on the same item page, still needing Buy → checkout.
+# TODO: if Vinted ever exposes a documented checkout URL or authenticated
+# checkout session link, replace this builder — login wall / shipping
+# picker can push past 2 taps for first-time or incomplete profiles.
+def build_vinted_buy_url(item: Item) -> str | None:
+    if item.platform != "vinted":
+        return None
+    if item.item_id and _is_valid_item_url(item.url):
+        # Prefer canonical /items/{id} from the listing host when possible.
+        parsed = urlparse(item.url)
+        if "/items/" in parsed.path:
+            return item.url
+        host = parsed.netloc or "www.vinted.de"
+        return f"https://{host}/items/{item.item_id}"
+    if _is_valid_item_url(item.url):
+        return item.url
+    return None
+
+
+# measured: 1–2 taps when already signed into eBay on that device —
+# xo?action=create → checkout / sign-in gate → payment step.
+# tested 2026-09-12 against known BIN deep-link pattern
+# pay.<site>/xo?action=create&item={id}&quantity=1 (legacy seller buttons);
+# fallback: listing?rt=nc (BIN-oriented item view).
+# ONLY for FIXED_PRICE (not AUCTION — bid ≠ buy).
+# TODO: login wall for signed-out users can exceed 2 taps (sign-in → 2FA →
+# checkout). No stable public Universal Link that skips auth. Official
+# Order API (buy.order) is the real 0-tap path once Limited Release is granted.
+def build_ebay_buy_url(item: Item) -> str | None:
+    if item.platform != "ebay":
+        return None
+    if (item.listing_type or "FIXED_PRICE").upper() == "AUCTION":
+        return None
+    if not item.item_id:
+        return None
+
+    if _is_valid_item_url(item.url):
+        host = urlparse(item.url).netloc.lower()
+        pay_host = _EBAY_PAY_HOST_BY_SITE.get(host)
+        if pay_host:
+            return (
+                f"https://{pay_host}/xo?action=create&item={item.item_id}&quantity=1"
+            )
+        return _with_query(item.url, rt="nc")
+
+    return f"https://www.ebay.de/itm/{item.item_id}?rt=nc"
+
+
+# measured: 2 taps — (1) open listing (2) «Nachricht schreiben» compose.
+# Kleinanzeigen has no cart/checkout; Buy Now must NOT be shown.
+# tested 2026-09-12 against kleinanzeigen.de ad pages (contact is on-ad).
+# TODO: no public stable /nachricht deep link without session; listing URL
+# is the fastest reliable contact entry.
+def build_kleinanzeigen_contact_url(item: Item) -> str | None:
+    if item.platform != "kleinanzeigen":
+        return None
+    if _is_valid_item_url(item.url):
+        return item.url
+    return None
+
+
+def build_action_button(
+    item: Item, *, enabled: bool | None = None
+) -> InlineKeyboardButton | None:
+    """Per-platform fastest action URL button (Buy Now / contact seller)."""
+    if not buy_buttons_enabled(enabled):
+        return None
+
+    platform = (item.platform or "").lower()
+    if platform == "vinted":
+        url = build_vinted_buy_url(item)
+        if url:
+            return InlineKeyboardButton(text="🛒 Придбати зараз", url=url)
+        return None
+
+    if platform == "ebay":
+        url = build_ebay_buy_url(item)
+        if url:
+            return InlineKeyboardButton(text="🛒 Придбати зараз", url=url)
+        return None
+
+    if platform == "kleinanzeigen":
+        url = build_kleinanzeigen_contact_url(item)
+        if url:
+            return InlineKeyboardButton(text="💬 Написати продавцю", url=url)
+        return None
+
+    return None
+
+
+def build_keyboard(
+    item: Item,
+    intent_id: int | None = None,
+    *,
+    enable_buy_button: bool | None = None,
+) -> InlineKeyboardMarkup | None:
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if _is_valid_item_url(item.url):
+        rows.append([InlineKeyboardButton(text="Open item", url=item.url)])
+    else:
         logger.warning(
-            "Skipping button for %s:%s — invalid/home-page url: %r",
+            "Skipping Open-item button for %s:%s — invalid/home-page url: %r",
             item.platform,
             item.item_id,
             item.url,
         )
+
+    action = build_action_button(item, enabled=enable_buy_button)
+    if action is not None:
+        rows.append([action])
+
+    if intent_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="Buy (confirm)",
+                    callback_data=f"buy:ask:{intent_id}",
+                )
+            ]
+        )
+
+    if not rows:
         return None
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(text="Buy / open item", url=item.url)]]
-    )
+    return InlineKeyboardMarkup(rows)
+
 
 
 async def _send(
@@ -200,6 +343,9 @@ async def post_item(
     chat_id: str,
     tag: str | None = None,
     message_thread_id: int | None = None,
+    *,
+    purchase_intents_db_path: str | None = None,
+    enable_buy_button: bool | None = None,
 ) -> bool:
     """message_thread_id: якщо задано — постить у конкретну тему супергрупи
     (форум-тему). None — звичайний чат/приватка, без теми (як і раніше)."""
@@ -208,8 +354,43 @@ async def post_item(
         logger.error("Failed to post %s:%s: chat_id is empty", item.platform, item.item_id)
         return False
 
+    intent_id: int | None = None
+    if purchase_intents_db_path:
+        try:
+            import purchase_intents
+
+            seller = ""
+            meta = getattr(item, "seller_meta", None) or {}
+            if meta.get("login"):
+                seller = str(meta["login"])
+            elif meta.get("id") is not None:
+                seller = str(meta["id"])
+            try:
+                posted_chat = int(chat_id)
+            except ValueError:
+                posted_chat = 0
+            intent_id = purchase_intents.create_offered(
+                platform=item.platform,
+                item_id=item.item_id,
+                title=item.title,
+                price=item.price,
+                currency=item.currency,
+                url=item.url,
+                posted_chat_id=posted_chat,
+                seller_hint=seller,
+                db_path=purchase_intents_db_path,
+            )
+        except Exception:
+            logger.exception(
+                "Could not create purchase intent for %s:%s",
+                item.platform,
+                item.item_id,
+            )
+
     bot = await _get_bot(bot_token)
-    reply_markup = build_keyboard(item)
+    reply_markup = build_keyboard(
+        item, intent_id=intent_id, enable_buy_button=enable_buy_button
+    )
     caption = build_caption(item, tag)
 
     last_error: Exception | None = None

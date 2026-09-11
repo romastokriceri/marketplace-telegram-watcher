@@ -45,7 +45,7 @@ OWNER_CLIENT_CHAT_ID=
 # а не використовувався акаунт власника бота
 EBAY_RU_NAME=
 EBAY_ENVIRONMENT=production
-EBAY_OAUTH_SCOPE=https://api.ebay.com/oauth/api_scope https://api.ebay.com/oauth/api_scope/buy.order
+EBAY_OAUTH_SCOPE=https://api.ebay.com/oauth/api_scope
 OAUTH_STATE_SECRET=
 OAUTH_CALLBACK_PORT=8443
 OAUTH_CALLBACK_BASE_URL=
@@ -125,8 +125,9 @@ Grant), відмінний від `client_credentials`, який зараз ви
 1. У [eBay Developer Program](https://developer.ebay.com/my/keys) → ваш
    застосунок → **User Tokens** → зареєструйте **RuName** (redirect URL),
    вкажіть туди публічний HTTPS-адрес вашого callback-сервера, наприклад
-   `https://ваш-домен.com/ebay/callback`. Отриманий RuName запишіть у
-   `EBAY_RU_NAME`.
+   `https://ваш-домен.com/ebay/callback`. У `.env` у `EBAY_RU_NAME` запишіть
+   **сам RuName** (рядок на кшталт `YourApp-PRD-...`), не цей URL — інакше
+   eBay відповідає `invalid_request` / HTTP 400.
 2. **Callback-сервер потребує публічної HTTPS-адреси** — eBay не редіректить
    на `localhost`. Для розробки можна тимчасово прокинути тунель (наприклад
    ngrok) і вписати видану ним адресу і в кабінет eBay, і в
@@ -139,10 +140,10 @@ Grant), відмінний від `client_credentials`, який зараз ви
    ```
    Перше — в `ACCOUNTS_ENCRYPTION_KEY` (шифрування токенів у БД), друге — в
    `OAUTH_STATE_SECRET` (підпис state-параметра проти підробки посилань).
-4. Запросіть у eBay Developer Support доступ до `buy.order` scope (**Limited
-   Release**, видається не автоматично) — без нього видно лоти, але не можна
-   провести оплату через API. Снайпінг (нижче) цей scope НЕ потребує — він
-   іде через легасі Trading API з тим самим OAuth user-токеном.
+4. `buy.order` **не** додавайте в `EBAY_OAUTH_SCOPE` і не вмикайте, поки
+   eBay не видасть Limited Release. У consent цей scope дає той самий
+   HTTP 400 `invalid_request`. Коли видадуть: `EBAY_OAUTH_ALLOW_BUY_ORDER=1`
+   і допишіть scope. Снайпінг цей scope не потребує.
 5. Спершу протестуйте на `EBAY_ENVIRONMENT=sandbox` із тестовим
    sandbox-акаунтом покупця, перш ніж перемикатись на `production`.
 

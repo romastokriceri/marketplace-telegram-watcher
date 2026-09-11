@@ -85,3 +85,22 @@ def test_unlink_wipes_rows(tmp_path):
     sessions_db.delete_platform(1, "vinted", db)
     assert sessions_db.list_sessions(1, "vinted", db) == []
     assert sessions_db.load_blob(1, "vinted", "fr", key, db) is None
+
+
+def test_set_session_status_validated(tmp_path):
+    db = str(tmp_path / "accounts.db")
+    key = _key()
+    sessions_db.init_db(db)
+    sessions_db.record_consent(1, "vinted", db)
+    sessions_db.save_blob(
+        1, "vinted", "de", _state(), key, consented_at=1.0, db_path=db
+    )
+    sessions_db.set_session_status(
+        1, "vinted", "de", sessions_db.STATUS_ACTIVE, touch_validated=True, db_path=db
+    )
+    meta = sessions_db.list_sessions(1, "vinted", db)[0]
+    assert meta.last_validated_at is not None
+    sessions_db.set_session_status(
+        1, "vinted", "de", sessions_db.STATUS_INVALID, db_path=db
+    )
+    assert sessions_db.list_sessions(1, "vinted", db)[0].status == sessions_db.STATUS_INVALID

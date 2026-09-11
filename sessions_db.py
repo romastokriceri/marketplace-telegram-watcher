@@ -232,6 +232,38 @@ def delete_platform(
         conn.commit()
 
 
+def set_session_status(
+    chat_id: int,
+    platform: str,
+    domain: str,
+    status: str,
+    *,
+    touch_validated: bool = False,
+    db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
+) -> None:
+    now = time.time() if touch_validated else None
+    with sqlite3.connect(db_path) as conn:
+        if touch_validated:
+            conn.execute(
+                """
+                UPDATE user_sessions
+                SET status = ?, last_validated_at = ?
+                WHERE chat_id = ? AND platform = ? AND domain = ?
+                """,
+                (status, now, chat_id, platform, domain),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE user_sessions
+                SET status = ?
+                WHERE chat_id = ? AND platform = ? AND domain = ?
+                """,
+                (status, chat_id, platform, domain),
+            )
+        conn.commit()
+
+
 def infer_vinted_domain(storage_state: dict) -> str:
     cookies = storage_state.get("cookies") or []
     if not isinstance(cookies, list):

@@ -23,6 +23,10 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+from debug_dump import install_debug_logging
+
+install_debug_logging()
 logger = logging.getLogger("run")
 
 from db import init_db

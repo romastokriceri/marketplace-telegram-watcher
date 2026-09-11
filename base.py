@@ -21,6 +21,11 @@ class Item:
     # ніде далі по пайплайну (scheduler.py) не потрібно перевіряти platform
     # окремо від listing_type, бо для не-eBay воно завжди буде дефолтним.
     listing_type: str = "FIXED_PRICE"
+    # Unix-час публікації з відповіді API (якщо є). Для діагностики
+    # "прихованої черги" Vinted: порівняти з моментом, коли парсер побачив лот.
+    published_at_ts: float | None = None
+    # Ключі user.* з catalog-item (діагностика фільтра вік/відгуки).
+    seller_meta: dict = field(default_factory=dict)
 
 
 class Parser(ABC):

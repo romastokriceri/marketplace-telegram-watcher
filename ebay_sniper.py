@@ -30,6 +30,9 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler("ebay_sniper.log", encoding="utf-8")],
 )
+from debug_dump import install_debug_logging
+
+install_debug_logging()
 logger = logging.getLogger("ebay_sniper")
 
 PRECHECK_BEFORE_FIRE_SECONDS = 60   # звірити item_end_time незадовго до пострілу

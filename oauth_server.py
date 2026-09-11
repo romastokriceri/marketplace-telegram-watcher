@@ -1,5 +1,6 @@
 import logging
 import time
+import html
 
 import uvicorn
 from fastapi import FastAPI, Query
@@ -9,7 +10,7 @@ from telegram.error import TelegramError
 
 import accounts_db
 from config import load_config
-from ebay_oauth import exchange_code_for_token, verify_state
+from ebay_oauth import EbayOAuthError, exchange_code_for_token, verify_state
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,36 @@ async def ebay_callback(
 
     try:
         token_data = await exchange_code_for_token(code, config)
+    except EbayOAuthError as exc:
+        logger.error(
+            "eBay token exchange failed for chat_id=%s: %s", chat_id, exc.body or exc
+        )
+        try:
+            from debug_dump import dump_event
+
+            dump_event(
+                "ebay_oauth_exchange_fail",
+                {
+                    "chat_id": chat_id,
+                    "status_code": exc.status_code,
+                    "body": (exc.body or str(exc))[:2000],
+                },
+            )
+        except Exception:
+            pass
+        await _notify(
+            chat_id,
+            "❌ Не вдалось підключити eBay-акаунт.\n"
+            f"{exc}\n"
+            "Перевірте, що EBAY_RU_NAME — це RuName з кабінету, не URL, "
+            "і що в scope немає buy.order без дозволу eBay.",
+        )
+        detail = html.escape(str(exc))
+        return HTMLResponse(
+            f"<h1>Помилка підключення eBay</h1><p>{detail}</p>"
+            "<p>Поверніться в Telegram.</p>",
+            status_code=502,
+        )
     except Exception:
         logger.exception("eBay token exchange failed for chat_id=%s", chat_id)
         await _notify(chat_id, "❌ Не вдалось підключити eBay-акаунт. Спробуйте ще раз у боті.")
@@ -74,6 +105,9 @@ async def ebay_callback(
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    from debug_dump import install_debug_logging
+
+    install_debug_logging()
     uvicorn.run(app, host="0.0.0.0", port=config.oauth_callback_port)
 
 

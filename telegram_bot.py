@@ -26,6 +26,7 @@ import access
 import ai_filter_prefs
 import accounts_db
 import sessions_db
+import vinted_actor
 import vinted_extractors
 from config import Config, load_config
 from db import (
@@ -38,7 +39,7 @@ from db import (
     set_active,
     set_require_pets_allowed,
 )
-from ebay_oauth import build_authorize_url
+from ebay_oauth import build_authorize_url, oauth_config_problem
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ EBAY_HOST_TO_MARKET = {
 MENU_NEW_SEARCH = "🔎 Новий пошук"
 MENU_MY_WATCHES = "📋 Мої підписки"
 MENU_ACCOUNTS = "🔐 Мої акаунти"
+MENU_AI_FILTER = "🤖 AI-фільтр"
 MENU_ADMIN = "👥 Користувачі"
 
 ADMIN_ROLES = ("owner", "owner_client")
@@ -103,7 +105,10 @@ ACCOUNTS_MENU_TEXT = (
 
 
 def main_menu_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
-    rows = [[MENU_NEW_SEARCH, MENU_MY_WATCHES], [MENU_ACCOUNTS]]
+    rows = [
+        [MENU_NEW_SEARCH, MENU_MY_WATCHES],
+        [MENU_ACCOUNTS, MENU_AI_FILTER],
+    ]
     if is_admin:
         rows.append([MENU_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
@@ -429,8 +434,19 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
             [InlineKeyboardButton("🗑 Відключити eBay", callback_data="account:unlink:ebay")]
         )
     else:
-        auth_url = build_authorize_url(chat_id, config)
-        rows.append([InlineKeyboardButton("➕ Підключити eBay", url=auth_url)])
+        problem = oauth_config_problem(config)
+        if problem:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "⚠️ eBay: помилка налаштування",
+                        callback_data="account:ebay:setup",
+                    )
+                ]
+            )
+        else:
+            auth_url = build_authorize_url(chat_id, config)
+            rows.append([InlineKeyboardButton("➕ Підключити eBay", url=auth_url)])
 
     vinted = sessions_db.list_sessions(
         chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
@@ -443,6 +459,14 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
             [
                 InlineKeyboardButton(
                     f"✅ Vinted ({domains})", callback_data="account:noop"
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🔎 Перевірити Vinted-сесію",
+                    callback_data="account:vinted:check",
                 )
             ]
         )
@@ -559,6 +583,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if text == MENU_ACCOUNTS:
         await show_accounts_menu(update, context, user)
+        return
+
+    if text == MENU_AI_FILTER:
+        await show_ai_filter_menu(update, context, user)
         return
 
     if text == MENU_ADMIN:
@@ -824,6 +852,19 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if data == "account:noop":
         return
 
+    if data == "account:ebay:setup":
+        problem = oauth_config_problem(config) or "Невідома помилка OAuth."
+        await query.edit_message_text(
+            "⚠️ <b>eBay OAuth не налаштований</b>\n\n"
+            f"{html.escape(problem)}\n\n"
+            "Найчастіша причина HTTP 400 <code>invalid_request</code>: "
+            "у <code>EBAY_RU_NAME</code> стоїть URL callback замість RuName, "
+            "або в scope є <code>buy.order</code> без Limited Release від eBay.",
+            parse_mode="HTML",
+            reply_markup=accounts_menu_keyboard(chat_id, config),
+        )
+        return
+
     if data == "account:unlink:ebay":
         accounts_db.delete_account(chat_id, "ebay", config.accounts_db_path)
         await _edit_accounts_menu(
@@ -896,6 +937,23 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return
 
+    if data == "account:vinted:check":
+        await query.edit_message_text("Перевіряю Vinted-сесію (браузер)…")
+        result = await vinted_actor.check_session(
+            chat_id,
+            config.accounts_encryption_key,
+            config.accounts_db_path,
+            headless=True,
+        )
+        icon = "✅" if result.ok else "❌"
+        await _edit_accounts_menu(
+            query,
+            chat_id,
+            config,
+            f"{icon} {html.escape(result.message)}\n\n" + ACCOUNTS_MENU_TEXT,
+        )
+        return
+
     if data == "account:unlink:vinted":
         sessions_db.delete_platform(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
@@ -952,10 +1010,14 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if action == "stats":
         import stats as stats_module
-        ebay_rpm = stats_module.requests_per_minute("ebay", config.stats_db_path)
-        vinted_rpm = stats_module.requests_per_minute("vinted", config.stats_db_path)
+
+        summary = stats_module.daily_summary(db_path=config.stats_db_path)
+        rpm = summary["requests_per_minute"]
         await query.edit_message_text(
-            f"📊 Запитів/хв:\neBay: {ebay_rpm}\nVinted: {vinted_rpm}"
+            "📊 Запитів за останню хвилину:\n"
+            f"eBay: {rpm.get('ebay', 0)}/хв\n"
+            f"Vinted: {rpm.get('vinted', 0)}/хв\n"
+            f"Kleinanzeigen: {rpm.get('kleinanzeigen', 0)}/хв"
         )
         return
 
@@ -1076,6 +1138,78 @@ async def approve_extractor_command(update: Update, context: ContextTypes.DEFAUL
     )
 
 
+async def show_ai_filter_menu(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, user: access.AccessUser
+) -> None:
+    config: Config = context.application.bot_data["config"]
+    text, markup = _ai_filter_menu_content(user.chat_id, config)
+    await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+def _ai_filter_menu_content(chat_id: int, config: Config) -> tuple[str, InlineKeyboardMarkup]:
+    personal_on = ai_filter_prefs.is_enabled(chat_id, config.ai_filter_prefs_db_path)
+    master_on = config.ai_filter_enabled
+    personal = "увімкнений" if personal_on else "вимкнений"
+    master = "увімкнений у .env" if master_on else "вимкнений у .env (AI_FILTER_ENABLED=0)"
+    extra = ""
+    if not master_on:
+        extra = (
+            "\n\nПерсональний перемикач нічого не фільтрує, поки оператор "
+            "не поставить <code>AI_FILTER_ENABLED=1</code>."
+        )
+    text = (
+        "🤖 <b>AI-фільтр релевантності</b>\n\n"
+        f"Для твоїх підписок: <b>{personal}</b>\n"
+        f"Глобально: {master}.{extra}\n\n"
+        "Можна вимкнути/увімкнути все одразу або точково по тегах."
+    )
+    toggle_label = "🚫 Вимкнути для мене" if personal_on else "✅ Увімкнути для мене"
+    toggle_data = "aifmenu:off" if personal_on else "aifmenu:on"
+    markup = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(toggle_label, callback_data=toggle_data)],
+            [InlineKeyboardButton("Теги окремо", callback_data="aifmenu:tags")],
+        ]
+    )
+    return text, markup
+
+
+async def ai_filter_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    config: Config = context.application.bot_data["config"]
+    chat_id = update.effective_chat.id
+    user = await _get_active_user(chat_id, config)
+    if user is None:
+        await query.edit_message_text("🔒 Немає доступу.")
+        return
+
+    action = (query.data or "").split(":", 1)[-1]
+    if action == "on":
+        ai_filter_prefs.set_enabled(chat_id, True, config.ai_filter_prefs_db_path)
+    elif action == "off":
+        ai_filter_prefs.set_enabled(chat_id, False, config.ai_filter_prefs_db_path)
+    elif action == "tags":
+        tags = get_tags(config.db_path, owner_chat_id=chat_id)
+        if not tags:
+            await query.edit_message_text(
+                "У тебе ще немає жодного тегу — спочатку додай watch."
+            )
+            return
+        await query.edit_message_text(
+            "AI-фільтр релевантності по тегах.\n"
+            "✅ — фільтр працює на цьому тегу, 🚫 — вимкнений саме для нього.\n"
+            "Тисни на тег, щоб перемкнути.",
+            reply_markup=ai_filter_tags_keyboard(
+                chat_id, tags, config.ai_filter_prefs_db_path
+            ),
+        )
+        return
+
+    text, markup = _ai_filter_menu_content(chat_id, config)
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+
+
 async def ai_filter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Особистий перемикач AI-фільтра релевантності — на відміну від
     /require_pets, діє одразу на ВСІ watches цього owner_chat_id, а не на
@@ -1088,12 +1222,7 @@ async def ai_filter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     config: Config = context.application.bot_data["config"]
 
     if not context.args:
-        state = ai_filter_prefs.is_enabled(user.chat_id, config.ai_filter_prefs_db_path)
-        status = "увімкнений ✅" if state else "вимкнений"
-        await update.effective_message.reply_text(
-            f"AI-фільтр релевантності (для всіх твоїх watches): {status}\n"
-            "Змінити: /ai_filter on або /ai_filter off"
-        )
+        await show_ai_filter_menu(update, context, user)
         return
 
     arg = context.args[0].strip().lower()
@@ -1192,8 +1321,17 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if user is None:
         return
     config: Config = context.application.bot_data["config"]
-    dedupe_path = config.dedupe_db_path
+    import stats as stats_module
 
+    summary = stats_module.daily_summary(db_path=config.stats_db_path)
+    rpm = summary["requests_per_minute"]
+    found = summary["items_found"]
+    posted = summary["items_posted"]
+    ai_filtered = summary["items_ai_filtered"]
+    snipes = summary["snipe_outcomes"]
+
+    dedupe_path = config.dedupe_db_path
+    today = total = None
     try:
         with sqlite3.connect(dedupe_path) as conn:
             total = conn.execute("SELECT COUNT(*) FROM posted_items").fetchone()[0]
@@ -1201,10 +1339,24 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 "SELECT COUNT(*) FROM posted_items WHERE date(posted_at) = date('now')"
             ).fetchone()[0]
     except sqlite3.OperationalError:
-        await update.effective_message.reply_text("Ще немає даних (dedupe DB порожня або не знайдена).")
-        return
+        pass
 
-    await update.effective_message.reply_text(f"📊 Сьогодні знайдено: {today}\nВсього за весь час: {total}")
+    lines = [
+        "📊 <b>Зараз (запитів за останню хвилину)</b>",
+        f"eBay: {rpm.get('ebay', 0)}/хв",
+        f"Vinted: {rpm.get('vinted', 0)}/хв",
+        f"Kleinanzeigen: {rpm.get('kleinanzeigen', 0)}/хв",
+        "",
+        "<b>За 24 год</b>",
+        f"Знайдено: eBay {found.get('ebay', 0)} · Vinted {found.get('vinted', 0)} · KA {found.get('kleinanzeigen', 0)}",
+        f"Опубліковано: eBay {posted.get('ebay', 0)} · Vinted {posted.get('vinted', 0)} · KA {posted.get('kleinanzeigen', 0)}",
+        f"AI відсіяло: eBay {ai_filtered.get('ebay', 0)} · Vinted {ai_filtered.get('vinted', 0)} · KA {ai_filtered.get('kleinanzeigen', 0)}",
+        f"Снайпи: fired {snipes.get('fired', 0)} · failed {snipes.get('failed', 0)} · cancelled {snipes.get('cancelled', 0)}",
+    ]
+    if today is not None and total is not None:
+        lines.extend(["", f"Dedupe сьогодні: {today} · всього: {total}"])
+
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 async def whoami_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1300,6 +1452,13 @@ def build_application(config: Config) -> Application:
     accounts_db.init_db(config.accounts_db_path)
     sessions_db.init_db(config.accounts_db_path)
     ai_filter_prefs.init_db(config.ai_filter_prefs_db_path)
+    import snipes_db
+    import purchase_intents
+    import purchase_handlers
+    import snipe_handlers
+
+    snipes_db.init_db(config.snipes_db_path)
+    purchase_intents.init_db(config.purchase_intents_db_path)
 
     # сідимо owner / owner_client з .env при кожному старті
     access.ensure_seed_user(config.owner_chat_id, "owner", "owner", config.access_db_path)
@@ -1322,8 +1481,12 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("register_topic", register_topic_command))
     application.add_handler(CommandHandler("approve_extractor", approve_extractor_command))
 
+    snipe_handlers.register(application)
+    purchase_handlers.register(application)
+
     application.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^newwatch:"))
     application.add_handler(CallbackQueryHandler(tag_pauseall_callback, pattern=r"^tag:pauseall:"))
+    application.add_handler(CallbackQueryHandler(ai_filter_menu_callback, pattern=r"^aifmenu:"))
     application.add_handler(CallbackQueryHandler(ai_filter_tag_callback, pattern=r"^aifiltertag:"))
     application.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^admin:"))
     application.add_handler(CallbackQueryHandler(account_callback, pattern=r"^account:"))

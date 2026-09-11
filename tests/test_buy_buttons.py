@@ -1,0 +1,79 @@
+from base import Item
+from telegram_poster import (
+    build_action_button,
+    build_ebay_buy_url,
+    build_keyboard,
+    build_kleinanzeigen_contact_url,
+    build_vinted_buy_url,
+)
+
+
+def _item(**kwargs) -> Item:
+    base = dict(
+        platform="ebay",
+        item_id="123456789012",
+        title="t",
+        price=10.0,
+        currency="EUR",
+        url="https://www.ebay.de/itm/123456789012",
+        image_url="",
+        listing_type="FIXED_PRICE",
+    )
+    base.update(kwargs)
+    return Item(**base)
+
+
+def test_vinted_buy_url_uses_item_page():
+    item = _item(
+        platform="vinted",
+        item_id="99",
+        url="https://www.vinted.de/items/99",
+    )
+    assert build_vinted_buy_url(item) == "https://www.vinted.de/items/99"
+    btn = build_action_button(item, enabled=True)
+    assert btn is not None
+    assert "Придбати зараз" in btn.text
+
+
+def test_ebay_buy_url_xo_for_fixed_price_de():
+    item = _item()
+    url = build_ebay_buy_url(item)
+    assert url == "https://pay.ebay.de/xo?action=create&item=123456789012&quantity=1"
+
+
+def test_ebay_buy_url_hidden_for_auction():
+    item = _item(listing_type="AUCTION")
+    assert build_ebay_buy_url(item) is None
+    assert build_action_button(item, enabled=True) is None
+
+
+def test_kleinanzeigen_contact_not_buy():
+    item = _item(
+        platform="kleinanzeigen",
+        item_id="1",
+        url="https://www.kleinanzeigen.de/s-anzeige/test/1",
+    )
+    assert build_kleinanzeigen_contact_url(item) == item.url
+    btn = build_action_button(item, enabled=True)
+    assert btn is not None
+    assert "Написати продавцю" in btn.text
+    assert "Придбати" not in btn.text
+
+
+def test_keyboard_adds_action_row_without_removing_open(monkeypatch):
+    monkeypatch.setenv("ENABLE_BUY_BUTTON", "1")
+    item = _item(platform="vinted", url="https://www.vinted.de/items/1", item_id="1")
+    kb = build_keyboard(item, intent_id=7, enable_buy_button=True)
+    assert kb is not None
+    assert len(kb.inline_keyboard) == 3
+    assert kb.inline_keyboard[0][0].text == "Open item"
+    assert "Придбати зараз" in kb.inline_keyboard[1][0].text
+    assert kb.inline_keyboard[2][0].callback_data == "buy:ask:7"
+
+
+def test_enable_buy_button_false_skips_action():
+    item = _item(platform="vinted", url="https://www.vinted.de/items/1", item_id="1")
+    kb = build_keyboard(item, enable_buy_button=False)
+    assert kb is not None
+    assert len(kb.inline_keyboard) == 1
+    assert kb.inline_keyboard[0][0].text == "Open item"

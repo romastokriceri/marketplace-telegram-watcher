@@ -44,6 +44,7 @@ class Config:
     accounts_encryption_key: str  # Fernet-ключ для шифрування токенів у БД
     snipes_db_path: str
     snipe_default_fire_offset_ms: int  # за скільки мс до кінця лоту стріляти
+    purchase_intents_db_path: str  # confirm-to-pay заявки (без автооплати)
     ebay_daily_budget: int
     ebay_poll_seconds: int
     vinted_poll_seconds: int
@@ -94,6 +95,7 @@ class Config:
                             # Ліміт eBay тепер керується через ebay_daily_budget.
     timezone: str
     group_topics_db_path: str
+    enable_buy_button: bool  # inline «Придбати зараз» / «Написати продавцю»
 
 
 def load_config() -> Config:
@@ -112,8 +114,7 @@ def load_config() -> Config:
         ebay_ru_name=os.getenv("EBAY_RU_NAME", ""),
         ebay_oauth_scope=os.getenv(
             "EBAY_OAUTH_SCOPE",
-            "https://api.ebay.com/oauth/api_scope "
-            "https://api.ebay.com/oauth/api_scope/buy.order",
+            "https://api.ebay.com/oauth/api_scope",
         ),
         ebay_environment=os.getenv("EBAY_ENVIRONMENT", "production"),
         oauth_state_secret=os.getenv("OAUTH_STATE_SECRET", ""),
@@ -123,6 +124,9 @@ def load_config() -> Config:
         accounts_encryption_key=os.getenv("ACCOUNTS_ENCRYPTION_KEY", ""),
         snipes_db_path=os.getenv("SNIPES_DB_PATH", "data/snipes.db"),
         snipe_default_fire_offset_ms=int(os.getenv("SNIPE_DEFAULT_FIRE_OFFSET_MS", "3000")),
+        purchase_intents_db_path=os.getenv(
+            "PURCHASE_INTENTS_DB_PATH", "data/purchase_intents.db"
+        ),
         ebay_daily_budget=int(os.getenv("EBAY_DAILY_BUDGET", "4800")),
         ebay_poll_seconds=int(os.getenv("EBAY_POLL_SECONDS", "300")),
         vinted_poll_seconds=int(os.getenv("VINTED_POLL_SECONDS", "5")),
@@ -142,4 +146,5 @@ def load_config() -> Config:
         day_target_rpm=float(os.getenv("DAY_TARGET_RPM", "2.5")),
         timezone=os.getenv("TIMEZONE", "Europe/Berlin"),
         group_topics_db_path=os.getenv("GROUP_TOPICS_DB_PATH", "data/group_topics.db"),
+        enable_buy_button=_bool_env(os.getenv("ENABLE_BUY_BUTTON", "1")),
     )
