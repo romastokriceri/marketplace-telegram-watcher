@@ -2,54 +2,60 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
-rem 1) Already-created venv (best — no PATH / py needed)
-set "PYEXE="
-if exist "%~dp0venv\Scripts\python.exe" set "PYEXE=%~dp0venv\Scripts\python.exe"
+rem ASCII-only messages: cmd often breaks UTF-8 Cyrillic (mojibake).
 
-rem 2) Common install locations (Python313 / 312 / 311 …)
+set "PYEXE="
+
+rem Optional override:
+rem   set PYTHON_EXE=C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe
+if defined PYTHON_EXE if exist "%PYTHON_EXE%" set "PYEXE=%PYTHON_EXE%"
+
+rem Prefer existing venv (works even if system Python left PATH).
+if not defined PYEXE if exist "%~dp0venv\Scripts\python.exe" (
+    set "PYEXE=%~dp0venv\Scripts\python.exe"
+)
+
+rem This server's known install + common layouts.
 if not defined PYEXE call :find_python_install
 
-rem 3) py launcher / PATH
 if not defined PYEXE (
     where py >nul 2>&1 && (
         for /f "delims=" %%I in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do set "PYEXE=%%I"
     )
 )
 if not defined PYEXE (
-    where python >nul 2>&1 && (
-        for /f "delims=" %%I in ('where python') do (
-            if not defined PYEXE set "PYEXE=%%I"
-        )
+    for /f "delims=" %%I in ('where python 2^>nul') do (
+        if not defined PYEXE set "PYEXE=%%I"
     )
 )
 
 if not defined PYEXE (
-    echo [ERROR] Python не знайдено ^(exit 103 = py без runtime^).
-    echo         Очікуваний шлях типу:
-    echo           %%LocalAppData%%\Programs\Python\Python313\python.exe
-    echo         Або вкажи вручну:
-    echo           set PYTHON_EXE=C:\Users\...\Python313\python.exe
-    echo           run.bat
+    echo [ERROR] Python not found. Exit 103 usually means "py" launcher has no runtime.
+    echo Expected:
+    echo   C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe
+    echo Fix:
+    echo   set PYTHON_EXE=C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe
+    echo   run.bat
     pause
     exit /b 103
 )
 
-rem Optional override: set PYTHON_EXE=C:\full\path\python.exe
-if defined PYTHON_EXE if exist "%PYTHON_EXE%" set "PYEXE=%PYTHON_EXE%"
-
 echo Using: %PYEXE%
 "%PYEXE%" -c "import sys; print(sys.version)"
 if errorlevel 1 (
-    echo [ERROR] Цей python.exe не запускається.
+    echo [ERROR] That python.exe failed to start.
     pause
     exit /b 1
 )
 
+rem If PYEXE is already the venv interpreter, skip recreate.
+if /I "%PYEXE%"=="%~dp0venv\Scripts\python.exe" goto :run
+
 if not exist "%~dp0venv\Scripts\python.exe" (
-    echo Venv не знайдено, створюю...
+    echo Creating venv...
     "%PYEXE%" -m venv "%~dp0venv"
     if errorlevel 1 (
-        echo [ERROR] Не вдалося створити venv.
+        echo [ERROR] venv create failed.
         pause
         exit /b 1
     )
@@ -61,6 +67,7 @@ if not exist "%~dp0venv\Scripts\python.exe" (
     )
 )
 
+:run
 "%~dp0venv\Scripts\python.exe" run.py
 set "EC=%ERRORLEVEL%"
 if not "%EC%"=="0" (
@@ -70,8 +77,13 @@ if not "%EC%"=="0" (
 exit /b %EC%
 
 :find_python_install
-if defined PYTHON_EXE if exist "%PYTHON_EXE%" (
-    set "PYEXE=%PYTHON_EXE%"
+rem Exact path from this deployment (Administrator + Python 3.13).
+if exist "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe" (
+    set "PYEXE=C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe"
+    goto :eof
+)
+if exist "%LocalAppData%\Programs\Python\Python313\python.exe" (
+    set "PYEXE=%LocalAppData%\Programs\Python\Python313\python.exe"
     goto :eof
 )
 for %%V in (Python313 Python312 Python311 Python310 Python39) do (
@@ -85,14 +97,6 @@ for %%V in (Python313 Python312 Python311 Python310 Python39) do (
     )
     if exist "%ProgramFiles%\%%V\python.exe" (
         set "PYEXE=%ProgramFiles%\%%V\python.exe"
-        goto :eof
-    )
-    if exist "C:\Python\%%V\python.exe" (
-        set "PYEXE=C:\Python\%%V\python.exe"
-        goto :eof
-    )
-    if exist "C:\%%V\python.exe" (
-        set "PYEXE=C:\%%V\python.exe"
         goto :eof
     )
 )
