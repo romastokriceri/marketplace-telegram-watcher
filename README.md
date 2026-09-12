@@ -108,6 +108,17 @@ python -c "import secrets; print(secrets.token_hex(32))"
 
 ## Run
 
+Windows (рекомендовано): подвійний клік / cmd:
+
+```bat
+run.bat
+```
+
+Бат сам знаходить `venv\Scripts\python.exe` або лаунчер `py -3`
+(не треба, щоб `python` був у PATH). Якщо бачиш
+`'python' is not recognized` — саме це: запускай `run.bat` або
+`py run.py`, не голий `python`.
+
 ```powershell
 .\venv\Scripts\Activate.ps1
 python run.py
