@@ -8,6 +8,7 @@ from vinted_parser import VintedParser
 def test_install_writes_warning_and_error(tmp_path, monkeypatch):
     monkeypatch.setenv("DEBUG_DUMP_DIR", str(tmp_path))
     monkeypatch.setenv("DEBUG_DUMP_ENABLED", "1")
+    monkeypatch.setenv("DEBUG_CLOUD_ALERTS", "0")
     debug_dump._installed = False
     path = debug_dump.install_debug_logging()
     assert path == tmp_path
@@ -21,6 +22,50 @@ def test_install_writes_warning_and_error(tmp_path, monkeypatch):
     assert warns and "hello warn" in warns[0].read_text(encoding="utf-8")
     assert errs and "hello err" in errs[0].read_text(encoding="utf-8")
     assert "hello err" not in warns[0].read_text(encoding="utf-8")
+
+
+def test_cloud_alert_posts_webhook(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEBUG_DUMP_DIR", str(tmp_path))
+    monkeypatch.setenv("DEBUG_DUMP_ENABLED", "1")
+    monkeypatch.setenv("DEBUG_CLOUD_ALERTS", "1")
+    monkeypatch.setenv("DEBUG_CLOUD_TELEGRAM", "0")
+    monkeypatch.setenv("DEBUG_CLOUD_WEBHOOK_URL", "https://hooks.example.test/x")
+    monkeypatch.setenv("DEBUG_CLOUD_COOLDOWN_SECONDS", "0")
+    monkeypatch.setenv("DEBUG_CLOUD_MIN_LEVEL", "ERROR")
+    debug_dump._installed = False
+
+    posted: list[bytes] = []
+
+    class FakeResp:
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=8):
+        posted.append(req.data)
+        return FakeResp()
+
+    monkeypatch.setattr(debug_dump.urllib.request, "urlopen", fake_urlopen)
+    debug_dump.install_debug_logging()
+    logging.getLogger("cloud_test").error("token=secret-value boom")
+    assert posted
+    body = posted[0].decode()
+    assert "boom" in body
+    assert "secret-value" not in body
+    assert "<redacted>" in body
+
+
+def test_redact_secrets():
+    out = debug_dump._redact("Authorization: Bearer abc.secret.xyz")
+    assert "abc.secret.xyz" not in out
+    assert "<redacted>" in out
+    assert "<redacted>" in debug_dump._redact("api_key=abc123")
+    assert "abc123" not in debug_dump._redact("api_key=abc123")
 
 
 def test_append_jsonl_and_event(tmp_path, monkeypatch):

@@ -1,21 +1,22 @@
-"""Збір WARNING/ERROR (і опційних діагностичних JSONL) у папку для дебагу.
+"""Збір WARNING/ERROR у папку + опційна відправка в хмару (Telegram / webhook).
 
 Підключення (один раз на старті процесу)::
 
     from debug_dump import install_debug_logging
     install_debug_logging()
 
-Після цього всі logging.warning / logging.error / exception ідуть у
-``debug_dumps/YYYY-MM-DD_warnings.log`` і ``…_errors.log`` (UTF-8),
-плюс консоль/run.log як раніше.
+Локально: ``debug_dumps/YYYY-MM-DD_warnings.log`` і ``…_errors.log``.
 
-Для разових структурованих зліпків (стектрейс, payload)::
+Хмара (без SSH на сервер)::
 
-    from debug_dump import dump_event
-    dump_event("oauth_fail", {"chat_id": 1, "body": "…"})
+    DEBUG_CLOUD_ALERTS=1
+    # Telegram адміну (TELEGRAM_BOT_TOKEN + OWNER_CHAT_ID з .env):
+    DEBUG_CLOUD_TELEGRAM=1
+    # і/або довільний webhook (Discord/Slack/n8n/…):
+    # DEBUG_CLOUD_WEBHOOK_URL=https://…
 
-Файли лежать локально, не в git — зручно заархівувати папку
-``debug_dumps/`` і скинути під час дебагу.
+За замовчуванням у хмару йдуть лише ERROR+ (див. DEBUG_CLOUD_MIN_LEVEL).
+Є кулдаун і дедуп, щоб не заспамити при штормі однакових помилок.
 """
 
 from __future__ import annotations
@@ -23,14 +24,25 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 DEFAULT_DIR = "debug_dumps"
 _installed = False
+_cloud_logger = logging.getLogger("debug_dump.cloud")
+
+_SECRET_RE = re.compile(
+    r"\b(?:token|secret|password|authorization|api[_-]?key)\s*[:=]\s*\S+"
+    r"|\bbearer\s+\S+",
+    re.IGNORECASE,
+)
 
 
 def dump_dir() -> Path:
@@ -40,13 +52,42 @@ def dump_dir() -> Path:
     return path
 
 
+def _truthy(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _enabled() -> bool:
-    return os.getenv("DEBUG_DUMP_ENABLED", "1").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    return _truthy("DEBUG_DUMP_ENABLED", "1")
+
+
+def _cloud_enabled() -> bool:
+    return _truthy("DEBUG_CLOUD_ALERTS", "1") and (
+        _truthy("DEBUG_CLOUD_TELEGRAM", "1")
+        or bool(os.getenv("DEBUG_CLOUD_WEBHOOK_URL", "").strip())
+    )
+
+
+def _cloud_min_level() -> int:
+    raw = os.getenv("DEBUG_CLOUD_MIN_LEVEL", "ERROR").strip().upper()
+    return {
+        "DEBUG": logging.DEBUG,
+        "INFO": logging.INFO,
+        "WARNING": logging.WARNING,
+        "ERROR": logging.ERROR,
+        "CRITICAL": logging.CRITICAL,
+    }.get(raw, logging.ERROR)
+
+
+def _redact(text: str) -> str:
+    text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer <redacted>", text)
+    text = re.sub(
+        r"(?i)\b(token|secret|password|authorization|api[_-]?key)\s*[:=]\s*\S+",
+        lambda m: re.split(r"[:=]", m.group(0), maxsplit=1)[0]
+        + ("=" if "=" in m.group(0) else ":")
+        + "<redacted>",
+        text,
+    )
+    return text
 
 
 class _LevelFileHandler(logging.Handler):
@@ -76,8 +117,6 @@ class _LevelFileHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if record.levelno < self.level:
             return
-        # WARNING handler не повинен дублювати ERROR у warnings-файл —
-        # ERROR йде лише в errors.
         if self.level == logging.WARNING and record.levelno >= logging.ERROR:
             return
         try:
@@ -101,8 +140,121 @@ class _LevelFileHandler(logging.Handler):
             super().close()
 
 
+class _CloudAlertHandler(logging.Handler):
+    """Шле ERROR/WARNING у Telegram (адмін) і/або HTTP webhook."""
+
+    def __init__(self) -> None:
+        super().__init__(level=_cloud_min_level())
+        self._lock = threading.Lock()
+        self._last_sent_at = 0.0
+        self._last_fingerprint = ""
+        self._suppressed = 0
+        self.setFormatter(
+            logging.Formatter("[%(levelname)s] %(name)s: %(message)s")
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.name.startswith("debug_dump.cloud"):
+            return
+        if record.levelno < self.level:
+            return
+        try:
+            text = self.format(record)
+            if record.exc_info:
+                text += "\n" + "".join(traceback.format_exception(*record.exc_info))
+            text = _redact(text)
+            fingerprint = f"{record.levelno}:{record.name}:{record.getMessage()[:200]}"
+            if not self._should_send(fingerprint):
+                return
+            payload_text = text
+            if self._suppressed:
+                payload_text = (
+                    f"(пропущено ще {self._suppressed} подібних)\n{payload_text}"
+                )
+                self._suppressed = 0
+            self._dispatch(record.levelname, payload_text)
+        except Exception:
+            # Ніколи не логіруємо через root тут — ризик рекурсії.
+            self.handleError(record)
+
+    def _should_send(self, fingerprint: str) -> bool:
+        cooldown = float(os.getenv("DEBUG_CLOUD_COOLDOWN_SECONDS", "60"))
+        now = time.monotonic()
+        with self._lock:
+            if fingerprint == self._last_fingerprint and now - self._last_sent_at < cooldown:
+                self._suppressed += 1
+                return False
+            if now - self._last_sent_at < cooldown * 0.25 and fingerprint != self._last_fingerprint:
+                # короткий антифлуд між різними помилками
+                self._suppressed += 1
+                return False
+            self._last_fingerprint = fingerprint
+            self._last_sent_at = now
+            return True
+
+    def _dispatch(self, level: str, text: str) -> None:
+        max_len = int(os.getenv("DEBUG_CLOUD_MAX_CHARS", "3500"))
+        body = text if len(text) <= max_len else text[: max_len - 20] + "\n…[truncated]"
+        host = os.getenv("COMPUTERNAME") or os.getenv("HOSTNAME") or "host"
+        header = f"🛠 {host} · marketplace-watcher\n"
+        message = header + body
+
+        if _truthy("DEBUG_CLOUD_TELEGRAM", "1"):
+            self._send_telegram(message)
+        webhook = os.getenv("DEBUG_CLOUD_WEBHOOK_URL", "").strip()
+        if webhook:
+            self._send_webhook(webhook, level, message)
+
+    def _send_telegram(self, message: str) -> None:
+        token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        chat_id = os.getenv("OWNER_CHAT_ID", "").strip()
+        if not token or not chat_id:
+            return
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        data = json.dumps(
+            {
+                "chat_id": int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id,
+                "text": message,
+                "disable_web_page_preview": True,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            _cloud_logger.debug("telegram alert failed: %s", exc)
+
+    def _send_webhook(self, webhook: str, level: str, message: str) -> None:
+        data = json.dumps(
+            {
+                "level": level,
+                "text": message,
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "source": "marketplace-telegram-watcher",
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            webhook,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except (urllib.error.URLError, TimeoutError) as exc:
+            _cloud_logger.debug("webhook alert failed: %s", exc)
+
+
 def install_debug_logging(root: logging.Logger | None = None) -> Path | None:
-    """Додає handlers на root-логер. Ідемпотентно. Повертає шлях до папки."""
+    """Додає file + cloud handlers на root-логер. Ідемпотентно."""
     global _installed
     if not _enabled():
         return None
@@ -114,6 +266,21 @@ def install_debug_logging(root: logging.Logger | None = None) -> Path | None:
     err_h = _LevelFileHandler(logging.ERROR, "errors")
     target.addHandler(warn_h)
     target.addHandler(err_h)
+
+    if _cloud_enabled():
+        cloud_h = _CloudAlertHandler()
+        target.addHandler(cloud_h)
+        dest = []
+        if _truthy("DEBUG_CLOUD_TELEGRAM", "1") and os.getenv("OWNER_CHAT_ID"):
+            dest.append("Telegram OWNER_CHAT_ID")
+        if os.getenv("DEBUG_CLOUD_WEBHOOK_URL", "").strip():
+            dest.append("webhook")
+        target.info(
+            "debug_dump: cloud alerts → %s (min=%s)",
+            ", ".join(dest) or "configured",
+            os.getenv("DEBUG_CLOUD_MIN_LEVEL", "ERROR"),
+        )
+
     _installed = True
     path = dump_dir()
     target.info("debug_dump: WARNING/ERROR → %s", path.resolve())
