@@ -126,10 +126,11 @@ python ebay_sniper.py     # час-критичний снайпінг
 `DEBUG_DUMP_ENABLED=1`).
 
 **Хмарний доступ до помилок** (без SSH): при `DEBUG_CLOUD_ALERTS=1` (дефолт)
-ERROR+ летять у Telegram на `OWNER_CHAT_ID` тим самим ботом. Опційно
-`DEBUG_CLOUD_WEBHOOK_URL` (Discord/Slack/n8n). Кулдаун
-`DEBUG_CLOUD_COOLDOWN_SECONDS` ріже шторм дублікатів. Для WARNING теж:
-`DEBUG_CLOUD_MIN_LEVEL=WARNING`.
+ERROR+ йдуть у **Better Stack** (`BETTERSTACK_SOURCE_TOKEN` +
+`BETTERSTACK_INGEST_HOST` з Sources → HTTP). Live tail / пошу / алерти —
+у кабінеті Better Stack. Опційно: `DEBUG_CLOUD_TELEGRAM=1` (OWNER_CHAT_ID)
+або `DEBUG_CLOUD_WEBHOOK_URL`. Кулдаун `DEBUG_CLOUD_COOLDOWN_SECONDS` ріже
+шторм дублікатів. Для WARNING теж: `DEBUG_CLOUD_MIN_LEVEL=WARNING`.
 
 Docker/Podman і NSSM — як і раніше: `docker compose up -d` (локальні
 compose-файли в `.gitignore`); на Windows-сервері — NSSM / Task Scheduler.

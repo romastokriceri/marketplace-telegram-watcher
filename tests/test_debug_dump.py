@@ -29,6 +29,8 @@ def test_cloud_alert_posts_webhook(tmp_path, monkeypatch):
     monkeypatch.setenv("DEBUG_DUMP_ENABLED", "1")
     monkeypatch.setenv("DEBUG_CLOUD_ALERTS", "1")
     monkeypatch.setenv("DEBUG_CLOUD_TELEGRAM", "0")
+    monkeypatch.delenv("BETTERSTACK_SOURCE_TOKEN", raising=False)
+    monkeypatch.delenv("BETTERSTACK_INGEST_HOST", raising=False)
     monkeypatch.setenv("DEBUG_CLOUD_WEBHOOK_URL", "https://hooks.example.test/x")
     monkeypatch.setenv("DEBUG_CLOUD_COOLDOWN_SECONDS", "0")
     monkeypatch.setenv("DEBUG_CLOUD_MIN_LEVEL", "ERROR")
@@ -58,6 +60,51 @@ def test_cloud_alert_posts_webhook(tmp_path, monkeypatch):
     assert "boom" in body
     assert "secret-value" not in body
     assert "<redacted>" in body
+
+
+def test_cloud_alert_posts_betterstack(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEBUG_DUMP_DIR", str(tmp_path))
+    monkeypatch.setenv("DEBUG_DUMP_ENABLED", "1")
+    monkeypatch.setenv("DEBUG_CLOUD_ALERTS", "1")
+    monkeypatch.setenv("DEBUG_CLOUD_TELEGRAM", "0")
+    monkeypatch.delenv("DEBUG_CLOUD_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("BETTERSTACK_SOURCE_TOKEN", "test-source-token")
+    monkeypatch.setenv(
+        "BETTERSTACK_INGEST_HOST", "s99.eu-nbg-2.betterstackdata.com"
+    )
+    monkeypatch.setenv("DEBUG_CLOUD_COOLDOWN_SECONDS", "0")
+    monkeypatch.setenv("DEBUG_CLOUD_MIN_LEVEL", "ERROR")
+    debug_dump._installed = False
+
+    posted: list[tuple[str, dict, bytes]] = []
+
+    class FakeResp:
+        def read(self):
+            return b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=8):
+        posted.append((req.full_url, dict(req.header_items()), req.data))
+        return FakeResp()
+
+    monkeypatch.setattr(debug_dump.urllib.request, "urlopen", fake_urlopen)
+    debug_dump.install_debug_logging()
+    logging.getLogger("bs_test").error("betterstack boom password=hunter2")
+
+    assert posted
+    url, headers, data = posted[0]
+    assert url == "https://s99.eu-nbg-2.betterstackdata.com"
+    assert headers.get("Authorization") == "Bearer test-source-token"
+    body = data.decode()
+    assert "betterstack boom" in body
+    assert "hunter2" not in body
+    assert '"level": "error"' in body
+    assert '"service": "marketplace-telegram-watcher"' in body
 
 
 def test_redact_secrets():

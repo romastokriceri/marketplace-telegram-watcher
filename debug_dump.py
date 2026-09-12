@@ -1,4 +1,4 @@
-"""Збір WARNING/ERROR у папку + опційна відправка в хмару (Telegram / webhook).
+"""Збір WARNING/ERROR у папку + опційна відправка в хмару.
 
 Підключення (один раз на старті процесу)::
 
@@ -10,9 +10,11 @@
 Хмара (без SSH на сервер)::
 
     DEBUG_CLOUD_ALERTS=1
-    # Telegram адміну (TELEGRAM_BOT_TOKEN + OWNER_CHAT_ID з .env):
-    DEBUG_CLOUD_TELEGRAM=1
-    # і/або довільний webhook (Discord/Slack/n8n/…):
+    # Better Stack Logs (HTTP source):
+    BETTERSTACK_SOURCE_TOKEN=…
+    BETTERSTACK_INGEST_HOST=s….eu-nbg-2.betterstackdata.com
+    # опційно Telegram / webhook:
+    # DEBUG_CLOUD_TELEGRAM=1
     # DEBUG_CLOUD_WEBHOOK_URL=https://…
 
 За замовчуванням у хмару йдуть лише ERROR+ (див. DEBUG_CLOUD_MIN_LEVEL).
@@ -60,9 +62,17 @@ def _enabled() -> bool:
     return _truthy("DEBUG_DUMP_ENABLED", "1")
 
 
+def _betterstack_configured() -> bool:
+    return bool(
+        os.getenv("BETTERSTACK_SOURCE_TOKEN", "").strip()
+        and os.getenv("BETTERSTACK_INGEST_HOST", "").strip()
+    )
+
+
 def _cloud_enabled() -> bool:
     return _truthy("DEBUG_CLOUD_ALERTS", "1") and (
-        _truthy("DEBUG_CLOUD_TELEGRAM", "1")
+        _betterstack_configured()
+        or _truthy("DEBUG_CLOUD_TELEGRAM", "0")
         or bool(os.getenv("DEBUG_CLOUD_WEBHOOK_URL", "").strip())
     )
 
@@ -141,7 +151,7 @@ class _LevelFileHandler(logging.Handler):
 
 
 class _CloudAlertHandler(logging.Handler):
-    """Шле ERROR/WARNING у Telegram (адмін) і/або HTTP webhook."""
+    """Шле ERROR/WARNING у Better Stack / Telegram / HTTP webhook."""
 
     def __init__(self) -> None:
         super().__init__(level=_cloud_min_level())
@@ -199,11 +209,45 @@ class _CloudAlertHandler(logging.Handler):
         header = f"🛠 {host} · marketplace-watcher\n"
         message = header + body
 
-        if _truthy("DEBUG_CLOUD_TELEGRAM", "1"):
+        if _betterstack_configured():
+            self._send_betterstack(level, body, host=host)
+        if _truthy("DEBUG_CLOUD_TELEGRAM", "0"):
             self._send_telegram(message)
         webhook = os.getenv("DEBUG_CLOUD_WEBHOOK_URL", "").strip()
         if webhook:
             self._send_webhook(webhook, level, message)
+
+    def _send_betterstack(self, level: str, text: str, *, host: str) -> None:
+        token = os.getenv("BETTERSTACK_SOURCE_TOKEN", "").strip()
+        ingest = os.getenv("BETTERSTACK_INGEST_HOST", "").strip()
+        if not token or not ingest:
+            return
+        ingest = ingest.removeprefix("https://").removeprefix("http://").rstrip("/")
+        url = f"https://{ingest}"
+        now = datetime.now(timezone.utc)
+        payload = {
+            "dt": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "message": text,
+            "level": level.lower(),
+            "service": "marketplace-telegram-watcher",
+            "host": host,
+            "source": "debug_dump",
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except (urllib.error.URLError, TimeoutError) as exc:
+            _cloud_logger.debug("betterstack alert failed: %s", exc)
 
     def _send_telegram(self, message: str) -> None:
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -271,7 +315,9 @@ def install_debug_logging(root: logging.Logger | None = None) -> Path | None:
         cloud_h = _CloudAlertHandler()
         target.addHandler(cloud_h)
         dest = []
-        if _truthy("DEBUG_CLOUD_TELEGRAM", "1") and os.getenv("OWNER_CHAT_ID"):
+        if _betterstack_configured():
+            dest.append("Better Stack")
+        if _truthy("DEBUG_CLOUD_TELEGRAM", "0") and os.getenv("OWNER_CHAT_ID"):
             dest.append("Telegram OWNER_CHAT_ID")
         if os.getenv("DEBUG_CLOUD_WEBHOOK_URL", "").strip():
             dest.append("webhook")
