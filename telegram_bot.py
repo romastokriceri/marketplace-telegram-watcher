@@ -79,24 +79,22 @@ ADMIN_ROLES = ("owner", "owner_client")
 
 VINTED_CONSENT_TEXT = (
     "⚠️ <b>Vinted — custodial-сесія</b>\n\n"
-    "Це не OAuth. Бот збереже cookies вашого логіну (Playwright "
-    "storage_state) у зашифрованому вигляді. Той, хто має "
-    "<code>ACCOUNTS_ENCRYPTION_KEY</code> і файл БД, може діяти "
-    "від вашого імені на Vinted. Це суперечить ToS Vinted.\n\n"
-    "Логін у цьому меню не запускається. Спочатку "
-    "<code>python vinted_login_experiment.py login</code>, файл "
-    "<code>vinted_session.json</code> має лежати в теці бота на сервері, "
-    "потім — імпорт. Після імпорту видаліть plaintext-файл з диска.\n\n"
+    "Бот збереже cookies вашого логіну (зашифровано). Той, хто має "
+    "<code>ACCOUNTS_ENCRYPTION_KEY</code> і БД, може діяти від вашого "
+    "імені на Vinted. Це суперечить ToS Vinted.\n\n"
+    "Після згоди відкриється <b>Vinted Connect</b> — сторінка логіну "
+    "(email/пароль). Пароль на диск не пишеться. Краще акаунт "
+    "<b>покупця</b> клієнта, не dev-ак оператора.\n\n"
+    "RuName eBay клієнту не потрібен (він лише в .env оператора).\n\n"
     "Відключити = стерти сесію з БД."
 )
 
 ACCOUNTS_MENU_TEXT = (
     "🔐 <b>Мої акаунти</b>\n\n"
-    "<b>eBay</b> — офіційний OAuth. Пароль бот не бачить, лише "
-    "токени з обмеженим scope.\n\n"
-    "<b>Vinted</b> — інша модель: зашифрована браузерна сесія, "
-    "не актор покупок (поки що). Підключення = згода, що оператор "
-    "може розшифрувати сесію."
+    "<b>eBay</b> — офіційний OAuth. Клієнт лише логіниться на eBay; "
+    "RuName налаштовує оператор раз у .env.\n\n"
+    "<b>Vinted</b> — Connect-портал (логін → зашифрована сесія). "
+    "Покупки після Confirm — з акаунта клієнта."
 )
 
 # context.user_data keys:
@@ -423,7 +421,7 @@ def user_row_keyboard(u: access.AccessUser) -> InlineKeyboardMarkup:
 
 
 def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup:
-    """eBay — OAuth; Vinted — статус/згода/імпорт blob, без Playwright-актора."""
+    """eBay — OAuth; Vinted — Connect-портал + ops file import."""
     rows = []
     ebay_linked = accounts_db.has_account(chat_id, "ebay", config.accounts_db_path)
     if ebay_linked:
@@ -478,10 +476,27 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
             ]
         )
     elif awaiting:
+        connect_url = None
+        try:
+            from vinted_connect import build_connect_url, connect_config_problem
+
+            problem = connect_config_problem(config)
+            if not problem:
+                connect_url = build_connect_url(chat_id, config)
+        except Exception:
+            connect_url = None
+        if connect_url:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "🌐 Відкрити Vinted Connect", url=connect_url
+                    )
+                ]
+            )
         rows.append(
             [
                 InlineKeyboardButton(
-                    "📥 Імпортувати vinted_session.json",
+                    "📥 Імпорт файлу (оператор)",
                     callback_data="account:vinted:import",
                 )
             ]
@@ -902,12 +917,43 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         sessions_db.record_consent(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
-        await _edit_accounts_menu(
-            query,
-            chat_id,
-            config,
-            "Згоду записано. Покладіть <code>vinted_session.json</code> "
-            "у робочу теку бота і натисніть імпорт.\n\n" + ACCOUNTS_MENU_TEXT,
+        from vinted_connect import build_connect_url, connect_config_problem
+
+        problem = connect_config_problem(config)
+        if problem:
+            await _edit_accounts_menu(
+                query,
+                chat_id,
+                config,
+                "Згоду записано, але Connect не налаштований: "
+                f"<code>{html.escape(problem)}</code>\n"
+                "Оператор: <code>OAUTH_CALLBACK_BASE_URL</code> + "
+                "<code>python oauth_server.py</code>.\n"
+                "Тимчасово: імпорт <code>vinted_session.json</code>.\n\n"
+                + ACCOUNTS_MENU_TEXT,
+            )
+            return
+
+        url = build_connect_url(chat_id, config)
+        await query.edit_message_text(
+            "Згоду записано. Натисніть кнопку нижче — відкриється "
+            "сторінка логіну Vinted (email/пароль). Посилання дійсне ~30 хв.\n\n"
+            + ACCOUNTS_MENU_TEXT,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🌐 Відкрити Vinted Connect", url=url
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "⬅️ До акаунтів", callback_data="account:vinted:consent_no"
+                        )
+                    ],
+                ]
+            ),
         )
         return
 

@@ -226,6 +226,7 @@ async def test_ebay_parser_oauth():
 
 @pytest.mark.asyncio
 async def test_vinted_parser_params(monkeypatch):
+    monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
     statuses: list[int] = []
     api_params: list[dict] = []
 
@@ -233,6 +234,7 @@ async def test_vinted_parser_params(monkeypatch):
         def __init__(self, status_code: int, payload: dict | None = None):
             self.status_code = status_code
             self._payload = payload or {}
+            self.headers = {}
 
         def raise_for_status(self):
             if self.status_code >= 400:
@@ -242,7 +244,7 @@ async def test_vinted_parser_params(monkeypatch):
             return self._payload
 
     class FakeSession:
-        def __init__(self):
+        def __init__(self, *args, **kwargs):
             self.headers = {}
 
         def get(self, url, **kwargs):
@@ -662,6 +664,8 @@ def test_config_env_names(monkeypatch):
         "EBAY_DAILY_BUDGET",
         "EBAY_POLL_SECONDS",
         "VINTED_POLL_SECONDS",
+        "VINTED_USE_CURL_CFFI",
+        "VINTED_CURL_IMPERSONATE",
         "KLEINANZEIGEN_POLL_SECONDS",
         "POLL_JITTER_SECONDS",
         "AI_FILTER_ENABLED",
@@ -713,6 +717,8 @@ def test_config_env_names(monkeypatch):
             "EBAY_DAILY_BUDGET": "1234",
             "EBAY_POLL_SECONDS": "11",
             "VINTED_POLL_SECONDS": "22",
+            "VINTED_USE_CURL_CFFI": "1",
+            "VINTED_CURL_IMPERSONATE": "chrome131",
             "KLEINANZEIGEN_POLL_SECONDS": "33",
             "POLL_JITTER_SECONDS": "3",
             "AI_FILTER_ENABLED": "1",

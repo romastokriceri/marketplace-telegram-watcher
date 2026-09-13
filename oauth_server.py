@@ -1,23 +1,31 @@
+import html
 import logging
 import time
-import html
+from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Form, Query
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from telegram import Bot
 from telegram.error import TelegramError
 
 import accounts_db
+import sessions_db
 from config import load_config
 from ebay_oauth import EbayOAuthError, exchange_code_for_token, verify_state
+from vinted_connect import DOMAIN_HOSTS, verify_token
+from vinted_session_capture import capture_with_credentials
 
 logger = logging.getLogger(__name__)
 
 config = load_config()
 accounts_db.init_db(config.accounts_db_path)
+sessions_db.init_db(config.accounts_db_path)
 
-app = FastAPI(title="Marketplace Watcher OAuth callback")
+app = FastAPI(title="Marketplace Watcher OAuth + Vinted Connect")
+
+# token -> job status (in-memory; достатньо для single-process uvicorn)
+_connect_jobs: dict[str, dict[str, Any]] = {}
 
 
 async def _notify(chat_id: int, text: str) -> None:
@@ -25,7 +33,25 @@ async def _notify(chat_id: int, text: str) -> None:
     try:
         await bot.send_message(chat_id=chat_id, text=text)
     except TelegramError:
-        logger.exception("Could not notify chat_id=%s about oauth result", chat_id)
+        logger.exception("Could not notify chat_id=%s", chat_id)
+
+
+def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
+    doc = f"""<!DOCTYPE html>
+<html lang="uk"><head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>{html.escape(title)}</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:420px;margin:2rem auto;padding:0 1rem;line-height:1.45}}
+label{{display:block;margin:.75rem 0 .25rem;font-weight:600}}
+input,select,button{{width:100%;padding:.65rem;font-size:1rem;box-sizing:border-box}}
+button{{margin-top:1rem;background:#09b1ba;color:#fff;border:0;border-radius:8px;cursor:pointer}}
+.hint{{color:#555;font-size:.9rem}}
+.err{{color:#b00020}}
+.ok{{color:#0a7}}
+</style></head><body>{body}</body></html>"""
+    return HTMLResponse(doc, status_code=status)
 
 
 @app.get("/ebay/callback", response_class=HTMLResponse)
@@ -103,11 +129,152 @@ async def ebay_callback(
     return HTMLResponse("<h1>✅ Готово</h1><p>Можете закрити цю вкладку і повернутись у Telegram.</p>")
 
 
+@app.get("/vinted/connect", response_class=HTMLResponse)
+async def vinted_connect_page(token: str | None = Query(default=None)) -> HTMLResponse:
+    if not token:
+        return _page("Помилка", "<h1>Немає токена</h1><p>Відкрийте посилання з Telegram.</p>", 400)
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return _page(
+            "Посилання протухло",
+            "<h1>Посилання недійсне або протухло (30 хв)</h1>"
+            "<p>У Telegram: Мої акаунти → Підключити Vinted → нове посилання.</p>",
+            400,
+        )
+
+    options = "\n".join(
+        f'<option value="{html.escape(code)}">{html.escape(host)}</option>'
+        for code, host in DOMAIN_HOSTS.items()
+    )
+    body = f"""
+<h1>Підключити Vinted</h1>
+<p class="hint">Увійдіть акаунтом, з якого будете <b>купувати</b>
+(краще buyer-ак клієнта, не dev). Пароль на диск не зберігається —
+лише зашифрована сесія браузера.</p>
+<form method="post" action="/vinted/connect/login" id="f">
+  <input type="hidden" name="token" value="{html.escape(token)}"/>
+  <label>Регіон Vinted</label>
+  <select name="domain">{options}</select>
+  <label>Email</label>
+  <input name="email" type="email" autocomplete="username" required/>
+  <label>Пароль</label>
+  <input name="password" type="password" autocomplete="current-password" required/>
+  <button type="submit" id="go">Увійти і зберегти сесію</button>
+</form>
+<p class="hint">Якщо є 2FA/капча — напишіть оператору. RuName eBay клієнту не потрібен.</p>
+<script>
+document.getElementById('f').addEventListener('submit', function() {{
+  var b = document.getElementById('go');
+  b.disabled = true; b.textContent = 'Зачекайте, відкривається браузер…';
+}});
+</script>
+"""
+    return _page("Vinted Connect", body)
+
+
+@app.post("/vinted/connect/login", response_class=HTMLResponse)
+async def vinted_connect_login(
+    token: str = Form(...),
+    domain: str = Form("de"),
+    email: str = Form(...),
+    password: str = Form(...),
+) -> HTMLResponse:
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return _page(
+            "Помилка",
+            "<h1>Посилання протухло</h1><p>Згенеруйте нове в Telegram.</p>",
+            400,
+        )
+
+    job_id = token[:24]
+    _connect_jobs[job_id] = {"status": "running", "chat_id": chat_id, "message": ""}
+
+    # пароль лише тут → capture → GC
+    result = await capture_with_credentials(
+        domain=domain.strip().lower(),
+        email=email,
+        password=password,
+    )
+    password = ""  # noqa: F841 — намір очистити посилання
+
+    if not result.ok or not result.storage_state:
+        _connect_jobs[job_id] = {
+            "status": "error",
+            "chat_id": chat_id,
+            "message": result.message,
+        }
+        await _notify(
+            chat_id,
+            f"❌ Vinted Connect не вдався: {result.message}",
+        )
+        return _page(
+            "Помилка логіну",
+            f"<h1 class='err'>Не вдалось увійти</h1>"
+            f"<p>{html.escape(result.message)}</p>"
+            "<p>Поверніться в Telegram і спробуйте нове посилання.</p>",
+            400,
+        )
+
+    try:
+        saved_domain = sessions_db.import_storage_state_dict(
+            chat_id,
+            config.accounts_encryption_key,
+            result.storage_state,
+            db_path=config.accounts_db_path,
+            preferred_domain=result.domain,
+        )
+    except (sessions_db.SessionImportError, ValueError) as exc:
+        await _notify(chat_id, f"❌ Vinted: не збережено сесію: {exc}")
+        return _page(
+            "Помилка",
+            f"<h1 class='err'>Сесію отримано, але не збережено</h1>"
+            f"<p>{html.escape(str(exc))}</p>",
+            400,
+        )
+
+    _connect_jobs[job_id] = {
+        "status": "ok",
+        "chat_id": chat_id,
+        "message": saved_domain,
+    }
+    await _notify(
+        chat_id,
+        f"✅ Vinted ({saved_domain}) підключено через Connect. "
+        "Можете перевірити сесію в «Мої акаунти».",
+    )
+    return _page(
+        "Готово",
+        f"<h1 class='ok'>✅ Готово</h1>"
+        f"<p>Vinted <b>{html.escape(saved_domain)}</b> збережено зашифровано.</p>"
+        "<p>Закрийте вкладку і поверніться в Telegram.</p>",
+    )
+
+
+@app.get("/vinted/connect/status")
+async def vinted_connect_status(token: str = Query(...)) -> JSONResponse:
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return JSONResponse({"ok": False, "error": "invalid token"}, status_code=400)
+    job = _connect_jobs.get(token[:24], {})
+    return JSONResponse({"ok": True, "job": job})
+
+
+@app.get("/")
+async def root() -> RedirectResponse:
+    return RedirectResponse("https://t.me/", status_code=302)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     from debug_dump import install_debug_logging
 
     install_debug_logging()
+    logger.info(
+        "OAuth+Connect on port %s (base=%s)",
+        config.oauth_callback_port,
+        config.oauth_callback_base_url or "(unset)",
+    )
     uvicorn.run(app, host="0.0.0.0", port=config.oauth_callback_port)
 
 

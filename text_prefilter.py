@@ -23,36 +23,66 @@ from __future__ import annotations
 import re
 import unicodedata
 
-# 10.09.2026: стартовий список. Редагуй за спостереженнями — свідомо не
-# намагаюсь вгадати все можливе сміття наперед, лише те, що вже реально
-# заважало (дитячі товари/одяг/колекційні картки в скоупі).
+# 13.09.2026 (false_pass / false_reject паки):
+# - "baby" ПРИБРАНО з глобального hard-block: назви MLP/LPS часто містять
+#   Baby Buttons / baby newborn / Baby Bright — це сам товар, не "дитяче сміття".
+# - "card"/"karte" більше не substring (ламало Postcard Pets); лише \bcard\b.
+# - MERCH_* відсікає футболки/сумки з принтом MLP, які раніше проходили
+#   text auto-accept бо keywords були в назві.
+
 BLOCKLIST_WORDS: list[str] = [
     "scam",
-    "card",
-    "cards",
-    "karte",
-    "karten",
     "clothes",
     "clothing",
     "kleidung",
     "kids",
     "kinder",
     "kinderwagen",
-    "baby",
+]
+
+# Цілі слова (word-boundary) — trading cards, не "postcard".
+BLOCKLIST_WORD_BOUNDARIES: list[str] = [
+    "card",
+    "cards",
+    "karte",
+    "karten",
+]
+
+# Одяг/мерч з принтом персонажа — false_pass: "Süßes T-shirt my little pony",
+# "Plush Shoulder Bag Fluttershy". Hard-reject на text-етапі.
+MERCH_BLOCKLIST_WORDS: list[str] = [
+    "t-shirt",
+    "tshirt",
+    "t shirt",
+    "hoodie",
+    "pullover",
+    "sweatshirt",
+    "shoulder bag",
+    "umbrella",
+    "phone case",
+    "hulle",
+    "hülle",
+]
+
+# Контекст іграшок/фігурок: якщо є — не блокуємо за "card", коли це
+# аксесуар до LPS ("with pink case and card"), а не TCG.
+TOY_CONTEXT_WORDS: list[str] = [
+    "pony",
+    "mlp",
+    "figurine",
+    "figur",
+    "figure",
+    "lps",
+    "pet shop",
+    "littlest",
+    "hasbro",
+    "barbie",
+    "bratz",
+    "monster high",
+    "doll",
 ]
 
 # 11.09.2026: сигнали "це не окремий товар, а лот/бандл з десятків речей"
-# ("Gros lot ... et autres", "Konvolut", "job lot", "plus de 20
-# accessoires"). Спостереження: watch на конкретний товар (напр. Wii
-# Sports Resort) матчив ВСІ свої keyword_tokens усередині назви такого
-# лоту й одразу йшов у впевнений accept — хоча шуканий товар там міг бути
-# лише одним з 20+ інших предметів. Це НЕ проблема BLOCKLIST_WORDS (лот
-# сам по собі не "сміття" — там дійсно може бути шуканий товар), тому
-# сюди його додавати не варто: додавання "nintendo" в BLOCKLIST_WORDS
-# заблокувало б і легітимні одиночні Nintendo-лоти для watches, які
-# саме Nintendo й шукають. Правильніше — не довіряти "впевненому" accept
-# для лотів і віддати рішення фото/AI-етапу (None), а не блокувати
-# наосліп за брендом.
 BUNDLE_SIGNAL_WORDS: list[str] = [
     "lot",
     "joblot",
@@ -68,13 +98,14 @@ BUNDLE_SIGNAL_WORDS: list[str] = [
     "mixed lot",
 ]
 
-# "plus de 20 accessoires", "+15 pieces", "30 teile" — числівник (від 2
-# цифр, щоб не зловити "2 controllers" як окремий нормальний товар) одразу
-# перед словом-одиницею лоту. Не намагається бути вичерпним — доповнюй за
-# спостереженнями, як і BLOCKLIST_WORDS.
 _QUANTITY_PATTERN = re.compile(
     r"\+?\d{2,}\s*(accessoires?|pi[e]ces?|items?|teile|stuck|pieces?)"
 )
+
+_WORD_BOUNDARY_RES = {
+    word: re.compile(rf"\b{re.escape(word)}\b")
+    for word in BLOCKLIST_WORD_BOUNDARIES
+}
 
 
 def _normalize(text: str) -> str:
@@ -90,36 +121,46 @@ def _tokenize(text: str) -> set[str]:
 
 
 def _looks_like_bundle(normalized_title: str) -> bool:
-    """True, якщо назва містить явний сигнал лоту/бандлу з багатьох
-    речей — тоді повний keyword-збіг більше не має бути автоматичним
-    accept (див. коментар над BUNDLE_SIGNAL_WORDS вище)."""
     if any(word in normalized_title for word in BUNDLE_SIGNAL_WORDS):
         return True
     return bool(_QUANTITY_PATTERN.search(normalized_title))
 
 
+def _has_toy_context(normalized_title: str) -> bool:
+    return any(word in normalized_title for word in TOY_CONTEXT_WORDS)
+
+
+def _has_merch_signal(normalized_title: str) -> bool:
+    return any(word in normalized_title for word in MERCH_BLOCKLIST_WORDS)
+
+
+def _blocklist_hit(normalized_title: str) -> bool:
+    if any(word in normalized_title for word in BLOCKLIST_WORDS):
+        return True
+    if _has_merch_signal(normalized_title):
+        return True
+    toyish = _has_toy_context(normalized_title)
+    for word, pattern in _WORD_BOUNDARY_RES.items():
+        if not pattern.search(normalized_title):
+            continue
+        # LPS "… with card" / фігурки з карткою-аксесуаром — не TCG.
+        if word in {"card", "cards", "karte", "karten"} and toyish:
+            continue
+        return True
+    return False
+
+
 def text_verdict(title: str, keywords: list[str]) -> bool | None:
-    """None = непереконливо (немає ні явного сміття, ні впевненого
-    повного збігу за ключовими словами) — падає далі на фото-пре-фільтр
-    /AI, як і раніше, жодних додаткових витрат тут не заощаджує, але й
-    не блокує.
-
-    False = у назві є "сміттєве" слово з BLOCKLIST_WORDS — впевнений
-    reject без жодного подальшого виклику (ні фото, ні AI).
-
-    True = ВСІ ключові слова (як окремі слова) присутні в назві, і
-    жодного сміттєвого слова немає — впевнений accept, теж без
-    подальших витрат на фото/AI.
+    """None = непереконливо → photo/AI.
+    False = впевнений reject (сміття/мерч).
+    True = впевнений accept (усі keywords у назві, без сміття/бандлу).
     """
     if not title:
         return None
 
     normalized_title = _normalize(title)
 
-    # Підрядок, а не порівняння токенів: німецькі складені слова
-    # (Kinderfahrrad, Kinderwagen, Kinderkleidung) зливаються в один
-    # токен і НЕ зловилися б точним збігом "kinder" == "kinderfahrrad".
-    if any(word in normalized_title for word in BLOCKLIST_WORDS):
+    if _blocklist_hit(normalized_title):
         return False
 
     title_tokens = _tokenize(title)
@@ -128,11 +169,6 @@ def text_verdict(title: str, keywords: list[str]) -> bool | None:
         return None
 
     if keyword_tokens <= title_tokens:
-        # 11.09.2026: повний збіг keyword'ів у назві лоту/бандлу (див.
-        # BUNDLE_SIGNAL_WORDS) — це вже не "впевнено той товар", шуканий
-        # товар може бути одним із десятків інших у купі. Не блокуємо
-        # (лот може виявитись і легітимним), просто не довіряємо
-        # "впевненому" accept і пускаємо далі на фото/AI перевірку.
         if _looks_like_bundle(normalized_title):
             return None
         return True

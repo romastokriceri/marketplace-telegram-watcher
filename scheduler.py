@@ -269,14 +269,14 @@ class Scheduler:
         return groups
 
     def _should_skip_vinted_seller(self, item: Item) -> bool:
-        """Опційний фільтр: VINTED_SKIP_ZERO_FEEDBACK=1 пропускає продавців
-        з feedback_count==0, якщо поле взагалі є в catalog JSON. Якщо поля
-        немає — не фільтруємо (див. debug_dumps/vinted_latency.jsonl)."""
-        if os.getenv("VINTED_SKIP_ZERO_FEEDBACK", "0").strip().lower() not in {
-            "1",
-            "true",
-            "yes",
-            "on",
+        """VINTED_SKIP_ZERO_FEEDBACK (дефолт ON): якщо в catalog є
+        feedback_count і він 0 — пропускаємо. Якщо поля немає — пост
+        показуємо (fail-open)."""
+        if os.getenv("VINTED_SKIP_ZERO_FEEDBACK", "1").strip().lower() in {
+            "0",
+            "false",
+            "no",
+            "off",
         }:
             return False
         meta = getattr(item, "seller_meta", None) or {}
@@ -450,7 +450,17 @@ class Scheduler:
         if prefilter is not None:
             return prefilter
 
-        positive_prompts = [f"a photo of {kw}" for kw in keywords]
+        # Keywords можуть бути короткими тегами ("млп") — CLIP їх погано
+        # розуміє. Додаємо сирі keywords + англ. формулювання.
+        positive_prompts = []
+        for kw in keywords:
+            kw = (kw or "").strip()
+            if not kw:
+                continue
+            positive_prompts.append(f"a photo of {kw}")
+            positive_prompts.append(f"a product photo of {kw} toy or figure for sale")
+        if not positive_prompts:
+            positive_prompts = ["a product photo of the item for sale"]
         try:
             prefilter = PhotoPrefilter(positive_prompts=positive_prompts)
         except Exception:
@@ -526,18 +536,19 @@ class Scheduler:
         finally:
             path.unlink(missing_ok=True)
 
-        if verdict.passed:
-            return True
+        if verdict.hard_reject:
+            logger.info(
+                "Photo pre-filter: rejected %s:%s before AI filter "
+                "(label=%r, score=%.2f) — saved one vision-LLM call",
+                item.platform,
+                item.item_id,
+                verdict.label,
+                verdict.score,
+            )
+            return False
 
-        logger.info(
-            "Photo pre-filter: rejected %s:%s before AI filter "
-            "(label=%r, score=%.2f) — saved one vision-LLM call",
-            item.platform,
-            item.item_id,
-            verdict.label,
-            verdict.score,
-        )
-        return False
+        # Positive або слабкий/непевний негатив — рішення за vision-LLM.
+        return None
 
     async def _is_relevant(
         self,

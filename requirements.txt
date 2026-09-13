@@ -7,8 +7,10 @@ pytest-asyncio
 python-dotenv
 python-telegram-bot
 requests
+curl_cffi
 respx
 cryptography
 fastapi
 uvicorn
+python-multipart
 playwright

@@ -283,32 +283,32 @@ def infer_vinted_domain(storage_state: dict) -> str:
     )
 
 
-def import_storage_state_file(
+def import_storage_state_dict(
     chat_id: int,
     encryption_key: str,
-    path: str | Path = DEFAULT_SESSION_IMPORT_PATH,
+    storage_state: dict,
     platform: str = PLATFORM_VINTED,
     db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
+    *,
+    preferred_domain: str | None = None,
 ) -> str:
-    """Читає Playwright storage_state JSON, шифрує, пише в БД. Повертає domain-код."""
+    """Шифрує вже отриманий Playwright storage_state у БД. Повертає domain."""
     sessions = list_sessions(chat_id, platform, db_path)
     consented = [s for s in sessions if s.consented_at > 0]
     if not consented:
         raise SessionImportError("спочатку підтвердіть згоду в меню акаунтів")
 
-    file_path = Path(path)
-    if not file_path.is_file():
-        raise SessionImportError(f"файл не знайдено: {file_path}")
-
-    try:
-        storage_state = json.loads(file_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SessionImportError("файл не є валідним JSON") from exc
-
     if not isinstance(storage_state, dict) or "cookies" not in storage_state:
         raise SessionImportError("очікується Playwright storage_state (поле cookies)")
 
-    domain = infer_vinted_domain(storage_state)
+    try:
+        domain = infer_vinted_domain(storage_state)
+    except SessionImportError:
+        if preferred_domain and preferred_domain in COOKIE_HOST_TO_DOMAIN.values():
+            domain = preferred_domain
+        else:
+            raise
+
     consented_at = max(s.consented_at for s in consented)
     save_blob(
         chat_id=chat_id,
@@ -320,6 +320,28 @@ def import_storage_state_file(
         db_path=db_path,
     )
     return domain
+
+
+def import_storage_state_file(
+    chat_id: int,
+    encryption_key: str,
+    path: str | Path = DEFAULT_SESSION_IMPORT_PATH,
+    platform: str = PLATFORM_VINTED,
+    db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
+) -> str:
+    """Читає Playwright storage_state JSON, шифрує, пише в БД. Повертає domain-код."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise SessionImportError(f"файл не знайдено: {file_path}")
+
+    try:
+        storage_state = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SessionImportError("файл не є валідним JSON") from exc
+
+    return import_storage_state_dict(
+        chat_id, encryption_key, storage_state, platform=platform, db_path=db_path
+    )
 
 
 def _meta_from_row(row: sqlite3.Row) -> UserSessionMeta:

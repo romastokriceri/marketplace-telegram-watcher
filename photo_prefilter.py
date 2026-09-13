@@ -56,21 +56,16 @@ def passes_basic_checks(path: str | Path) -> bool:
 
 # ---- етап 2: CLIP zero-shot -------------------------------------------------
 
-# Ці негативні промпти застосовуються ЗАВЖДИ, незалежно від того, що шукає
-# конкретний watch — це загальний "сміттєвий" клас фото, який ніколи не
-# є валідним фото самого товару.
-#
-# "trading/character card" додано окремо: фото картки з намальованим
-# персонажем (колекційна картка типу Pokemon/аніме-картки тощо) регулярно
-# спливає в видачі за ключовими словами товару (продавці кладуть картку
-# поруч або взагалі продають лише картку під схожою назвою) — це не сам
-# товар, тож має відсіюватись на цьому етапі, ще до дорожчого vision-LLM.
+# Негативи = лише явний "сміттєвий" клас, де CLIP майже не плутає з
+# реальним 3D-товаром. НЕ додавай сюди широкі "character illustration" /
+# "cartoon" — іграшкові фігурки (MLP, аніме-фігурки) CLIP часто тягне
+# туди й раніше hard-reject'ив легітимні лоти ще до vision-LLM.
 DEFAULT_NEGATIVE_PROMPTS: list[str] = [
-    "a photo of a person",
-    "a screenshot of text",
-    "a logo or banner image",
-    "a blank or empty image",
-    "a trading card or collectible card with a printed character illustration",
+    "a photo of a real human person face selfie",
+    "a screenshot of a phone settings menu with text",
+    "a website logo or banner image with no product",
+    "a blank or empty white image",
+    "a flat rectangular trading card or TCG card lying on a table",
 ]
 
 
@@ -78,7 +73,13 @@ DEFAULT_NEGATIVE_PROMPTS: list[str] = [
 class ClipVerdict:
     label: str
     score: float
-    passed: bool
+    is_positive: bool
+    hard_reject: bool
+
+    @property
+    def passed(self) -> bool:
+        """Зворотна сумісність: True = не hard-reject (йдемо далі на AI)."""
+        return not self.hard_reject
 
 
 # 09.09.2026: раніше кожен PhotoPrefilter() у __init__ викликав
@@ -154,18 +155,25 @@ class PhotoPrefilter:
         best_idx = similarity.argmax().item()
         score = similarity[0, best_idx].item()
         is_positive = best_idx < self.n_positive
+        # Раніше: passed = positive AND score>=threshold, інакше scheduler
+        # трактував як reject. Слабкий positive (score 0.4) або фігурка,
+        # яку CLIP плутає з "character card", відсікались як сміття —
+        # false negative (напр. My Little Pony figure). Hard-reject лише
+        # коли найкращий лейбл — негатив І впевненість висока.
+        hard_reject = (not is_positive) and score >= self.threshold
         return ClipVerdict(
             label=self.labels[best_idx],
             score=score,
-            passed=is_positive and score >= self.threshold,
+            is_positive=is_positive,
+            hard_reject=hard_reject,
         )
 
 
 def should_send_to_vision_model(path: str | Path, prefilter: PhotoPrefilter) -> bool:
-    """True → фото варте того, щоб витратити на нього виклик vision-LLM."""
+    """True → фото варте vision-LLM (не явне сміття за CLIP)."""
     if not passes_basic_checks(path):
         return False
-    return prefilter.classify(path).passed
+    return not prefilter.classify(path).hard_reject
 
 
 if __name__ == "__main__":

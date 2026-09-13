@@ -24,7 +24,7 @@
 | `/stats` | живі RPM за останню хвилину + summary за 24 год (`stats.daily_summary`) |
 | eBay OAuth | per-user токени в `accounts.db` (Fernet); RuName ≠ URL; `buy.order` за замовчуванням **не** в consent |
 | eBay sniping | `/snipe` / `/snipes` / `/cancel_snipe` зареєстровані; окремий `ebay_sniper.py`; SiteID з домену |
-| Vinted session store | `sessions_db` + згода + імпорт `vinted_session.json` + unlink; check-only у `vinted_actor.py` |
+| Vinted session store | `sessions_db` + **Vinted Connect** (`/vinted/connect`) + ops file-import; check у `vinted_actor.py` |
 | Confirm-to-pay | `purchase_intents` + кнопка **Buy (confirm)** — фіксує намір, **оплату не виконує** |
 | Buy deep-link | **Придбати зараз** (Vinted / eBay BIN) і **Написати продавцю** (Kleinanzeigen); `ENABLE_BUY_BUTTON` |
 | Діагностика | `debug_dumps/` (WARNING/ERROR + JSONL); `vinted_latency.jsonl` (published_at vs seen_at) |
@@ -37,10 +37,12 @@
 | Реальна оплата Vinted (Playwright checkout після Confirm) | Немає публічного buy API; наступний крок — actor, не реверс приватних ендпоінтів |
 | Реальна оплата eBay через API | Потрібен Limited Release `buy.order`; без нього — лише deep-link / UI |
 | Мовчазна автооплата | Заборонена в v1 (лише human Confirm) |
-| Фільтр «вік акаунта» на Vinted | У catalog JSON поле часто відсутнє; `VINTED_SKIP_ZERO_FEEDBACK` опційний |
+| Фільтр «вік акаунта» на Vinted | Немає (поле часто відсутнє) — пости показуються |
+| `VINTED_SKIP_ZERO_FEEDBACK` | **Увімкнено за замовчуванням**: 0 відгуків → скіп; немає поля → пост |
 | Живий eBay sandbox end-to-end | Потрібні sandbox buyer + тестовий лот; unit/mocks уже є |
 | Операційна перевірка нічних логів на сервері | Код готовий — треба `git pull` + рестарт і подивитись `Night pause … for vinted` |
-| Реєстрація RuName / eBay RU у кабінеті | Адмін-дія, не код |
+| Реєстрація RuName / eBay RU у кабінеті | Адмін-дія раз у `.env` (не клієнт) |
+| Vinted Connect E2E на живому Vinted | Залежить від UI/капчі/2FA на сервері |
 
 **Архітектурне рішення (зафіксовано):** бот — **custodial-агент** (тримає
 зашифровані credentials клієнта). Fernet захищає вкрадений файл БД без
@@ -129,7 +131,7 @@ python run.py
 Окремо (за потреби):
 
 ```powershell
-python oauth_server.py    # eBay OAuth callback
+python oauth_server.py    # eBay OAuth + Vinted Connect
 python ebay_sniper.py     # час-критичний снайпінг
 ```
 
@@ -200,27 +202,32 @@ Watch також створюється вставкою URL пошуку (Vinte
 
 ### Що вже є
 
-1. `sessions_db` — Fernet(`storage_state`), згода, імпорт, статус.
-2. `vinted_login_experiment.py` — ручний логін у видимому браузері →
-   `vinted_session.json` (у `.gitignore`).
-3. `vinted_actor.check_session` — headless перевірка logged-in.
-4. `purchase_intents` + Telegram Confirm / Cancel.
+1. `sessions_db` — Fernet(`storage_state`), згода, статус, unlink.
+2. **Vinted Connect** — `oauth_server.py` → `/vinted/connect`: клієнт
+   відкриває лінк з бота, вводить email/пароль; Playwright знімає
+   `storage_state`, бот шифрує в БД. Пароль на диск не пишеться.
+3. Ops-fallback: імпорт `vinted_session.json` / `vinted_login_experiment.py`.
+4. `vinted_actor.check_session` — headless перевірка logged-in.
+5. `purchase_intents` + Telegram Confirm / Cancel (оплати ще немає).
+
+**RuName** — лише в `.env` оператора для eBay-додатку; клієнт його не бачить.
+Купувати краще з **buyer-акаунта клієнта**, не з dev-ака.
 
 ### Чого немає
 
 - Playwright **checkout** і натискання Pay після Confirm.
 - eBay Order API оплата без гранту `buy.order`.
 
-### Як підключити Vinted-сесію
+### Як підключити Vinted (для клієнта)
 
-```powershell
-python vinted_login_experiment.py login
-# скопіювати vinted_session.json у робочу теку бота на сервері
-# у Telegram: Мої акаунти → Підключити Vinted → згода → Імпорт
-# видалити plaintext vinted_session.json з диска
+```text
+1. Окремий процес: python oauth_server.py  (+ публічний HTTPS → OAUTH_CALLBACK_BASE_URL)
+2. Telegram: Мої акаунти → Підключити Vinted → згода → «Відкрити Vinted Connect»
+3. На сторінці: регіон + email + пароль → сесія зберігається зашифровано
+4. У боті: «Перевірити Vinted-сесію»
 ```
 
-Далі: **Перевірити Vinted-сесію**. Покупок бот ще не робить.
+Покупок бот ще не робить (лише Confirm-scaffold).
 
 ---
 
@@ -242,7 +249,8 @@ python vinted_login_experiment.py login
 - Нічна AI-діагностика екстракторів (`photo`/`description`/`price`/`location`)
   → pending → `/approve_extractor` (адмін). У пам’яті процесу — рестарт
   відкочує.
-- Опційно: `VINTED_LATENCY_LOG`, `VINTED_SKIP_ZERO_FEEDBACK`.
+- Опційно: `VINTED_LATENCY_LOG`. `VINTED_SKIP_ZERO_FEEDBACK=1` (дефолт):
+  0 відгуків → скіп; немає поля → пост.
 
 ## Надійність Telegram-постингу
 
