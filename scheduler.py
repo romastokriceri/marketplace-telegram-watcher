@@ -482,14 +482,10 @@ class Scheduler:
     async def _photo_prefilter_verdict(
         self, item: Item, keywords: list[str]
     ) -> bool | None:
-        """None = непереконливо/пропущено (фіча вимкнена, немає фото,
-        завантаження/базові перевірки не пройшли) — за замовчуванням падає
-        назад на звичайний ai_filter, як і раніше.
-        True = CLIP вважає фото схожим на шуканий товар — теж падає далі
-        на ai_filter.is_relevant() як фінальну перевірку.
-        False = CLIP впевнено розпізнав явний "сміттєвий" клас (картка,
-        скріншот, людина, лого, порожнє фото) — готовий вердикт
-        "нерелевантно" без витрати ліміту vision-LLM."""
+        """None = спірно → AI.
+        True = CLIP впевнено: той товар → accept без AI.
+        False = CLIP впевнено: сміття → reject без AI.
+        """
         if not self.photo_prefilter_enabled:
             return None
 
@@ -508,9 +504,6 @@ class Scheduler:
         try:
             basic_ok = await asyncio.to_thread(passes_basic_checks, path)
             if not basic_ok:
-                # Бите/занадто дрібне/дивної форми фото — це не сигнал про
-                # релевантність товару, лише про якість самого файлу.
-                # Не блокуємо на цьому, просто йдемо далі як зазвичай.
                 return None
             verdict: ClipVerdict = await asyncio.to_thread(prefilter.classify, path)
         except Exception:
@@ -525,8 +518,8 @@ class Scheduler:
 
         if verdict.hard_reject:
             logger.info(
-                "Photo pre-filter: rejected %s:%s before AI filter "
-                "(label=%r, score=%.2f) — saved one vision-LLM call",
+                "Photo pre-filter: rejected %s:%s before AI "
+                "(label=%r, score=%.2f)",
                 item.platform,
                 item.item_id,
                 verdict.label,
@@ -534,7 +527,26 @@ class Scheduler:
             )
             return False
 
-        # Positive або слабкий/непевний негатив — рішення за vision-LLM.
+        if verdict.confident_accept:
+            logger.info(
+                "Photo pre-filter: accepted %s:%s before AI "
+                "(label=%r, score=%.2f)",
+                item.platform,
+                item.item_id,
+                verdict.label,
+                verdict.score,
+            )
+            return True
+
+        logger.info(
+            "Photo pre-filter: ambiguous %s:%s → AI "
+            "(label=%r, score=%.2f, positive=%s)",
+            item.platform,
+            item.item_id,
+            verdict.label,
+            verdict.score,
+            verdict.is_positive,
+        )
         return None
 
     async def _is_relevant(
@@ -571,14 +583,7 @@ class Scheduler:
 
         keywords = params.get("keywords", [])
 
-        # 10.09.2026: текстовий пре-фільтр (text_prefilter.py) — перший,
-        # найдешевший етап конвеєра (жодного мережевого запиту, рахується
-        # миттєво). False = впевнений reject за "сміттєвим" словом
-        # (дитячі товари/одяг/картки тощо, за спостереженнями власника
-        # бота) — далі НЕ йдемо ні на фото-пре-фільтр, ні на AI. True =
-        # впевнений accept (усі ключові слова в назві, жодного сміттєвого
-        # слова) — так само пропускаємо решту конвеєра. None = не
-        # переконливо, падаємо на фото-пре-фільтр, як і раніше.
+        # Шар 1 — text (дешево). True/False = фінал; None = спір → шар 2/AI.
         text_result = text_verdict(item.title, keywords)
         if text_result is not None:
             logger.info(
@@ -590,20 +595,21 @@ class Scheduler:
             )
             return text_result
 
-        # 09.09.2026: локальний CLIP пре-фільтр (без API-запитів) — якщо
-        # він впевнено каже "це не той товар" (картка/скріншот/лого/людина/
-        # порожнє фото), довіряємо цьому й НЕ витрачаємо виклик до
-        # лімітованого OpenRouter vision-фільтра. В усіх інших випадках
-        # (True або None) поведінка не змінюється — падаємо на ai_filter,
-        # як і раніше.
+        # Шар 2 — CLIP. True/False = фінал без AI; None = спір → AI.
         photo_verdict = await self._photo_prefilter_verdict(item, keywords)
         if photo_verdict is False:
             return False
+        if photo_verdict is True:
+            return True
 
+        # Шар 3 — vision LLM лише для спірних (text None + CLIP None/off).
         try:
-            # 09.09.2026: image_url раніше не передавався взагалі — усі
-            # "vision"-моделі фактично класифікували лише за назвою
-            # оголошення, фото ніколи не йшло в запит.
+            logger.info(
+                "AI filter: contested %s:%s title=%r",
+                item.platform,
+                item.item_id,
+                item.title,
+            )
             return await self.ai_filter.is_relevant(
                 keywords, item.title, image_url=getattr(item, "image_url", None)
             )

@@ -82,3 +82,23 @@ def test_fashion_collectible_doll_still_ok():
         is True
     )
     assert text_verdict("Bratz Yasmin doll", ["bratz"]) is True
+
+
+def test_zero_overlap_multi_keywords_rejects_without_ai():
+    # Не спір: пошук "casio watch", назва про поні — без AI.
+    assert (
+        text_verdict("My Little Pony figure", ["casio", "watch"]) is False
+    )
+
+
+def test_partial_overlap_is_contested():
+    # Спір → None → CLIP/AI.
+    assert (
+        text_verdict("Monster High backpack", ["monster", "high", "draculaura"])
+        is None
+    )
+
+
+def test_short_tag_without_overlap_stays_contested():
+    # "млп" vs англ. назва — не ріжемо на text, даємо CLIP/AI.
+    assert text_verdict("My Little Pony figure", ["млп"]) is None

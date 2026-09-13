@@ -17,17 +17,19 @@ def test_mlp_title_not_blocklisted():
 
 
 def test_clip_hard_reject_rule_weak_positive_survives():
-    """Mirrors photo_prefilter.classify: only confident negatives hard-reject."""
+    """Mirrors photo_prefilter.classify confidence bands."""
     threshold = 0.5
 
     def hard_reject(is_positive: bool, score: float) -> bool:
         return (not is_positive) and score >= threshold
 
-    # Legacy bug: weak positive (0.41) was treated as reject.
+    def confident_accept(is_positive: bool, score: float) -> bool:
+        return is_positive and score >= threshold
+
     assert hard_reject(True, 0.41) is False
-    # Toy figure confused with "character card" at low confidence → keep.
+    assert confident_accept(True, 0.41) is False  # weak → AI
+    assert confident_accept(True, 0.72) is True  # strong → skip AI
     assert hard_reject(False, 0.35) is False
-    # Clear junk → reject.
     assert hard_reject(False, 0.82) is True
 
 
