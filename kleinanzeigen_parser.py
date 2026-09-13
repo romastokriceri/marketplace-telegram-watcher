@@ -284,6 +284,14 @@ class KleinanzeigenParser(Parser):
         item.pets_allowed = _detect_pets(full_text)
         item.description = ka_extractors.extract_description(soup)
 
+        from seller_filters import extract_ka_member_since
+
+        since = extract_ka_member_since(full_text)
+        if since:
+            meta = dict(getattr(item, "seller_meta", None) or {})
+            meta.update(since)
+            item.seller_meta = meta
+
         return item
 
     def _fetch_page_detail(self, url: str) -> str | None:

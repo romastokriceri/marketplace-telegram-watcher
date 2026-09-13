@@ -1,0 +1,168 @@
+"""Фільтри продавця: 0 відгуків (Vinted) і вік акаунта < N днів (Vinted/KA).
+
+Якщо потрібного поля в seller_meta немає — fail-open (пост показуємо).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+DEFAULT_MIN_ACCOUNT_AGE_DAYS = 365
+
+_AGE_PLATFORMS = frozenset({"vinted", "kleinanzeigen"})
+
+# Kleinanzeigen detail: "Aktiv seit 12.03.2020" / "Mitglied seit 2021"
+_KA_SINCE_FULL = re.compile(
+    r"(?:Aktiv|Mitglied)\s+seit\s+(\d{1,2})\.(\d{1,2})\.(\d{4})",
+    re.IGNORECASE,
+)
+_KA_SINCE_YEAR = re.compile(
+    r"(?:Aktiv|Mitglied)\s+seit\s+(\d{4})\b",
+    re.IGNORECASE,
+)
+
+
+def _truthy_default_on(name: str) -> bool:
+    """Дефолт увімкнено; вимкнути через 0/false/off."""
+    return os.getenv(name, "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def min_account_age_days() -> int:
+    raw = os.getenv("SELLER_MIN_ACCOUNT_AGE_DAYS", str(DEFAULT_MIN_ACCOUNT_AGE_DAYS))
+    try:
+        return max(int(raw), 1)
+    except ValueError:
+        return DEFAULT_MIN_ACCOUNT_AGE_DAYS
+
+
+def parse_account_created_ts(meta: dict[str, Any] | None) -> float | None:
+    """Unix ts реєстрації з seller_meta, або None якщо невідомо."""
+    if not meta:
+        return None
+
+    for key in ("created_at_ts", "account_created_ts", "member_since_ts"):
+        if key not in meta or meta[key] in (None, ""):
+            continue
+        try:
+            return float(meta[key])
+        except (TypeError, ValueError):
+            continue
+
+    for key in ("created_at", "account_created_at", "member_since", "aktiv_seit"):
+        raw = meta.get(key)
+        if raw in (None, ""):
+            continue
+        ts = _parse_datetime_value(raw)
+        if ts is not None:
+            return ts
+    return None
+
+
+def _parse_datetime_value(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)):
+        # seconds vs ms
+        val = float(raw)
+        if val > 1e12:
+            val /= 1000.0
+        return val
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return _parse_datetime_value(int(text))
+
+    # DD.MM.YYYY
+    m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", text)
+    if m:
+        d, mo, y = map(int, m.groups())
+        try:
+            return datetime(y, mo, d, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None
+
+    # YYYY only → 1 Jan
+    if re.fullmatch(r"\d{4}", text):
+        try:
+            return datetime(int(text), 1, 1, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None
+
+    # ISO-ish
+    try:
+        iso = text.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    return None
+
+
+def extract_ka_member_since(html_or_text: str) -> dict[str, Any]:
+    """Витягує Aktiv/Mitglied seit з HTML деталки KA → фрагмент seller_meta."""
+    if not html_or_text:
+        return {}
+    m = _KA_SINCE_FULL.search(html_or_text)
+    if m:
+        d, mo, y = map(int, m.groups())
+        try:
+            ts = datetime(y, mo, d, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return {}
+        return {
+            "aktiv_seit": f"{d:02d}.{mo:02d}.{y}",
+            "account_created_ts": ts,
+        }
+    m = _KA_SINCE_YEAR.search(html_or_text)
+    if m:
+        y = int(m.group(1))
+        try:
+            ts = datetime(y, 1, 1, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return {}
+        return {"aktiv_seit": str(y), "account_created_ts": ts}
+    return {}
+
+
+def should_skip_zero_feedback(meta: dict[str, Any] | None) -> bool:
+    if not _truthy_default_on("VINTED_SKIP_ZERO_FEEDBACK"):
+        return False
+    if not meta or "feedback_count" not in meta:
+        return False
+    try:
+        return int(meta["feedback_count"]) <= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def should_skip_young_account(
+    platform: str,
+    meta: dict[str, Any] | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """True = занадто молодий акаунт. Немає дати → False (показуємо пост)."""
+    if platform not in _AGE_PLATFORMS:
+        return False
+    if not _truthy_default_on("SELLER_MIN_ACCOUNT_AGE_ENABLED"):
+        return False
+    ts = parse_account_created_ts(meta)
+    if ts is None:
+        return False
+    age_days = ((now if now is not None else time.time()) - ts) / 86400.0
+    return age_days < float(min_account_age_days())
+
+
+def should_skip_seller(platform: str, meta: dict[str, Any] | None) -> bool:
+    if platform == "vinted" and should_skip_zero_feedback(meta):
+        return True
+    if should_skip_young_account(platform, meta):
+        return True
+    return False

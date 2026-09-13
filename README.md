@@ -37,8 +37,8 @@
 | Реальна оплата Vinted (Playwright checkout після Confirm) | Немає публічного buy API; наступний крок — actor, не реверс приватних ендпоінтів |
 | Реальна оплата eBay через API | Потрібен Limited Release `buy.order`; без нього — лише deep-link / UI |
 | Мовчазна автооплата | Заборонена в v1 (лише human Confirm) |
-| Фільтр «вік акаунта» на Vinted | Немає (поле часто відсутнє) — пости показуються |
-| `VINTED_SKIP_ZERO_FEEDBACK` | **Увімкнено за замовчуванням**: 0 відгуків → скіп; немає поля → пост |
+| Фільтр віку акаунта (Vinted/KA) | **ON**: `< SELLER_MIN_ACCOUNT_AGE_DAYS` (365) → скіп; немає дати → пост |
+| `VINTED_SKIP_ZERO_FEEDBACK` | **ON**: 0 відгуків → скіп; немає поля → пост |
 | Живий eBay sandbox end-to-end | Потрібні sandbox buyer + тестовий лот; unit/mocks уже є |
 | Операційна перевірка нічних логів на сервері | Код готовий — треба `git pull` + рестарт і подивитись `Night pause … for vinted` |
 | Реєстрація RuName / eBay RU у кабінеті | Адмін-дія раз у `.env` (не клієнт) |

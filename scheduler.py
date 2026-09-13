@@ -269,23 +269,15 @@ class Scheduler:
         return groups
 
     def _should_skip_vinted_seller(self, item: Item) -> bool:
-        """VINTED_SKIP_ZERO_FEEDBACK (дефолт ON): якщо в catalog є
-        feedback_count і він 0 — пропускаємо. Якщо поля немає — пост
-        показуємо (fail-open)."""
-        if os.getenv("VINTED_SKIP_ZERO_FEEDBACK", "1").strip().lower() in {
-            "0",
-            "false",
-            "no",
-            "off",
-        }:
-            return False
-        meta = getattr(item, "seller_meta", None) or {}
-        if "feedback_count" not in meta:
-            return False
-        try:
-            return int(meta["feedback_count"]) <= 0
-        except (TypeError, ValueError):
-            return False
+        """Зворотна сумісність: делегує в seller_filters для vinted."""
+        from seller_filters import should_skip_seller
+
+        return should_skip_seller(item.platform, getattr(item, "seller_meta", None))
+
+    def _should_skip_seller(self, item: Item) -> bool:
+        from seller_filters import should_skip_seller
+
+        return should_skip_seller(item.platform, getattr(item, "seller_meta", None))
 
     async def _run_group(self, group: WatchGroup) -> None:
         parser = self.parsers.get(group.platform)
@@ -293,12 +285,9 @@ class Scheduler:
             logger.warning("No parser configured for platform %s", group.platform)
             return
 
-        # fetch_detail (наразі є тільки в KleinanzeigenParser) заходить на
-        # сторінку конкретного оголошення й доповнює item описом/фото/
-        # категорією. За задумом мав викликатись лише для НОВИХ товарів —
-        # раніше цей виклик був відсутній у пайплайні взагалі, тож уся ця
-        # логіка ніколи не виконувалась. getattr — щоб не ламати парсери
-        # (Vinted/eBay), які цього методу не мають.
+        # fetch_detail (наразі є тільки в KleinanzeigenParser) — для нових
+        # лотів: опис/pets + Aktiv seit (вік акаунта). Seller-фільтри
+        # після detail, бо дата реєстрації KA часто лише на деталці.
         fetch_detail = getattr(parser, "fetch_detail", None)
 
         try:
@@ -306,17 +295,6 @@ class Scheduler:
             items = await parser.fetch(**group.params)
             for item in items:
                 if await self.dedupe.is_new(item):
-                    if (
-                        group.platform == "vinted"
-                        and self._should_skip_vinted_seller(item)
-                    ):
-                        logger.info(
-                            "Skip Vinted %s: seller filter %s",
-                            item.item_id,
-                            item.seller_meta,
-                        )
-                        await self.dedupe.mark_posted(item)
-                        continue
                     if fetch_detail is not None:
                         try:
                             item = await fetch_detail(item)
@@ -327,6 +305,15 @@ class Scheduler:
                                 item.platform,
                                 item.item_id,
                             )
+                    if self._should_skip_seller(item):
+                        logger.info(
+                            "Skip %s %s: seller filter %s",
+                            item.platform,
+                            item.item_id,
+                            getattr(item, "seller_meta", None),
+                        )
+                        await self.dedupe.mark_posted(item)
+                        continue
                     posted = await self._post_to_group_owners(item, group)
                     if posted:
                         await self.dedupe.mark_posted(item)
