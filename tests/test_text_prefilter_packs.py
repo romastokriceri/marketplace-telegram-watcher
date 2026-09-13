@@ -55,3 +55,30 @@ def test_false_pass_mlp_tshirt_hard_reject():
 
 def test_real_trading_card_still_blocked():
     assert text_verdict("Pokemon trading card Pikachu", ["pikachu"]) is False
+
+
+def test_books_hard_reject():
+    assert text_verdict("My Little Pony story book", ["my", "little", "pony"]) is False
+    assert text_verdict("MLP Kinderbuch mit Stickern", ["mlp"]) is False
+    assert text_verdict("Guidebook Monster High", ["monster", "high"]) is False
+
+
+def test_junk_classic_kids_dolls_hard_reject():
+    assert text_verdict("Antique porcelain doll 1900", ["doll"]) is False
+    assert text_verdict("Alte Porzellanpuppe Sammlung", ["puppe"]) is False
+    assert text_verdict("Baby Born Kinderspuppe", ["puppe"]) is False
+    assert (
+        text_verdict("Vintage Doll House Miniature Lot", ["doll"]) is False
+    )
+
+
+def test_fashion_collectible_doll_still_ok():
+    # Не різати цільові лінійки лише через слово doll.
+    assert (
+        text_verdict(
+            "Monster High Draculaura doll fashion pack",
+            ["monster", "high"],
+        )
+        is True
+    )
+    assert text_verdict("Bratz Yasmin doll", ["bratz"]) is True

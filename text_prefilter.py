@@ -29,6 +29,8 @@ import unicodedata
 # - "card"/"karte" більше не substring (ламало Postcard Pets); лише \bcard\b.
 # - MERCH_* відсікає футболки/сумки з принтом MLP, які раніше проходили
 #   text auto-accept бо keywords були в назві.
+# - BOOKS_* / JUNK_DOLL_* — книги та класичні/старі/звичайні дитячі ляльки
+#   (не Monster High / Bratz / MLP figure).
 
 BLOCKLIST_WORDS: list[str] = [
     "scam",
@@ -40,12 +42,28 @@ BLOCKLIST_WORDS: list[str] = [
     "kinderwagen",
 ]
 
-# Цілі слова (word-boundary) — trading cards, не "postcard".
+# Цілі слова (word-boundary) — trading cards + книги.
 BLOCKLIST_WORD_BOUNDARIES: list[str] = [
     "card",
     "cards",
     "karte",
     "karten",
+    "book",
+    "books",
+    "buch",
+    "bucher",
+    "roman",
+    "novels",
+    "novel",
+    "paperback",
+    "hardcover",
+    "guidebook",
+    "bilderbuch",
+    "kinderbuch",
+    "livre",
+    "libros",
+    "libro",
+    "manga",
 ]
 
 # Одяг/мерч з принтом персонажа — false_pass: "Süßes T-shirt my little pony",
@@ -61,7 +79,43 @@ MERCH_BLOCKLIST_WORDS: list[str] = [
     "umbrella",
     "phone case",
     "hulle",
-    "hülle",
+]
+
+# Класичні / антикварні / звичайні дитячі ляльки (не fashion-line типу MH/Bratz).
+# Навмисно НЕ блокуємо голе "doll"/"puppe" — інакше відсіються "Monster High doll".
+JUNK_DOLL_PHRASES: list[str] = [
+    "porcelain doll",
+    "porzellanpuppe",
+    "porzellan puppe",
+    "china doll",
+    "bisque doll",
+    "antique doll",
+    "antike puppe",
+    "classic doll",
+    "klassische puppe",
+    "klassische puppen",
+    "old doll",
+    "alte puppe",
+    "alte puppen",
+    "rag doll",
+    "stoffpuppe",
+    "baby doll",
+    "babypuppe",
+    "babyborn",
+    "baby born",
+    "baby-born",
+    "kinderpuppe",
+    "kinderpuppen",
+    "children doll",
+    "childrens doll",
+    "kids doll",
+    "toddler doll",
+    "stehpuppe",
+    "weichpuppe",
+    "puppenhaus",
+    "doll house",
+    "dollhouse",
+    "doll house miniature",
 ]
 
 # Контекст іграшок/фігурок: якщо є — не блокуємо за "card", коли це
@@ -134,10 +188,16 @@ def _has_merch_signal(normalized_title: str) -> bool:
     return any(word in normalized_title for word in MERCH_BLOCKLIST_WORDS)
 
 
+def _has_junk_doll_signal(normalized_title: str) -> bool:
+    return any(phrase in normalized_title for phrase in JUNK_DOLL_PHRASES)
+
+
 def _blocklist_hit(normalized_title: str) -> bool:
     if any(word in normalized_title for word in BLOCKLIST_WORDS):
         return True
     if _has_merch_signal(normalized_title):
+        return True
+    if _has_junk_doll_signal(normalized_title):
         return True
     toyish = _has_toy_context(normalized_title)
     for word, pattern in _WORD_BOUNDARY_RES.items():

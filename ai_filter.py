@@ -24,10 +24,10 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # тому список краще тримати з кількома незалежними кандидатами, а не
 # з однієї моделі.
 DEFAULT_MODELS: tuple[str, ...] = (
-    "minimax/minimax-m3:free",
-    "thinkingmachines/inkling-small:free",
+    # Платна дешева китайська VL (рекомендовано при бюджеті ~$15/міс)
+    "qwen/qwen3-vl-8b-instruct",
+    # Free fallbacks (часто 404/429 — тоді fail-open)
     "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     "openrouter/free",
 )
 

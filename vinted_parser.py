@@ -320,8 +320,41 @@ class VintedParser(Parser):
             logger.error("Vinted API request failed: %s", exc)
             return []
 
+        body = (getattr(response, "text", None) or "").strip()
+        if not body:
+            logger.error(
+                "Vinted API empty body for %s (status=%s) — likely TLS/bot block; cooling down",
+                domain,
+                getattr(response, "status_code", "?"),
+            )
+            self._apply_block_cooldown(domain, getattr(response, "status_code", 0) or 0)
+            return []
+
+        ctype = (response.headers.get("Content-Type") or "").lower()
+        if "json" not in ctype and not body.startswith(("{", "[")):
+            logger.error(
+                "Vinted API non-JSON for %s (status=%s, ctype=%r, head=%r) — cooling down",
+                domain,
+                getattr(response, "status_code", "?"),
+                ctype,
+                body[:120],
+            )
+            self._apply_block_cooldown(domain, getattr(response, "status_code", 0) or 0)
+            return []
+
+        try:
+            data = response.json()
+        except ValueError:
+            logger.error(
+                "Vinted API JSON decode failed for %s (status=%s, head=%r) — cooling down",
+                domain,
+                getattr(response, "status_code", "?"),
+                body[:120],
+            )
+            self._apply_block_cooldown(domain, getattr(response, "status_code", 0) or 0)
+            return []
+
         self._clear_block_streak(domain)
-        data = response.json()
         items = data.get("items", [])
         return items if isinstance(items, list) else []
 
