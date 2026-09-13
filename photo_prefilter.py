@@ -75,10 +75,11 @@ class ClipVerdict:
     score: float
     is_positive: bool
     hard_reject: bool
+    confident_accept: bool = False
 
     @property
     def passed(self) -> bool:
-        """Зворотна сумісність: True = не hard-reject (йдемо далі на AI)."""
+        """Зворотна сумісність: True = не hard-reject (йдемо далі або accept)."""
         return not self.hard_reject
 
 
@@ -155,17 +156,17 @@ class PhotoPrefilter:
         best_idx = similarity.argmax().item()
         score = similarity[0, best_idx].item()
         is_positive = best_idx < self.n_positive
-        # Раніше: passed = positive AND score>=threshold, інакше scheduler
-        # трактував як reject. Слабкий positive (score 0.4) або фігурка,
-        # яку CLIP плутає з "character card", відсікались як сміття —
-        # false negative (напр. My Little Pony figure). Hard-reject лише
-        # коли найкращий лейбл — негатив І впевненість висока.
+        # Hard-reject: впевнений негатив.
+        # Confident accept: впевнений позитив — AI не потрібен.
+        # Інакше (слабкий score / спір) → None у scheduler → vision-LLM.
         hard_reject = (not is_positive) and score >= self.threshold
+        confident_accept = is_positive and score >= self.threshold
         return ClipVerdict(
             label=self.labels[best_idx],
             score=score,
             is_positive=is_positive,
             hard_reject=hard_reject,
+            confident_accept=confident_accept,
         )
 
 

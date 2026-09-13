@@ -211,9 +211,11 @@ def _blocklist_hit(normalized_title: str) -> bool:
 
 
 def text_verdict(title: str, keywords: list[str]) -> bool | None:
-    """None = непереконливо → photo/AI.
-    False = впевнений reject (сміття/мерч).
-    True = впевнений accept (усі keywords у назві, без сміття/бандлу).
+    """Шар 1 (евристика). Мета: зняти навантаження з AI.
+
+    False = сміття / нульовий збіг по багатослівних keywords → reject, без AI.
+    True  = усі keywords у назві, не бандл → accept, без AI.
+    None  = спірно (частковий збіг / бандл / короткий тег) → шар 2 / AI.
     """
     if not title:
         return None
@@ -228,9 +230,18 @@ def text_verdict(title: str, keywords: list[str]) -> bool | None:
     if not keyword_tokens:
         return None
 
+    overlap = keyword_tokens & title_tokens
+
+    # Усі ключові слова в назві — дешевий accept (бандл лишаємо спірним).
     if keyword_tokens <= title_tokens:
         if _looks_like_bundle(normalized_title):
             return None
         return True
 
+    # Жодного збігу при ≥2 keywords — не "спір", а поганий search-hit.
+    # Один короткий тег ("млп") без збігу → None (трансліт / CLIP / AI).
+    if not overlap and len(keyword_tokens) >= 2:
+        return False
+
+    # Частковий збіг — найспірніші лоти → далі на CLIP/AI.
     return None
