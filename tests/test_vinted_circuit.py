@@ -1,4 +1,4 @@
-"""Vinted 403 circuit-breaker (no network)."""
+"""Vinted 403/404 circuit-breaker (no network)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,18 @@ import time
 
 import vinted_parser
 from vinted_parser import VintedParser
+
+
+def _bare_parser() -> VintedParser:
+    p = VintedParser.__new__(VintedParser)
+    p.session_ttl_seconds = 900
+    p._sessions = {}
+    p._bootstrapped_at = {"de": time.monotonic()}
+    p._blocked_until = {}
+    p._block_streak = {}
+    p._block_logged_until = {}
+    p._domain_locks = {}
+    return p
 
 
 def test_403_sets_cooldown_and_skips(monkeypatch):
@@ -16,6 +28,7 @@ def test_403_sets_cooldown_and_skips(monkeypatch):
         def __init__(self, code: int):
             self.status_code = code
             self.headers = {}
+            self.text = ""
 
         def raise_for_status(self):
             if self.status_code >= 400:
@@ -27,54 +40,140 @@ def test_403_sets_cooldown_and_skips(monkeypatch):
     class FakeSession:
         def __init__(self, *a, **k):
             self.headers = {}
+            self.cookies = {}
 
-        def get(self, url, **kwargs):
-            hits.append(url)
-            if "/api/" in url:
-                return Resp(403)
-            return Resp(403)
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(vinted_parser.requests, "Session", FakeSession)
-    # skip __init__ bootstrap storm
-    monkeypatch.setattr(
-        VintedParser, "_bootstrap_session", lambda self, domain, force=False: True
-    )
-
-    p = VintedParser.__new__(VintedParser)
-    p.session_ttl_seconds = 900
-    p._sessions = {}
-    p._bootstrapped_at = {"de": time.monotonic()}
-    p._blocked_until = {}
-    p._block_streak = {}
-    p._domain_locks = {}
-
-    # restore real bootstrap for the force path inside fetch
-    def boot(self, domain, force=False):
-        return True
-
-    monkeypatch.setattr(VintedParser, "_bootstrap_session", boot)
-
-    # Force catalog 403 path with bootstrap "ok" then still 403
-    class FakeSession2(FakeSession):
         def get(self, url, **kwargs):
             hits.append(url)
             if url.endswith("/"):
                 return Resp(200)
             return Resp(403)
 
-    monkeypatch.setattr(vinted_parser.requests, "Session", FakeSession2)
-    p._sessions = {}
+        def close(self):
+            pass
 
-    out = p._fetch_raw_sync({"search_text": "x", "per_page": 20, "order": "newest_first"}, "de")
+    monkeypatch.setattr(vinted_parser.requests, "Session", FakeSession)
+
+    p = _bare_parser()
+
+    def boot(self, domain, force=False):
+        return True
+
+    monkeypatch.setattr(VintedParser, "_bootstrap_session", boot)
+
+    out = p._fetch_raw_sync(
+        {"search_text": "x", "per_page": 20, "order": "newest_first"}, "de"
+    )
     assert out == []
     assert p._blocked_until.get("de", 0) > time.monotonic()
     assert p._block_streak.get("de", 0) >= 1
 
-    # second call should skip without new API hit count explosion
     before = len(hits)
-    out2 = p._fetch_raw_sync({"search_text": "x", "per_page": 20, "order": "newest_first"}, "de")
+    out2 = p._fetch_raw_sync(
+        {"search_text": "x", "per_page": 20, "order": "newest_first"}, "de"
+    )
     assert out2 == []
     assert len(hits) == before
+
+
+def test_404_catalog_cools_without_bootstrap_storm(monkeypatch):
+    monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
+    hits: list[str] = []
+
+    class Resp:
+        def __init__(self, code: int):
+            self.status_code = code
+            self.headers = {}
+            self.text = "not found"
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise vinted_parser.RequestException(f"HTTP {self.status_code}")
+
+    class FakeSession:
+        def __init__(self, *a, **k):
+            self.headers = {}
+            self.cookies = {}
+
+        def get(self, url, **kwargs):
+            hits.append(url)
+            return Resp(404)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vinted_parser.requests, "Session", FakeSession)
+    p = _bare_parser()
+    monkeypatch.setattr(
+        VintedParser, "_bootstrap_session", lambda self, domain, force=False: True
+    )
+
+    out = p._fetch_raw_sync(
+        {"search_text": "x", "per_page": 20, "order": "newest_first"}, "de"
+    )
+    assert out == []
+    assert p._blocked_until.get("de", 0) > time.monotonic()
+    # 404 → cool down immediately, no second catalog hit
+    assert sum(1 for u in hits if "/api/" in u) == 1
+
+
+def test_bootstrap_respects_cooldown(monkeypatch):
+    monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
+    hits: list[str] = []
+
+    class Resp:
+        def __init__(self, code: int):
+            self.status_code = code
+            self.headers = {}
+            self.text = ""
+
+        def raise_for_status(self):
+            pass
+
+    class FakeSession:
+        def __init__(self, *a, **k):
+            self.headers = {}
+            self.cookies = {}
+
+        def get(self, url, **kwargs):
+            hits.append(url)
+            return Resp(403)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vinted_parser.requests, "Session", FakeSession)
+    p = _bare_parser()
+    p._bootstrapped_at = {}
+
+    assert p._bootstrap_session("de", force=True) is False
+    assert p._is_cooling("de")
+    before = len(hits)
+    # force must NOT bypass Datadome cooldown
+    assert p._bootstrap_session("de", force=True) is False
+    assert len(hits) == before
+
+
+def test_bootstrap_failed_message_uses_long_cooldown(monkeypatch):
+    monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
+
+    class BoomSession:
+        def __init__(self, *a, **k):
+            self.headers = {}
+            self.cookies = {}
+
+        def get(self, url, **kwargs):
+            raise vinted_parser.RequestException(
+                "403 Client Error: Forbidden for url: https://www.vinted.co.uk/"
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vinted_parser.requests, "Session", BoomSession)
+    p = _bare_parser()
+    p._bootstrapped_at = {}
+    p._sessions = {}
+
+    assert p._bootstrap_session("uk", force=True) is False
+    remaining = p._blocked_until["uk"] - time.monotonic()
+    assert remaining >= 250  # ~300s base, not the old 60s storm

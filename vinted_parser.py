@@ -67,8 +67,11 @@ class VintedParser(Parser):
     }
     DEFAULT_DOMAIN = "de"
     DEFAULT_429_COOLDOWN_SECONDS = 30.0
-    DEFAULT_403_COOLDOWN_SECONDS = 120.0
-    MAX_403_COOLDOWN_SECONDS = 900.0
+    # Datadome/IP ban: короткий cooldown лише множить 403 у Better Stack.
+    DEFAULT_403_COOLDOWN_SECONDS = 300.0
+    MAX_403_COOLDOWN_SECONDS = 1800.0
+    # Anti-bot / session dead: не «справжній» missing route.
+    BLOCK_HTTP_STATUSES = frozenset({401, 403, 404, 407, 451, 503})
 
     DEFAULT_HEADERS = {
         "User-Agent": (
@@ -83,6 +86,7 @@ class VintedParser(Parser):
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
         "Referer": "https://www.vinted.de/",
+        "X-Requested-With": "XMLHttpRequest",
     }
     BOOTSTRAP_HEADERS = {
         "Accept": (
@@ -105,6 +109,7 @@ class VintedParser(Parser):
         self._bootstrapped_at: dict[str, float] = {}
         self._blocked_until: dict[str, float] = {}
         self._block_streak: dict[str, int] = {}
+        self._block_logged_until: dict[str, float] = {}
         self._domain_locks: dict[str, threading.Lock] = {}
         if _use_curl_cffi():
             logger.info(
@@ -114,7 +119,8 @@ class VintedParser(Parser):
         else:
             logger.warning(
                 "Vinted HTTP: stdlib requests (no curl_cffi) — "
-                "TLS fingerprint часто ловить 403; pip install curl_cffi"
+                "TLS fingerprint часто ловить 403; "
+                "venv\\Scripts\\python.exe -m pip install curl_cffi"
             )
         self._bootstrap_session(self.DEFAULT_DOMAIN, force=True)
 
@@ -128,6 +134,26 @@ class VintedParser(Parser):
             self._domain_locks[domain] = lock
         return lock
 
+    @staticmethod
+    def _http_status(response) -> int:
+        raw = getattr(response, "status_code", 0)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 0
+
+    def _is_cooling(self, domain: str) -> bool:
+        return time.monotonic() < self._blocked_until.get(domain, 0.0)
+
+    def _drop_session(self, domain: str) -> None:
+        session = self._sessions.pop(domain, None)
+        self._bootstrapped_at.pop(domain, None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
     def _get_session(self, domain: str):
         session = self._sessions.get(domain)
         if session is None:
@@ -137,6 +163,9 @@ class VintedParser(Parser):
             else:
                 # тести патчать requests.Session
                 session = requests.Session()
+            proxy = os.getenv("VINTED_HTTP_PROXY", "").strip()
+            if proxy:
+                session.proxies = {"http": proxy, "https": proxy}
             headers = dict(self.DEFAULT_HEADERS)
             host = self._host_for(domain)
             headers["Accept-Language"] = self.ACCEPT_LANGUAGE.get(
@@ -158,6 +187,25 @@ class VintedParser(Parser):
             kwargs.pop("impersonate", None)
             return session.get(url, **kwargs)
 
+    def _apply_csrf_headers(self, session, domain: str) -> None:
+        """Підтягнути CSRF / anon cookies після HTML bootstrap."""
+        cookies = getattr(session, "cookies", None)
+        if cookies is None:
+            return
+        host = self._host_for(domain)
+        csrf = None
+        for name in ("csrf_token", "x-csrf-token", "_csrf"):
+            try:
+                csrf = cookies.get(name)
+            except Exception:
+                csrf = None
+            if csrf:
+                break
+        if csrf:
+            session.headers["X-CSRF-Token"] = str(csrf)
+        session.headers["Referer"] = f"https://www.{host}/catalog"
+        session.headers["Origin"] = f"https://www.{host}"
+
     def _apply_block_cooldown(
         self, domain: str, status: int, *, base_seconds: float | None = None
     ) -> None:
@@ -169,7 +217,9 @@ class VintedParser(Parser):
             else self.DEFAULT_403_COOLDOWN_SECONDS
         )
         wait = min(base * (2 ** (streak - 1)), self.MAX_403_COOLDOWN_SECONDS)
-        self._blocked_until[domain] = time.monotonic() + wait
+        until = time.monotonic() + wait
+        self._blocked_until[domain] = until
+        self._drop_session(domain)
         logger.warning(
             "Vinted %s HTTP %s circuit-break: cooldown %.0fs (streak=%s)",
             domain,
@@ -178,38 +228,92 @@ class VintedParser(Parser):
             streak,
         )
 
+    def _log_block_error(self, domain: str, msg: str, *args) -> None:
+        """ERROR лише раз на cooldown-вікно — інакше Better Stack тоне."""
+        now = time.monotonic()
+        until = self._blocked_until.get(domain, 0.0)
+        if now < self._block_logged_until.get(domain, 0.0):
+            logger.info(msg + " (suppressed)", *args)
+            return
+        logger.error(msg, *args)
+        # тримати mute до кінця поточного cooldown (+ невеликий запас)
+        self._block_logged_until[domain] = max(until, now) + 1.0
+
     def _clear_block_streak(self, domain: str) -> None:
         self._block_streak.pop(domain, None)
+        self._block_logged_until.pop(domain, None)
 
     def _bootstrap_session(self, domain: str, force: bool = False) -> bool:
         now = time.monotonic()
+        # force=True лише скидає TTL успішної сесії — НЕ обходить Datadome cooldown.
+        if self._is_cooling(domain):
+            return False
+
         last = self._bootstrapped_at.get(domain, 0.0)
         if not force and now - last < self.session_ttl_seconds:
             return True
 
         session = self._get_session(domain)
         host = self._host_for(domain)
+        url = f"https://www.{host}/"
         try:
             response = self._session_get(
                 session,
-                f"https://www.{host}/",
+                url,
                 headers=self.BOOTSTRAP_HEADERS,
                 timeout=20,
             )
-            if response.status_code in (401, 403):
-                logger.error(
-                    "Vinted session bootstrap HTTP %s for %s",
-                    response.status_code,
-                    host,
-                )
-                self._apply_block_cooldown(domain, response.status_code)
-                return False
-            response.raise_for_status()
         except RequestException as exc:
-            logger.error("Vinted session bootstrap failed for %s: %s", host, exc)
-            self._apply_block_cooldown(domain, 0, base_seconds=60.0)
+            status = 0
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                status = self._http_status(resp)
+            if status not in self.BLOCK_HTTP_STATUSES and status == 0:
+                # типичний текст: "403 Client Error: Forbidden for url: ..."
+                text = str(exc)
+                for code in (403, 401, 404, 407, 451, 503):
+                    if str(code) in text:
+                        status = code
+                        break
+            self._apply_block_cooldown(
+                domain,
+                status or 403,
+                base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS,
+            )
+            self._log_block_error(
+                domain,
+                "Vinted session bootstrap failed for %s: %s",
+                host,
+                exc,
+            )
             return False
 
+        status = self._http_status(response)
+        if status in self.BLOCK_HTTP_STATUSES:
+            self._apply_block_cooldown(domain, status)
+            self._log_block_error(
+                domain,
+                "Vinted session bootstrap HTTP %s for %s",
+                status,
+                host,
+            )
+            return False
+
+        try:
+            response.raise_for_status()
+        except RequestException as exc:
+            self._apply_block_cooldown(
+                domain, status or 0, base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS
+            )
+            self._log_block_error(
+                domain,
+                "Vinted session bootstrap failed for %s: %s",
+                host,
+                exc,
+            )
+            return False
+
+        self._apply_csrf_headers(session, domain)
         self._bootstrapped_at[domain] = now
         return True
 
@@ -272,8 +376,8 @@ class VintedParser(Parser):
     def _fetch_raw_sync_locked(
         self, params: dict[str, str | int | float], domain: str
     ) -> list[dict]:
-        blocked_until = self._blocked_until.get(domain, 0.0)
-        if time.monotonic() < blocked_until:
+        if self._is_cooling(domain):
+            blocked_until = self._blocked_until.get(domain, 0.0)
             logger.info(
                 "Vinted %s still in cooldown for %.1fs more, skipping poll",
                 domain,
@@ -285,73 +389,97 @@ class VintedParser(Parser):
             return []
 
         session = self._get_session(domain)
-        api_url = f"https://www.{self._host_for(domain)}/api/v2/catalog/items"
+        host = self._host_for(domain)
+        api_url = f"https://www.{host}/api/v2/catalog/items"
 
         response = self._session_get(session, api_url, params=params, timeout=20)
+        status = self._http_status(response)
 
-        if response.status_code == 429:
+        if status == 429:
             self._apply_429_cooldown(domain, response)
             return []
 
-        if response.status_code in (401, 403):
-            logger.warning(
-                "Vinted API returned %s; refreshing session once",
-                response.status_code,
-            )
-            if not self._bootstrap_session(domain, force=True):
+        if status in self.BLOCK_HTTP_STATUSES:
+            # Один soft-retry лише для 401/403 (протухла сесія), не для 404/ban.
+            if status in (401, 403) and not self._is_cooling(domain):
+                logger.warning(
+                    "Vinted API returned %s; refreshing session once",
+                    status,
+                )
+                if self._bootstrap_session(domain, force=True):
+                    session = self._get_session(domain)
+                    response = self._session_get(
+                        session, api_url, params=params, timeout=20
+                    )
+                    status = self._http_status(response)
+                    if status == 429:
+                        self._apply_429_cooldown(domain, response)
+                        return []
+                    if status not in self.BLOCK_HTTP_STATUSES:
+                        # fall through to body parse
+                        pass
+                    else:
+                        self._apply_block_cooldown(domain, status)
+                        self._log_block_error(
+                            domain,
+                            "Vinted API still returned %s after bootstrap retry; cooling down",
+                            status,
+                        )
+                        return []
+                else:
+                    return []
+            else:
+                self._apply_block_cooldown(domain, status)
+                self._log_block_error(
+                    domain,
+                    "Vinted API blocked with HTTP %s for %s; cooling down",
+                    status,
+                    domain,
+                )
                 return []
-            response = self._session_get(session, api_url, params=params, timeout=20)
-
-        if response.status_code == 429:
-            self._apply_429_cooldown(domain, response)
-            return []
-
-        if response.status_code in (401, 403):
-            logger.error(
-                "Vinted API still returned %s after bootstrap retry; cooling down",
-                response.status_code,
-            )
-            self._apply_block_cooldown(domain, response.status_code)
-            return []
 
         try:
             response.raise_for_status()
         except RequestException as exc:
-            logger.error("Vinted API request failed: %s", exc)
+            self._apply_block_cooldown(domain, status or 0)
+            self._log_block_error(domain, "Vinted API request failed: %s", exc)
             return []
 
         body = (getattr(response, "text", None) or "").strip()
         if not body:
-            logger.error(
+            self._apply_block_cooldown(domain, status or 0)
+            self._log_block_error(
+                domain,
                 "Vinted API empty body for %s (status=%s) — likely TLS/bot block; cooling down",
                 domain,
-                getattr(response, "status_code", "?"),
+                status or "?",
             )
-            self._apply_block_cooldown(domain, getattr(response, "status_code", 0) or 0)
             return []
 
         ctype = (response.headers.get("Content-Type") or "").lower()
         if "json" not in ctype and not body.startswith(("{", "[")):
-            logger.error(
+            self._apply_block_cooldown(domain, status or 0)
+            self._log_block_error(
+                domain,
                 "Vinted API non-JSON for %s (status=%s, ctype=%r, head=%r) — cooling down",
                 domain,
-                getattr(response, "status_code", "?"),
+                status or "?",
                 ctype,
                 body[:120],
             )
-            self._apply_block_cooldown(domain, getattr(response, "status_code", 0) or 0)
             return []
 
         try:
             data = response.json()
         except ValueError:
-            logger.error(
+            self._apply_block_cooldown(domain, status or 0)
+            self._log_block_error(
+                domain,
                 "Vinted API JSON decode failed for %s (status=%s, head=%r) — cooling down",
                 domain,
-                getattr(response, "status_code", "?"),
+                status or "?",
                 body[:120],
             )
-            self._apply_block_cooldown(domain, getattr(response, "status_code", 0) or 0)
             return []
 
         self._clear_block_streak(domain)

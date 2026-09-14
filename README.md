@@ -243,9 +243,11 @@ Watch також створюється вставкою URL пошуку (Vinte
 
 ## Vinted: парсер і self-healing
 
-- Анонімний `requests.Session` per-region — **не** змішувати з user
-  `storage_state`.
-- 401/403: один bootstrap-retry; 429: per-domain cooldown (`Retry-After`).
+- HTTP через `curl_cffi` (Chrome JA3); ставити в **venv**, не в system Python.
+- Анонімний session per-region — **не** змішувати з user `storage_state`.
+- 401/403: один bootstrap-retry; далі circuit-break ~5–30 хв (404/порожнє
+  тіло/не-JSON теж). `force` bootstrap **не** обходить cooldown.
+- 429: per-domain cooldown (`Retry-After`). Опційно `VINTED_HTTP_PROXY`.
 - Нічна AI-діагностика екстракторів (`photo`/`description`/`price`/`location`)
   → pending → `/approve_extractor` (адмін). У пам’яті процесу — рестарт
   відкочує.
