@@ -40,7 +40,7 @@ from vinted_parser import VintedParser
 try:
     from photo_prefilter import ClipVerdict, PhotoPrefilter, passes_basic_checks
     _PHOTO_PREFILTER_IMPORT_ERROR: Exception | None = None
-except ImportError as exc:  # pragma: no cover
+except Exception as exc:  # ImportError, OSError (torch c10.dll), etc.
     ClipVerdict = None  # type: ignore[assignment,misc]
     PhotoPrefilter = None  # type: ignore[assignment,misc]
     passes_basic_checks = None  # type: ignore[assignment]
@@ -96,19 +96,44 @@ class Scheduler:
         # людей, лого, порожні фото) ще ДО виклику лімітованого/платного
         # vision-LLM у ai_filter.py, без жодного мережевого запиту. Сенс має
         # лише разом з увімкненим AI-фільтром (інакше нема що економити).
-        self.photo_prefilter_enabled = (
-            config.photo_prefilter_enabled and PhotoPrefilter is not None
-        )
-        if config.photo_prefilter_enabled and PhotoPrefilter is None:
-            logger.warning(
-                "PHOTO_PREFILTER_ENABLED=1, but photo_prefilter.py dependencies "
-                "are not importable (%s) — photo pre-filtering is DISABLED, "
-                "every photo will go straight to the AI vision filter as "
-                "before. Run: pip install open_clip_torch torch pillow",
-                _PHOTO_PREFILTER_IMPORT_ERROR,
-            )
-        elif self.photo_prefilter_enabled:
-            logger.info("Photo pre-filter enabled (local CLIP zero-shot, no API calls)")
+        # CLIP: модуль може імпортуватись, але torch.dll падає (WinError 126).
+        # Перевіряємо deps одразу, щоб не валитись на першому watch.
+        if config.photo_prefilter_enabled and PhotoPrefilter is not None:
+            try:
+                from photo_prefilter import clip_deps_available
+
+                if not clip_deps_available():
+                    raise ImportError(
+                        _PHOTO_PREFILTER_IMPORT_ERROR
+                        or "torch/open_clip failed to load (often missing VC++ Redistributable)"
+                    )
+            except Exception as exc:
+                self.photo_prefilter_enabled = False
+                logger.warning(
+                    "PHOTO_PREFILTER_ENABLED=1, but CLIP deps failed (%s) — "
+                    "DISABLED. On Windows install VC++ Redistributable: "
+                    "https://aka.ms/vs/17/release/vc_redist.x64.exe "
+                    "then: pip install torch open_clip_torch pillow. "
+                    "Or set PHOTO_PREFILTER_ENABLED=0",
+                    exc,
+                )
+            else:
+                self.photo_prefilter_enabled = True
+                logger.info(
+                    "Photo pre-filter enabled (local CLIP zero-shot, no API calls)"
+                )
+        else:
+            self.photo_prefilter_enabled = False
+            if config.photo_prefilter_enabled and PhotoPrefilter is None:
+                logger.warning(
+                    "PHOTO_PREFILTER_ENABLED=1, but photo_prefilter.py dependencies "
+                    "are not importable (%s) — photo pre-filtering is DISABLED. "
+                    "Windows: install VC++ Redistributable "
+                    "(https://aka.ms/vs/17/release/vc_redist.x64.exe) + "
+                    "pip install open_clip_torch torch pillow. "
+                    "Or set PHOTO_PREFILTER_ENABLED=0",
+                    _PHOTO_PREFILTER_IMPORT_ERROR,
+                )
         # Кеш PhotoPrefilter per унікальний набір keywords — побудова
         # text-embedding для нового набору keywords дешева, але сама CLIP-
         # модель (~350MB ваг) кешується всередині photo_prefilter._load_clip
