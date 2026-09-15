@@ -112,8 +112,9 @@ def test_404_catalog_cools_without_bootstrap_storm(monkeypatch):
     )
     assert out == []
     assert p._blocked_until.get("de", 0) > time.monotonic()
-    # 404 → cool down immediately, no second catalog hit
+    # API 404 → HTML catalog fallback → теж 404 → cool down (без storm)
     assert sum(1 for u in hits if "/api/" in u) == 1
+    assert sum(1 for u in hits if "/catalog?" in u or u.endswith("/catalog")) == 1
 
 
 def test_bootstrap_respects_cooldown(monkeypatch):

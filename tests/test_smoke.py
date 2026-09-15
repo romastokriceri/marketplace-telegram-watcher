@@ -234,7 +234,10 @@ async def test_vinted_parser_params(monkeypatch):
         def __init__(self, status_code: int, payload: dict | None = None):
             self.status_code = status_code
             self._payload = payload or {}
-            self.headers = {}
+            self.headers = {"Content-Type": "application/json"}
+            import json as _json
+
+            self.text = _json.dumps(self._payload) if payload is not None else ""
 
         def raise_for_status(self):
             if self.status_code >= 400:
@@ -246,11 +249,12 @@ async def test_vinted_parser_params(monkeypatch):
     class FakeSession:
         def __init__(self, *args, **kwargs):
             self.headers = {}
+            self.cookies = {}
 
         def get(self, url, **kwargs):
             if url == "https://www.vinted.de/":
                 statuses.append(200)
-                return FakeRequestsResponse(200)
+                return FakeRequestsResponse(200, {})
             if url == "https://www.vinted.de/api/v2/catalog/items":
                 statuses.append(200)
                 api_params.append(kwargs["params"])

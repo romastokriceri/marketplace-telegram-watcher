@@ -1,9 +1,11 @@
 import asyncio
 import logging
 import os
+import re
 import threading
 import time
 from typing import List
+from urllib.parse import urlencode
 
 # curl_cffi імітує TLS/JA3 Chrome — звичайний urllib3/requests ловить 403
 # на bootstrap ще до cookies. Fallback на requests, якщо пакет не поставлений.
@@ -16,6 +18,7 @@ except ImportError:  # pragma: no cover
     _CURL_CFFI = False
 
 import requests
+from bs4 import BeautifulSoup
 from requests.exceptions import RequestException
 
 from base import Item, Parser
@@ -72,6 +75,19 @@ class VintedParser(Parser):
     MAX_403_COOLDOWN_SECONDS = 1800.0
     # Anti-bot / session dead: не «справжній» missing route.
     BLOCK_HTTP_STATUSES = frozenset({401, 403, 404, 407, 451, 503})
+    # 09.2026: /api/v2/catalog/items часто віддає 404 HTML, тоді як
+    # SSR /catalog?… з ItemBox ще працює — не гасимо домен одразу.
+    API_FALLBACK_STATUSES = frozenset({401, 403, 404})
+    ITEM_BOX_TESTID_RE = re.compile(r"^product-item-id-(\d+)$")
+    PRICE_IN_TEXT_RE = re.compile(
+        r"(\d+(?:[.,]\d+)?)\s*(?:€|EUR|£|GBP|\$|USD)", re.IGNORECASE
+    )
+    DOMAIN_CURRENCY = {
+        "de": "EUR",
+        "fr": "EUR",
+        "uk": "GBP",
+        "us": "USD",
+    }
 
     DEFAULT_HEADERS = {
         "User-Agent": (
@@ -391,8 +407,11 @@ class VintedParser(Parser):
         session = self._get_session(domain)
         host = self._host_for(domain)
         api_url = f"https://www.{host}/api/v2/catalog/items"
+        auth_headers = self._bearer_headers(session)
 
-        response = self._session_get(session, api_url, params=params, timeout=20)
+        response = self._session_get(
+            session, api_url, params=params, headers=auth_headers, timeout=20
+        )
         status = self._http_status(response)
 
         if status == 429:
@@ -408,27 +427,24 @@ class VintedParser(Parser):
                 )
                 if self._bootstrap_session(domain, force=True):
                     session = self._get_session(domain)
+                    auth_headers = self._bearer_headers(session)
                     response = self._session_get(
-                        session, api_url, params=params, timeout=20
+                        session,
+                        api_url,
+                        params=params,
+                        headers=auth_headers,
+                        timeout=20,
                     )
                     status = self._http_status(response)
                     if status == 429:
                         self._apply_429_cooldown(domain, response)
                         return []
                     if status not in self.BLOCK_HTTP_STATUSES:
-                        # fall through to body parse
-                        pass
-                    else:
-                        self._apply_block_cooldown(domain, status)
-                        self._log_block_error(
-                            domain,
-                            "Vinted API still returned %s after bootstrap retry; cooling down",
-                            status,
-                        )
-                        return []
-                else:
-                    return []
-            else:
+                        items = self._items_from_api_response(response, domain)
+                        if items is not None:
+                            return items
+                # fall through to HTML catalog fallback
+            elif status not in self.API_FALLBACK_STATUSES:
                 self._apply_block_cooldown(domain, status)
                 self._log_block_error(
                     domain,
@@ -437,54 +453,253 @@ class VintedParser(Parser):
                     domain,
                 )
                 return []
+            else:
+                logger.warning(
+                    "Vinted API HTTP %s for %s — trying HTML catalog fallback",
+                    status,
+                    domain,
+                )
+        else:
+            try:
+                response.raise_for_status()
+            except RequestException as exc:
+                logger.warning(
+                    "Vinted API request failed (%s); trying HTML catalog fallback",
+                    exc,
+                )
+            else:
+                items = self._items_from_api_response(response, domain)
+                if items is not None:
+                    return items
+                logger.warning(
+                    "Vinted API body unusable for %s — trying HTML catalog fallback",
+                    domain,
+                )
 
+        return self._fetch_catalog_html_locked(params, domain)
+
+    @staticmethod
+    def _bearer_headers(session) -> dict[str, str]:
+        cookies = getattr(session, "cookies", None)
+        if cookies is None:
+            return {}
         try:
-            response.raise_for_status()
-        except RequestException as exc:
-            self._apply_block_cooldown(domain, status or 0)
-            self._log_block_error(domain, "Vinted API request failed: %s", exc)
-            return []
+            token = cookies.get("access_token_web")
+        except Exception:
+            token = None
+        if not token:
+            return {}
+        return {"Authorization": f"Bearer {token}"}
 
+    def _items_from_api_response(self, response, domain: str) -> list[dict] | None:
+        """Повертає list при валідному JSON; None — треба HTML fallback
+        (без cooldown: 404/HTML-помилка API зараз звична)."""
         body = (getattr(response, "text", None) or "").strip()
+        status = self._http_status(response)
         if not body:
-            self._apply_block_cooldown(domain, status or 0)
-            self._log_block_error(
-                domain,
-                "Vinted API empty body for %s (status=%s) — likely TLS/bot block; cooling down",
+            logger.warning(
+                "Vinted API empty body for %s (status=%s)",
                 domain,
                 status or "?",
             )
-            return []
+            return None
 
         ctype = (response.headers.get("Content-Type") or "").lower()
         if "json" not in ctype and not body.startswith(("{", "[")):
-            self._apply_block_cooldown(domain, status or 0)
-            self._log_block_error(
-                domain,
-                "Vinted API non-JSON for %s (status=%s, ctype=%r, head=%r) — cooling down",
+            logger.warning(
+                "Vinted API non-JSON for %s (status=%s, ctype=%r, head=%r)",
                 domain,
                 status or "?",
                 ctype,
                 body[:120],
             )
-            return []
+            return None
 
         try:
             data = response.json()
         except ValueError:
-            self._apply_block_cooldown(domain, status or 0)
-            self._log_block_error(
-                domain,
-                "Vinted API JSON decode failed for %s (status=%s, head=%r) — cooling down",
+            logger.warning(
+                "Vinted API JSON decode failed for %s (status=%s, head=%r)",
                 domain,
                 status or "?",
                 body[:120],
             )
-            return []
+            return None
 
         self._clear_block_streak(domain)
         items = data.get("items", [])
         return items if isinstance(items, list) else []
+
+    def _catalog_query(self, params: dict[str, str | int | float]) -> list[tuple[str, str]]:
+        query: list[tuple[str, str]] = [
+            ("order", str(params.get("order", "newest_first"))),
+        ]
+        if "search_text" in params and params["search_text"] not in (None, ""):
+            query.append(("search_text", str(params["search_text"])))
+        if "price_from" in params and params["price_from"] is not None:
+            query.append(("price_from", str(params["price_from"])))
+        if "price_to" in params and params["price_to"] is not None:
+            query.append(("price_to", str(params["price_to"])))
+        catalog_ids = params.get("catalog_ids")
+        if catalog_ids:
+            for part in str(catalog_ids).split(","):
+                cid = part.strip()
+                if cid:
+                    query.append(("catalog[]", cid))
+        return query
+
+    def _fetch_catalog_html_locked(
+        self, params: dict[str, str | int | float], domain: str
+    ) -> list[dict]:
+        session = self._get_session(domain)
+        host = self._host_for(domain)
+        query = self._catalog_query(params)
+        catalog_url = f"https://www.{host}/catalog?{urlencode(query)}"
+        headers = {
+            **self.BOOTSTRAP_HEADERS,
+            "Referer": f"https://www.{host}/",
+            "Sec-Fetch-Site": "same-origin",
+            "Accept-Language": self.ACCEPT_LANGUAGE.get(
+                domain, self.DEFAULT_HEADERS["Accept-Language"]
+            ),
+        }
+
+        try:
+            response = self._session_get(
+                session, catalog_url, headers=headers, timeout=45, allow_redirects=True
+            )
+        except RequestException as exc:
+            self._apply_block_cooldown(domain, 0)
+            self._log_block_error(
+                domain, "Vinted HTML catalog request failed: %s", exc
+            )
+            return []
+
+        status = self._http_status(response)
+        if status == 429:
+            self._apply_429_cooldown(domain, response)
+            return []
+        if status in self.BLOCK_HTTP_STATUSES or status >= 400:
+            self._apply_block_cooldown(domain, status)
+            self._log_block_error(
+                domain,
+                "Vinted HTML catalog blocked with HTTP %s for %s; cooling down",
+                status,
+                domain,
+            )
+            return []
+
+        body = getattr(response, "text", None) or ""
+        if not body.strip():
+            self._apply_block_cooldown(domain, status or 0)
+            self._log_block_error(
+                domain, "Vinted HTML catalog empty body for %s; cooling down", domain
+            )
+            return []
+
+        low = body.lower()
+        if "product-item-id-" not in body and (
+            "datadome" in low or "captcha" in low or "just a moment" in low
+        ):
+            self._apply_block_cooldown(domain, status or 0)
+            self._log_block_error(
+                domain,
+                "Vinted HTML catalog looks like bot challenge for %s; cooling down",
+                domain,
+            )
+            return []
+
+        items = self.parse_catalog_html(body, host=host, domain=domain)
+        self._clear_block_streak(domain)
+        logger.info(
+            "Vinted HTML catalog fallback for %s: %d item(s)", domain, len(items)
+        )
+        return items
+
+    @classmethod
+    def parse_catalog_html(
+        cls, html: str, host: str = "vinted.de", domain: str = "de"
+    ) -> list[dict]:
+        """SSR ItemBox → псевдо-JSON як у /api/v2/catalog/items."""
+        soup = BeautifulSoup(html, "html.parser")
+        currency = cls.DOMAIN_CURRENCY.get(domain, "EUR")
+        seen: set[str] = set()
+        items: list[dict] = []
+
+        for box in soup.find_all(attrs={"data-testid": cls.ITEM_BOX_TESTID_RE}):
+            testid = box.get("data-testid") or ""
+            match = cls.ITEM_BOX_TESTID_RE.match(testid)
+            if not match:
+                continue
+            item_id = match.group(1)
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+
+            link = box.find("a", attrs={"data-testid": f"product-item-id-{item_id}--overlay-link"})
+            if link is None:
+                link = box.find("a", href=re.compile(r"/items/"))
+            href = (link.get("href") if link else "") or ""
+            if href.startswith("/"):
+                url = f"https://www.{host}{href.split('?', 1)[0]}"
+            elif href.startswith("http"):
+                url = href.split("?", 1)[0]
+            else:
+                url = f"https://www.{host}/items/{item_id}"
+
+            title_raw = ""
+            if link is not None:
+                title_raw = (link.get("title") or "").strip()
+            img = box.find("img", attrs={"data-testid": f"product-item-id-{item_id}--image--img"})
+            if img is None:
+                img = box.find("img")
+            image_url = (img.get("src") if img else "") or ""
+            if not title_raw and img is not None:
+                title_raw = (img.get("alt") or "").strip()
+            title = cls._title_from_itembox_label(title_raw) or f"Item {item_id}"
+
+            price_el = box.find(
+                attrs={"data-testid": f"product-item-id-{item_id}--price-text"}
+            )
+            price_text = (price_el.get_text(" ", strip=True) if price_el else "") or title_raw
+            amount = cls._parse_price_amount(price_text)
+
+            items.append(
+                {
+                    "id": item_id,
+                    "title": title,
+                    "url": url,
+                    "price": {"amount": f"{amount:.2f}", "currency_code": currency},
+                    "photo": {"url": image_url, "full_size_url": image_url},
+                }
+            )
+        return items
+
+    @classmethod
+    def _title_from_itembox_label(cls, label: str) -> str:
+        text = (label or "").strip()
+        if not text:
+            return ""
+        # "Nike sneakers, Marke: Nike, Zustand: …, 14.00 €, 15.40 €"
+        for sep in (", Marke:", ", marke:", ", Brand:", ", brand:"):
+            if sep in text:
+                return text.split(sep, 1)[0].strip()
+        # відрізати хвіст із ціною, якщо іншої розмітки немає
+        cut = cls.PRICE_IN_TEXT_RE.search(text)
+        if cut and cut.start() > 3:
+            return text[: cut.start()].rstrip(" ,")
+        return text
+
+    @classmethod
+    def _parse_price_amount(cls, text: str) -> float:
+        match = cls.PRICE_IN_TEXT_RE.search(text or "")
+        if not match:
+            return 0.0
+        raw = match.group(1).replace(",", ".")
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
 
     def _apply_429_cooldown(self, domain: str, response) -> None:
         wait = self.DEFAULT_429_COOLDOWN_SECONDS

@@ -69,6 +69,11 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem eBay OAuth + Vinted Connect callback server (separate window; keep open while bot runs)
+echo Starting oauth_server.py ...
+start "oauth_server" "%VENV_PY%" oauth_server.py
+
+echo Starting run.py ...
 "%VENV_PY%" run.py
 set "EC=%ERRORLEVEL%"
 if not "%EC%"=="0" (

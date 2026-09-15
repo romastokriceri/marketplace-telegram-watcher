@@ -127,11 +127,13 @@ python run.py
 ```
 
 Піднімає бот + scheduler + нічну діагностику екстракторів в одному loop.
+`run.bat` також відкриває окреме вікно з `oauth_server.py` (eBay OAuth +
+Vinted Connect).
 
 Окремо (за потреби):
 
 ```powershell
-python oauth_server.py    # eBay OAuth + Vinted Connect
+python oauth_server.py    # вже стартує з run.bat; можна й вручну
 python ebay_sniper.py     # час-критичний снайпінг
 ```
 

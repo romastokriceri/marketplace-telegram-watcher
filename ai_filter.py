@@ -57,6 +57,11 @@ CONNECTION_ERROR_COOLDOWN_SECONDS = 20.0
 # помилки в самому payload, а не в моделі.
 MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 300.0
 
+# 402 Payment Required — на акаунті OpenRouter закінчились кредити
+# (типово для платної моделі на кшталт qwen3-vl). Довший кулдаун, щоб
+# не сипати traceback на кожному лоті, поки не поповнять баланс.
+PAYMENT_REQUIRED_COOLDOWN_SECONDS = 600.0
+
 SYSTEM_PROMPT = (
     "Ти фільтр релевантності оголошень для маркетплейс-моніторингу. "
     "Тобі дають ключові слова пошуку, назву знайденого оголошення і, якщо "
@@ -93,6 +98,11 @@ class _ModelUnavailable(Exception):
     """Модель видалена з тіру / не існує / не приймає такий запит (400/404) —
     ротуємо на наступну; довгий кулдаун, бо ця причина сама по собі
     найближчим часом не зникне."""
+
+
+class _PaymentRequired(Exception):
+    """402 від OpenRouter — немає кредитів на цю (зазвичай платну) модель.
+    Ротуємо на free fallback; довгий кулдаун до поповнення балансу."""
 
 
 class AiFilter:
@@ -195,6 +205,17 @@ class AiFilter:
                     MODEL_UNAVAILABLE_COOLDOWN_SECONDS,
                 )
                 continue
+            except _PaymentRequired as exc:
+                self._set_cooldown(model, PAYMENT_REQUIRED_COOLDOWN_SECONDS)
+                logger.warning(
+                    "AI filter: %s payment required (402), cooldown %.0fs — "
+                    "поповніть OpenRouter або приберіть платну модель з "
+                    "OPENROUTER_MODELS; trying next model (%s)",
+                    model,
+                    PAYMENT_REQUIRED_COOLDOWN_SECONDS,
+                    exc,
+                )
+                continue
             except Exception:
                 # Непередбачена помилка (баг у розборі відповіді тощо) —
                 # короткий кулдаун про всяк випадок, щоб не зациклитись
@@ -293,6 +314,17 @@ class AiFilter:
                     MODEL_UNAVAILABLE_COOLDOWN_SECONDS,
                 )
                 continue
+            except _PaymentRequired as exc:
+                self._set_cooldown(model, PAYMENT_REQUIRED_COOLDOWN_SECONDS)
+                logger.warning(
+                    "AI filter: %s payment required (402), cooldown %.0fs — "
+                    "поповніть OpenRouter або приберіть платну модель з "
+                    "OPENROUTER_MODELS; trying next model (%s)",
+                    model,
+                    PAYMENT_REQUIRED_COOLDOWN_SECONDS,
+                    exc,
+                )
+                continue
             except Exception:
                 self._set_cooldown(model, CONNECTION_ERROR_COOLDOWN_SECONDS)
                 logger.exception(
@@ -342,6 +374,8 @@ class AiFilter:
             raise _RateLimited(model)
         if response.status_code == 403:
             raise _Forbidden(f"HTTP 403: {response.text[:200]}")
+        if response.status_code == 402:
+            raise _PaymentRequired(f"HTTP 402: {response.text[:200]}")
         if response.status_code in (400, 404):
             raise _ModelUnavailable(f"HTTP {response.status_code}: {response.text[:200]}")
         response.raise_for_status()
