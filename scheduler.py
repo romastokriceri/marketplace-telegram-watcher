@@ -407,11 +407,37 @@ class Scheduler:
                     posted = await self._post_to_group_owners(item, group)
                     if posted:
                         await self.dedupe.mark_posted(item)
-        except Exception:
-            logger.exception(
-                "Error while running watch group %s",
-                [watch.id for watch in group.watches],
-            )
+        except Exception as exc:
+            # Мережеві збої (httpx ConnectTimeout тощо) — не повний CRITICAL traceback
+            # у Better Stack кожні N секунд.
+            name = type(exc).__name__
+            msg = str(exc)
+            transient = name in {
+                "ConnectError",
+                "ConnectTimeout",
+                "ReadTimeout",
+                "WriteTimeout",
+                "PoolTimeout",
+                "NetworkError",
+                "TimeoutException",
+                "ProxyError",
+            } or "ConnectError" in msg or "All connection attempts failed" in msg
+            # httpx обгортає в httpx.ConnectError / RequestError
+            mod = type(exc).__module__ or ""
+            if "httpx" in mod or "httpcore" in mod:
+                transient = True
+            if transient:
+                logger.warning(
+                    "Watch group %s network error (%s): %s",
+                    [watch.id for watch in group.watches],
+                    name,
+                    msg[:300],
+                )
+            else:
+                logger.exception(
+                    "Error while running watch group %s",
+                    [watch.id for watch in group.watches],
+                )
 
     async def _post_to_group_owners(self, item: Item, group: WatchGroup) -> bool:
         # 09.09.2026: групи наразі завжди мають рівно 1 watch (_run_watch

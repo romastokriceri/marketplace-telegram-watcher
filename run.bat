@@ -74,9 +74,9 @@ where git >nul 2>&1 && (
     for /f "delims=" %%H in ('git rev-parse --short HEAD 2^>nul') do echo Git HEAD: %%H
 )
 
-rem eBay OAuth + Vinted Connect callback server (separate window; keep open while bot runs)
+rem eBay OAuth + Vinted Connect (окреме вікно; /k лишає вікно якщо crash)
 echo Starting oauth_server.py ...
-start "oauth_server" "%VENV_PY%" oauth_server.py
+start "oauth_server" cmd /k ""%VENV_PY%" oauth_server.py"
 
 echo Starting run.py ...
 "%VENV_PY%" run.py
