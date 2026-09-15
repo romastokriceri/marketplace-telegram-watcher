@@ -35,8 +35,16 @@ def test_parse_catalog_html_itembox():
     assert items[1]["price"]["amount"] == "20.50"
 
 
+def test_parse_catalog_html_regex_matches_bs():
+    via_bs = VintedParser.parse_catalog_html(SAMPLE, host="vinted.de", domain="de")
+    via_re = VintedParser.parse_catalog_html_regex(SAMPLE, host="vinted.de", domain="de")
+    assert [i["id"] for i in via_re] == [i["id"] for i in via_bs]
+    assert via_re[0]["title"] == "Nike sneakers"
+
+
 def test_html_fallback_after_api_404(monkeypatch):
     monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
+    monkeypatch.setenv("VINTED_PLAYWRIGHT_CATALOG", "0")
     hits: list[str] = []
 
     class Resp:

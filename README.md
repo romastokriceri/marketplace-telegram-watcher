@@ -248,8 +248,9 @@ Watch також створюється вставкою URL пошуку (Vinte
 - HTTP через `curl_cffi` (Chrome JA3); ставити в **venv**, не в system Python.
 - Анонімний session per-region — **не** змішувати з user `storage_state`.
 - 401/403: один bootstrap-retry; далі circuit-break ~5–30 хв. API 404/не-JSON
-  → HTML `/catalog` fallback (ItemBox `data-testid`). `force` bootstrap **не**
-  обходить cooldown.
+  → HTML `/catalog` fallback (ItemBox `data-testid`). Якщо HTML теж 0 ItemBox
+  (типово DC IP) → Playwright (`VINTED_PLAYWRIGHT_CATALOG=1`) або
+  `VINTED_HTTP_PROXY` (residential). `force` bootstrap **не** обходить cooldown.
 - 429: per-domain cooldown (`Retry-After`). Опційно `VINTED_HTTP_PROXY`.
 - Нічна діагностика о **23:05**:
   1. **Transport probe** (API vs HTML) → алерт адміну при `html_fallback` /

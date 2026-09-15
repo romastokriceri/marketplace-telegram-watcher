@@ -132,6 +132,25 @@ def _impersonate() -> str | None:
     return raw or "chrome131"
 
 
+def _playwright_catalog_enabled() -> bool:
+    return os.getenv("VINTED_PLAYWRIGHT_CATALOG", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _impersonate_fallbacks() -> list[str]:
+    primary = _impersonate() or "chrome131"
+    extras = ["chrome136", "chrome133", "chrome131", "chrome124"]
+    out: list[str] = []
+    for name in [primary, *extras]:
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
 class VintedParser(Parser):
     DOMAIN_HOSTS = {
         "de": "vinted.de",
@@ -412,11 +431,14 @@ class VintedParser(Parser):
 
     def _params(
         self,
-        keywords: list[str],
+        keywords: list[str] | str | None = None,
         price_min: float | None = None,
         price_max: float | None = None,
         catalog_ids: str | None = None,
     ) -> dict[str, str | int | float]:
+        if isinstance(keywords, str):
+            keywords = [k for k in keywords.split() if k.strip()]
+        keywords = list(keywords or [])
         params: dict[str, str | int | float] = {
             "per_page": 20,
             "order": "newest_first",
@@ -643,7 +665,7 @@ class VintedParser(Parser):
 
         try:
             response = self._session_get(
-                session, catalog_url, headers=headers, timeout=45, allow_redirects=True
+                session, catalog_url, headers=headers, timeout=60, allow_redirects=True
             )
         except RequestException as exc:
             self._apply_block_cooldown(domain, 0)
@@ -667,31 +689,138 @@ class VintedParser(Parser):
             return []
 
         body = getattr(response, "text", None) or ""
-        if not body.strip():
-            self._apply_block_cooldown(domain, status or 0)
-            self._log_block_error(
-                domain, "Vinted HTML catalog empty body for %s; cooling down", domain
-            )
-            return []
-
-        low = body.lower()
-        if "product-item-id-" not in body and (
-            "datadome" in low or "captcha" in low or "just a moment" in low
-        ):
-            self._apply_block_cooldown(domain, status or 0)
-            self._log_block_error(
-                domain,
-                "Vinted HTML catalog looks like bot challenge for %s; cooling down",
-                domain,
-            )
-            return []
-
-        items = self.parse_catalog_html(body, host=host, domain=domain)
-        self._clear_block_streak(domain)
-        logger.info(
-            "Vinted HTML catalog fallback for %s: %d item(s)", domain, len(items)
+        items = self._parse_catalog_body(
+            body, host=host, domain=domain, catalog_url=catalog_url, source="curl"
         )
+        if items:
+            self._clear_block_streak(domain)
+            return items
+
+        # DC IP часто отримує «порожній» SSR (200, без ItemBox). Playwright
+        # інколи бачить ту ж сторінку, що браузер — пробуємо перед cooldown.
+        if _playwright_catalog_enabled():
+            pw_html = self._catalog_html_via_playwright(catalog_url, domain)
+            if pw_html:
+                items = self._parse_catalog_body(
+                    pw_html,
+                    host=host,
+                    domain=domain,
+                    catalog_url=catalog_url,
+                    source="playwright",
+                )
+                if items:
+                    self._clear_block_streak(domain)
+                    return items
+
+        marker_count = body.count("product-item-id-")
+        title_m = re.search(r"<title[^>]*>([^<]+)", body, re.I)
+        page_title = (title_m.group(1).strip() if title_m else "")[:80]
+        low = body.lower()
+        soft_block = marker_count == 0 and (
+            "datadome" in low
+            or "captcha" in low
+            or "just a moment" in low
+            or len(body) < 50_000
+        )
+        logger.warning(
+            "Vinted HTML catalog 0 items for %s via curl "
+            "(status=%s body_len=%s markers=%s title=%r url=%s). "
+            "Ймовірно soft-block IP — поставте VINTED_HTTP_PROXY (residential) "
+            "або VINTED_PLAYWRIGHT_CATALOG=1.",
+            domain,
+            status or "?",
+            len(body),
+            marker_count,
+            page_title,
+            catalog_url,
+        )
+        if soft_block:
+            self._apply_block_cooldown(domain, status or 0)
+            self._log_block_error(
+                domain,
+                "Vinted HTML catalog soft-block for %s (markers=0, len=%s); cooling down",
+                domain,
+                len(body),
+            )
+        return []
+
+    def _parse_catalog_body(
+        self,
+        body: str,
+        *,
+        host: str,
+        domain: str,
+        catalog_url: str,
+        source: str,
+    ) -> list[dict]:
+        if not (body or "").strip():
+            return []
+        items = self.parse_catalog_html(body, host=host, domain=domain)
+        if not items and "product-item-id-" in body:
+            items = self.parse_catalog_html_regex(body, host=host, domain=domain)
+            if items:
+                logger.info(
+                    "Vinted HTML regex parser recovered %d item(s) (%s)",
+                    len(items),
+                    source,
+                )
+        if items:
+            logger.info(
+                "Vinted HTML catalog fallback for %s: %d item(s) via %s",
+                domain,
+                len(items),
+                source,
+            )
         return items
+
+    def _catalog_html_via_playwright(self, catalog_url: str, domain: str) -> str:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            logger.warning(
+                "VINTED_PLAYWRIGHT_CATALOG set but playwright not installed"
+            )
+            return ""
+
+        locale = {
+            "de": "de-DE",
+            "fr": "fr-FR",
+            "uk": "en-GB",
+            "us": "en-US",
+        }.get(domain, "de-DE")
+        proxy = os.getenv("VINTED_HTTP_PROXY", "").strip() or None
+        launch_kwargs: dict = {"headless": True}
+        if proxy:
+            launch_kwargs["proxy"] = {"server": proxy}
+
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(**launch_kwargs)
+                context = browser.new_context(
+                    locale=locale,
+                    user_agent=self.DEFAULT_HEADERS["User-Agent"],
+                    viewport={"width": 1365, "height": 900},
+                )
+                page = context.new_page()
+                page.goto(catalog_url, wait_until="domcontentloaded", timeout=60_000)
+                try:
+                    page.wait_for_selector(
+                        '[data-testid^="product-item-id-"]', timeout=20_000
+                    )
+                except Exception:
+                    page.wait_for_timeout(4000)
+                html = page.content()
+                context.close()
+                browser.close()
+            logger.info(
+                "Vinted Playwright catalog: len=%s markers=%s",
+                len(html or ""),
+                (html or "").count("product-item-id-"),
+            )
+            return html or ""
+        except Exception:
+            logger.exception("Vinted Playwright catalog fetch failed")
+            return ""
 
     @classmethod
     def parse_catalog_html(
@@ -713,7 +842,9 @@ class VintedParser(Parser):
                 continue
             seen.add(item_id)
 
-            link = box.find("a", attrs={"data-testid": f"product-item-id-{item_id}--overlay-link"})
+            link = box.find(
+                "a", attrs={"data-testid": f"product-item-id-{item_id}--overlay-link"}
+            )
             if link is None:
                 link = box.find("a", href=re.compile(r"/items/"))
             href = (link.get("href") if link else "") or ""
@@ -727,7 +858,10 @@ class VintedParser(Parser):
             title_raw = ""
             if link is not None:
                 title_raw = (link.get("title") or "").strip()
-            img = box.find("img", attrs={"data-testid": f"product-item-id-{item_id}--image--img"})
+            img = box.find(
+                "img",
+                attrs={"data-testid": f"product-item-id-{item_id}--image--img"},
+            )
             if img is None:
                 img = box.find("img")
             image_url = (img.get("src") if img else "") or ""
@@ -738,7 +872,9 @@ class VintedParser(Parser):
             price_el = box.find(
                 attrs={"data-testid": f"product-item-id-{item_id}--price-text"}
             )
-            price_text = (price_el.get_text(" ", strip=True) if price_el else "") or title_raw
+            price_text = (
+                price_el.get_text(" ", strip=True) if price_el else ""
+            ) or title_raw
             amount = cls._parse_price_amount(price_text)
 
             items.append(
@@ -747,6 +883,66 @@ class VintedParser(Parser):
                     "title": title,
                     "url": url,
                     "price": {"amount": f"{amount:.2f}", "currency_code": currency},
+                    "photo": {"url": image_url, "full_size_url": image_url},
+                }
+            )
+        return items
+
+    @classmethod
+    def parse_catalog_html_regex(
+        cls, html: str, host: str = "vinted.de", domain: str = "de"
+    ) -> list[dict]:
+        """Fallback без BeautifulSoup — якщо DOM-парсер 0, а маркери в сирому HTML є."""
+        currency = cls.DOMAIN_CURRENCY.get(domain, "EUR")
+        ids = list(
+            dict.fromkeys(re.findall(r'data-testid="product-item-id-(\d+)"', html))
+        )
+        items: list[dict] = []
+        for item_id in ids:
+            title_m = re.search(
+                rf'data-testid="product-item-id-{item_id}--overlay-link"[^>]*\btitle="([^"]*)"',
+                html,
+            ) or re.search(
+                rf'\btitle="([^"]*)"[^>]*data-testid="product-item-id-{item_id}--overlay-link"',
+                html,
+            )
+            href_m = re.search(
+                rf'data-testid="product-item-id-{item_id}--overlay-link"[^>]*\bhref="([^"]*)"',
+                html,
+            ) or re.search(
+                rf'\bhref="([^"]*)"[^>]*data-testid="product-item-id-{item_id}--overlay-link"',
+                html,
+            )
+            img_m = re.search(
+                rf'data-testid="product-item-id-{item_id}--image--img"[^>]*\bsrc="([^"]*)"',
+                html,
+            ) or re.search(
+                rf'\bsrc="([^"]*)"[^>]*data-testid="product-item-id-{item_id}--image--img"',
+                html,
+            )
+            price_m = re.search(
+                rf'data-testid="product-item-id-{item_id}--price-text"[^>]*>([^<]+)',
+                html,
+            )
+            title_raw = (title_m.group(1) if title_m else "").strip()
+            href = (href_m.group(1) if href_m else "").strip()
+            image_url = (img_m.group(1) if img_m else "").strip()
+            price_text = (price_m.group(1) if price_m else "").strip() or title_raw
+            if href.startswith("/"):
+                url = f"https://www.{host}{href.split('?', 1)[0]}"
+            elif href.startswith("http"):
+                url = href.split("?", 1)[0]
+            else:
+                url = f"https://www.{host}/items/{item_id}"
+            items.append(
+                {
+                    "id": item_id,
+                    "title": cls._title_from_itembox_label(title_raw) or f"Item {item_id}",
+                    "url": url,
+                    "price": {
+                        "amount": f"{cls._parse_price_amount(price_text):.2f}",
+                        "currency_code": currency,
+                    },
                     "photo": {"url": image_url, "full_size_url": image_url},
                 }
             )

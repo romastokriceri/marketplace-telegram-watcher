@@ -22,6 +22,7 @@ def _bare_parser() -> VintedParser:
 
 def test_403_sets_cooldown_and_skips(monkeypatch):
     monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
+    monkeypatch.setenv("VINTED_PLAYWRIGHT_CATALOG", "0")
     hits: list[str] = []
 
     class Resp:
@@ -77,6 +78,7 @@ def test_403_sets_cooldown_and_skips(monkeypatch):
 
 def test_404_catalog_cools_without_bootstrap_storm(monkeypatch):
     monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
+    monkeypatch.setenv("VINTED_PLAYWRIGHT_CATALOG", "0")
     hits: list[str] = []
 
     class Resp:
