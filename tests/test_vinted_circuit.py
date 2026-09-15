@@ -16,6 +16,8 @@ def _bare_parser() -> VintedParser:
     p._blocked_until = {}
     p._block_streak = {}
     p._block_logged_until = {}
+    p._reseed_pending = {}
+    p.reseed_after_cooldown_seconds = 120.0
     p._domain_locks = {}
     return p
 

@@ -110,3 +110,45 @@ async def test_max_age_skips_stale(monkeypatch, tmp_path):
     await scheduler._run_watch(_watch())
     assert posted == ["new"]
     assert "old" in marked
+
+
+@pytest.mark.asyncio
+async def test_post_cooldown_reseed_skips_backlog(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 0}
+    )
+    scheduler = Scheduler(config)
+
+    class FakeParser:
+        def __init__(self):
+            self._pending = True
+
+        def consume_reseed_pending(self, domain: str) -> bool:
+            if self._pending:
+                self._pending = False
+                return True
+            return False
+
+        fetch = AsyncMock(return_value=[_item("a"), _item("b")])
+
+    parser = FakeParser()
+    scheduler.parsers["vinted"] = parser
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    assert mark.await_count == 2
+    post.assert_not_awaited()
+
+    parser.fetch = AsyncMock(return_value=[_item("c")])
+    await scheduler._run_watch(_watch())
+    post.assert_awaited()

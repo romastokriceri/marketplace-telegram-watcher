@@ -234,7 +234,14 @@ class VintedParser(Parser):
         self._blocked_until: dict[str, float] = {}
         self._block_streak: dict[str, int] = {}
         self._block_logged_until: dict[str, float] = {}
+        # Після довгого 403/429 cooldown — scheduler зробить seed dedupe
+        # (не постити backlog «старих» лотів з першої сторінки).
+        self._reseed_pending: dict[str, bool] = {}
         self._domain_locks: dict[str, threading.Lock] = {}
+        # Мінімальна довжина cooldown, після якої потрібен reseed (сек).
+        self.reseed_after_cooldown_seconds = float(
+            os.getenv("VINTED_RESEED_AFTER_COOLDOWN_SECONDS", "120")
+        )
         if _use_curl_cffi():
             logger.info(
                 "Vinted HTTP: curl_cffi impersonate=%s",
@@ -344,6 +351,10 @@ class VintedParser(Parser):
         until = time.monotonic() + wait
         self._blocked_until[domain] = until
         self._drop_session(domain)
+        if wait >= getattr(self, "reseed_after_cooldown_seconds", 120.0):
+            if not hasattr(self, "_reseed_pending"):
+                self._reseed_pending = {}
+            self._reseed_pending[domain] = True
         logger.warning(
             "Vinted %s HTTP %s circuit-break: cooldown %.0fs (streak=%s)",
             domain,
@@ -1013,12 +1024,28 @@ class VintedParser(Parser):
         streak = self._block_streak.get(domain, 0) + 1
         self._block_streak[domain] = streak
         self._blocked_until[domain] = time.monotonic() + wait
+        if wait >= getattr(self, "reseed_after_cooldown_seconds", 120.0):
+            if not hasattr(self, "_reseed_pending"):
+                self._reseed_pending = {}
+            self._reseed_pending[domain] = True
         logger.warning(
             "Vinted API 429 for %s; cooling down for %.1fs (Retry-After=%r)",
             domain,
             wait,
             retry_after,
         )
+
+    def consume_reseed_pending(self, domain: str) -> bool:
+        """True один раз після довгого block, коли домен уже не в cooldown.
+
+        Scheduler сіє dedupe поточною видачею замість спаму backlog.
+        """
+        if self._is_cooling(domain):
+            return False
+        pending = getattr(self, "_reseed_pending", None)
+        if not pending:
+            return False
+        return bool(pending.pop(domain, False))
 
     def _parse_items(self, data: dict) -> List[Item]:
         items: List[Item] = []

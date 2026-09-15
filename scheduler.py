@@ -351,6 +351,22 @@ class Scheduler:
                     )
                     return
 
+            # Після довгого 403/Datadome cooldown — те саме: не тягнути backlog.
+            domain = str(group.params.get("domain") or "de")
+            consume_reseed = getattr(parser, "consume_reseed_pending", None)
+            if consume_reseed is not None and consume_reseed(domain):
+                for item in items:
+                    await self.dedupe.mark_posted(item)
+                logger.info(
+                    "Post-cooldown reseed: marked %d %s item(s) without posting "
+                    "(domain=%s watches=%s). Далі — лише свіжі появи.",
+                    len(items),
+                    group.platform,
+                    domain,
+                    [w.id for w in group.watches],
+                )
+                return
+
             max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
             now_ts = time.time()
 
