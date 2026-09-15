@@ -169,6 +169,7 @@ compose-файли в `.gitignore`); на Windows-сервері — NSSM / Task
 /require_pets <id>  Kleinanzeigen: лише «тварини дозволені»
 /snipe /snipes /cancel_snipe
 /approve_extractor <id>   адмін: затвердити AI-пропозицію екстрактора
+/diagnose_extractors      адмін: одразу прогнати нічну діагностику (аліас /nightly)
 /register_topic …         адмін: прив’язка теми супергрупи
 ```
 
@@ -252,12 +253,15 @@ Watch також створюється вставкою URL пошуку (Vinte
   (типово DC IP) → Playwright (`VINTED_PLAYWRIGHT_CATALOG=1`) або
   `VINTED_HTTP_PROXY` (residential). `force` bootstrap **не** обходить cooldown.
 - 429: per-domain cooldown (`Retry-After`). Опційно `VINTED_HTTP_PROXY`.
-- Нічна діагностика о **23:05**:
+- Нічна діагностика о **23:05** (або вручну `/diagnose_extractors` / `/nightly`):
   1. **Transport probe** (API vs HTML) → алерт адміну при `html_fallback` /
      `markup_drift` / `broken` або зміні mode. **Автоперепис ендпоінта немає** —
      для цього потрібен агент/людина.
   2. **FIELD_STRATEGIES** (JSON-шляхи `photo`/`price`/…) → pending →
      `/approve_extractor`. Працює лише коли є raw JSON/HTML-псевдо-items.
+- Після рестарту: `STARTUP_SEED_DEDUPE=1` (дефолт) — перший фетч watch лише
+  сідить dedupe, без спаму backlog. `ITEM_MAX_AGE_MINUTES=10` ріже лоти з
+  `published_at_ts` старші за N хв (якщо timestamp є).
 - Опційно: `VINTED_LATENCY_LOG`. `VINTED_SKIP_ZERO_FEEDBACK=1` (дефолт):
   0 відгуків → скіп; немає поля → пост. HTML-fallback без `user.*` —
   seller-фільтри на таких лотах не спрацьовують.

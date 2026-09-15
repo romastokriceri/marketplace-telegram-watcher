@@ -1210,6 +1210,41 @@ async def approve_extractor_command(update: Update, context: ContextTypes.DEFAUL
     )
 
 
+async def diagnose_extractors_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Адмін: одразу прогнати нічну діагностику (transport + FIELD_STRATEGIES + KA)."""
+    config: Config = context.application.bot_data["config"]
+    caller = update.effective_user.id if update.effective_user else None
+    caller_access = access.get_user(caller, config.access_db_path) if caller else None
+    if caller_access is None or caller_access.role not in ADMIN_ROLES:
+        await update.effective_message.reply_text("Ця команда доступна лише адмінам.")
+        return
+
+    await update.effective_message.reply_text(
+        "⏳ Запускаю діагностику екстракторів (Vinted + Kleinanzeigen)…"
+    )
+
+    from nightly_extractors import (
+        run_kleinanzeigen_extractor_diagnostics,
+        run_vinted_extractor_diagnostics,
+    )
+
+    try:
+        await run_vinted_extractor_diagnostics(config)
+        await run_kleinanzeigen_extractor_diagnostics(config)
+    except Exception:
+        logger.exception("diagnose_extractors failed")
+        await update.effective_message.reply_text(
+            "❌ Діагностика впала — див. логи / Better Stack."
+        )
+        return
+
+    await update.effective_message.reply_text(
+        "✅ Діагностика завершена.\n"
+        "Якщо знайдено злам полів — прийде proposal з /approve_extractor.\n"
+        "Transport probe: алерт лише при зміні mode / needs_human."
+    )
+
+
 async def show_ai_filter_menu(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user: access.AccessUser
 ) -> None:
@@ -1552,6 +1587,8 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("ai_filter_tags", ai_filter_tags_command))
     application.add_handler(CommandHandler("register_topic", register_topic_command))
     application.add_handler(CommandHandler("approve_extractor", approve_extractor_command))
+    application.add_handler(CommandHandler("diagnose_extractors", diagnose_extractors_command))
+    application.add_handler(CommandHandler("nightly", diagnose_extractors_command))
 
     snipe_handlers.register(application)
     purchase_handlers.register(application)

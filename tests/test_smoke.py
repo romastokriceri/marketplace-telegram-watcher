@@ -76,6 +76,8 @@ def make_config(tmp_path) -> Config:
         timezone="Europe/Berlin",
         group_topics_db_path=str(tmp_path / "group_topics.db"),
         enable_buy_button=True,
+        startup_seed_dedupe=False,
+        item_max_age_minutes=0,
     )
 
 
@@ -694,6 +696,9 @@ def test_config_env_names(monkeypatch):
         "SNIPES_DB_PATH",
         "SNIPE_DEFAULT_FIRE_OFFSET_MS",
         "ENABLE_BUY_BUTTON",
+        "VINTED_PLAYWRIGHT_CATALOG",
+        "STARTUP_SEED_DEDUPE",
+        "ITEM_MAX_AGE_MINUTES",
     }
     env_example_keys = {
         line.split("=", 1)[0]
@@ -750,6 +755,9 @@ def test_config_env_names(monkeypatch):
             "SNIPES_DB_PATH": "data/snipes.db",
             "SNIPE_DEFAULT_FIRE_OFFSET_MS": "3000",
             "ENABLE_BUY_BUTTON": "1",
+            "VINTED_PLAYWRIGHT_CATALOG": "1",
+            "STARTUP_SEED_DEDUPE": "1",
+            "ITEM_MAX_AGE_MINUTES": "10",
         }
     for key in expected:
         monkeypatch.setenv(key, values[key])
@@ -758,6 +766,8 @@ def test_config_env_names(monkeypatch):
 
     assert env_example_keys == expected
     assert config.purchase_intents_db_path == "data/purchase_intents.db"
+    assert config.startup_seed_dedupe is True
+    assert config.item_max_age_minutes == 10
     assert config.snipes_db_path == "data/snipes.db"
     assert config.ebay_client_id == "client-id"
     assert config.ebay_client_secret == "client-secret"

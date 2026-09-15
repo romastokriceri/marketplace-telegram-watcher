@@ -1,0 +1,112 @@
+"""Startup seed + max-age skip after downtime."""
+
+from __future__ import annotations
+
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from base import Item
+from db import Watch
+from scheduler import Scheduler
+import test_smoke
+
+
+def make_config(tmp_path):
+    return test_smoke.make_config(tmp_path)
+
+
+def _watch(**kwargs) -> Watch:
+    base = dict(
+        id=1,
+        platform="vinted",
+        url="",
+        params_json=json.dumps({"keywords": ["nike"], "domain": "de"}),
+        tag="t",
+        active=True,
+        created_at="2026-01-01",
+        owner_chat_id=111,
+    )
+    base.update(kwargs)
+    return Watch(**base)
+
+
+def _item(item_id: str, published_at_ts: float | None = None) -> Item:
+    return Item(
+        platform="vinted",
+        item_id=item_id,
+        title="t",
+        price=1.0,
+        currency="EUR",
+        url=f"https://www.vinted.de/items/{item_id}",
+        image_url="",
+        published_at_ts=published_at_ts,
+    )
+
+
+@pytest.mark.asyncio
+async def test_startup_seed_marks_without_posting(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    config = type(config)(**{**config.__dict__, "startup_seed_dedupe": True})
+    scheduler = Scheduler(config)
+    scheduler.parsers["vinted"] = SimpleNamespace(
+        fetch=AsyncMock(return_value=[_item("1"), _item("2")])
+    )
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(is_new=AsyncMock(return_value=True), mark_posted=mark)
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    assert mark.await_count == 2
+    post.assert_not_awaited()
+    assert 1 in scheduler._startup_seeded_watches
+
+    # другий прохід — уже постимо
+    scheduler.parsers["vinted"].fetch = AsyncMock(return_value=[_item("3")])
+    await scheduler._run_watch(_watch())
+    post.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_max_age_skips_stale(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 10}
+    )
+    scheduler = Scheduler(config)
+    old = _item("old", published_at_ts=time.time() - 3600)
+    fresh = _item("new", published_at_ts=time.time() - 60)
+    scheduler.parsers["vinted"] = SimpleNamespace(
+        fetch=AsyncMock(return_value=[old, fresh])
+    )
+    posted: list[str] = []
+
+    async def fake_post(item, *a, **k):
+        posted.append(item.item_id)
+        return True
+
+    monkeypatch.setattr("scheduler.post_item", fake_post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    marked: list[str] = []
+
+    async def mark(item):
+        marked.append(item.item_id)
+
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    assert posted == ["new"]
+    assert "old" in marked

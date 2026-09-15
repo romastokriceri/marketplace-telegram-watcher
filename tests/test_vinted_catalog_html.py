@@ -35,11 +35,27 @@ def test_parse_catalog_html_itembox():
     assert items[1]["price"]["amount"] == "20.50"
 
 
-def test_parse_catalog_html_regex_matches_bs():
-    via_bs = VintedParser.parse_catalog_html(SAMPLE, host="vinted.de", domain="de")
-    via_re = VintedParser.parse_catalog_html_regex(SAMPLE, host="vinted.de", domain="de")
-    assert [i["id"] for i in via_re] == [i["id"] for i in via_bs]
-    assert via_re[0]["title"] == "Nike sneakers"
+def test_parse_uk_price_with_pound_prefix():
+    assert VintedParser._parse_price_amount("£14.00") == 14.0
+    assert VintedParser._parse_price_amount("£ 12.50") == 12.5
+    assert VintedParser._parse_price_amount("14.00 €") == 14.0
+    label = "Nike Air, Brand: Nike, Size: 8, £25.00, £27.50"
+    assert VintedParser._title_from_itembox_label(label) == "Nike Air"
+    items = VintedParser.parse_catalog_html(
+        """
+        <div data-testid="product-item-id-42">
+          <a href="/items/42-nike" data-testid="product-item-id-42--overlay-link"
+             title="Nike Air, Brand: Nike, £25.00, £27.50"></a>
+          <p data-testid="product-item-id-42--price-text">£25.00</p>
+        </div>
+        """,
+        host="vinted.co.uk",
+        domain="uk",
+    )
+    assert items[0]["price"]["amount"] == "25.00"
+    assert items[0]["price"]["currency_code"] == "GBP"
+    assert items[0]["title"] == "Nike Air"
+
 
 
 def test_html_fallback_after_api_404(monkeypatch):

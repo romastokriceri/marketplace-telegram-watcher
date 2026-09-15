@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -150,6 +151,8 @@ class Scheduler:
         }
         self._tasks: dict[int, asyncio.Task] = {}
         self._watch_platform: dict[int, str] = {}
+        # watch_id → вже зробили startup seed (не постимо backlog після простою)
+        self._startup_seeded_watches: set[int] = set()
         self.tz = self._resolve_timezone(config.timezone)
 
     def _resolve_timezone(self, tz_name: str):
@@ -325,8 +328,47 @@ class Scheduler:
                 [w.id for w in group.watches],
                 {k: group.params.get(k) for k in ("keywords", "domain", "catalog_ids", "price_min", "price_max")},
             )
+
+            # Після рестарту/простою: перший фетч лише сідить dedupe —
+            # інакше HTML/API викине десятки «нових» лотів годиної давності.
+            if self.config.startup_seed_dedupe:
+                seed_ids = [
+                    w.id
+                    for w in group.watches
+                    if w.id not in self._startup_seeded_watches
+                ]
+                if seed_ids:
+                    for item in items:
+                        await self.dedupe.mark_posted(item)
+                    for wid in seed_ids:
+                        self._startup_seeded_watches.add(wid)
+                    logger.info(
+                        "Startup seed dedupe: marked %d %s item(s) without posting "
+                        "(watches=%s). Далі — лише свіжі появи.",
+                        len(items),
+                        group.platform,
+                        seed_ids,
+                    )
+                    return
+
+            max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
+            now_ts = time.time()
+
             for item in items:
                 if await self.dedupe.is_new(item):
+                    pub = getattr(item, "published_at_ts", None)
+                    if max_age_s > 0 and pub is not None:
+                        age = now_ts - float(pub)
+                        if age > max_age_s:
+                            logger.info(
+                                "Skip stale %s %s: age %.0fs > max %ss",
+                                item.platform,
+                                item.item_id,
+                                age,
+                                max_age_s,
+                            )
+                            await self.dedupe.mark_posted(item)
+                            continue
                     if fetch_detail is not None:
                         try:
                             item = await fetch_detail(item)

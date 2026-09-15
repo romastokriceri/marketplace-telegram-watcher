@@ -95,7 +95,11 @@ class Config:
                             # Ліміт eBay тепер керується через ebay_daily_budget.
     timezone: str
     group_topics_db_path: str
-    enable_buy_button: bool  # inline «Придбати зараз» / «Написати продавцю»
+    enable_buy_button: bool
+    # Після простою/рестарту: перший фетч watch лише сідить dedupe, без постингу.
+    startup_seed_dedupe: bool
+    # Не постити лоти старші за N хвилин (за published_at_ts). 0 = вимкнено.
+    item_max_age_minutes: int  # inline «Придбати зараз» / «Написати продавцю»
 
 
 def load_config() -> Config:
@@ -147,4 +151,6 @@ def load_config() -> Config:
         timezone=os.getenv("TIMEZONE", "Europe/Berlin"),
         group_topics_db_path=os.getenv("GROUP_TOPICS_DB_PATH", "data/group_topics.db"),
         enable_buy_button=_bool_env(os.getenv("ENABLE_BUY_BUTTON", "1")),
+        startup_seed_dedupe=_bool_env(os.getenv("STARTUP_SEED_DEDUPE", "1")),
+        item_max_age_minutes=int(os.getenv("ITEM_MAX_AGE_MINUTES", "10")),
     )

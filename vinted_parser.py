@@ -176,8 +176,11 @@ class VintedParser(Parser):
     API_FALLBACK_STATUSES = frozenset({401, 403, 404})
     ITEM_BOX_TESTID_RE = re.compile(r"^product-item-id-(\d+)$")
     PRICE_IN_TEXT_RE = re.compile(
-        r"(\d+(?:[.,]\d+)?)\s*(?:€|EUR|£|GBP|\$|USD)", re.IGNORECASE
+        r"(?:(?P<pre_cur>€|EUR|£|GBP|\$|USD)\s*(?P<pre_amt>\d+(?:[.,]\d+)?)"
+        r"|(?P<post_amt>\d+(?:[.,]\d+)?)\s*(?:€|EUR|£|GBP|\$|USD))",
+        re.IGNORECASE,
     )
+    BARE_PRICE_RE = re.compile(r"(?<![A-Za-z0-9])(\d+[.,]\d{2})(?![A-Za-z0-9])")
     DOMAIN_CURRENCY = {
         "de": "EUR",
         "fr": "EUR",
@@ -954,10 +957,18 @@ class VintedParser(Parser):
         if not text:
             return ""
         # "Nike sneakers, Marke: Nike, Zustand: …, 14.00 €, 15.40 €"
-        for sep in (", Marke:", ", marke:", ", Brand:", ", brand:"):
+        for sep in (
+            ", Marke:",
+            ", marke:",
+            ", Brand:",
+            ", brand:",
+            ", Zustand:",
+            ", Size:",
+            ", Größe:",
+        ):
             if sep in text:
                 return text.split(sep, 1)[0].strip()
-        # відрізати хвіст із ціною, якщо іншої розмітки немає
+        # відрізати хвіст із ціною (£12 / 12 €)
         cut = cls.PRICE_IN_TEXT_RE.search(text)
         if cut and cut.start() > 3:
             return text[: cut.start()].rstrip(" ,")
@@ -965,10 +976,18 @@ class VintedParser(Parser):
 
     @classmethod
     def _parse_price_amount(cls, text: str) -> float:
-        match = cls.PRICE_IN_TEXT_RE.search(text or "")
-        if not match:
+        raw_text = text or ""
+        match = cls.PRICE_IN_TEXT_RE.search(raw_text)
+        raw = None
+        if match:
+            raw = match.group("pre_amt") or match.group("post_amt")
+        if not raw:
+            bare = cls.BARE_PRICE_RE.search(raw_text)
+            if bare:
+                raw = bare.group(1)
+        if not raw:
             return 0.0
-        raw = match.group(1).replace(",", ".")
+        raw = raw.replace(",", ".")
         try:
             return float(raw)
         except ValueError:
