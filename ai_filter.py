@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 
 import httpx
@@ -7,111 +8,190 @@ logger = logging.getLogger(__name__)
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-# Перевірені на вересень 2026 безкоштовні :free моделі OpenRouter з
-# підтримкою vision (приймають зображення) —
-# https://openrouter.ai/collections/free-models
+# ──────────────────────────────────────────────────────────────────────
+# Детерміністичний прешар категорій — спрацьовує ДО виклику AI.
 #
-# nvidia/nemotron-nano-12b-v2-vl:free прибрано зі списку: станом на
-# 05.09.2026 її вже немає в поточному каталозі free-моделей OpenRouter
-# (вочевидь, видалена з тіру) — замінена на дійсно присутні зараз
-# vision-моделі, відсортовані за якістю в їхньому ж рейтингу.
+# Категорії нижче — це ПОВНІ, безумовні бани за правилами власника
+# (зафіксовано 2026-09-15): плюшеві іграшки, одяг (включно з дитячим),
+# книги/друковані видання/відео, меблі та будиночки для ляльок, а також
+# однозначний мерч (постери / trading cards / art print). Це банимо за
+# назвою тут, а не лишаємо на AI, з двох причин:
+#   1) економія безкоштовного ліміту OpenRouter;
+#   2) детермінізм: слабкі :free vision-моделі іноді помиляються.
 #
-# Порядок має значення: спершу якісніші vision-моделі, останнім —
-# openrouter/free (роутер OpenRouter, який сам підбирає доступну free
-# vision-модель) як універсальний fallback, коли всі перелічені вище
-# недоступні/видалені з тіру/вичерпали ліміт. Безкоштовний каталог
-# OpenRouter регулярно змінюється (моделі видаляють без попередження),
-# тому список краще тримати з кількома незалежними кандидатами, а не
-# з однієї моделі.
+# Список свідомо КОНСЕРВАТИВНИЙ: без голих "clothes"/"shoes"/"dress"/"top"/
+# "card"/"print" — вони легітимно зустрічаються в назвах комплектів ляльок
+# або дають хибні збіги (SD card, fingerprint).
+BANNED_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "плюш": (
+        "plush",
+        "plushie",
+        "plüsch",
+        "pluesch",
+        "kuscheltier",
+        "stofftier",
+        "stuffed animal",
+        "peluche",
+        "peluches",
+    ),
+    "одяг": (
+        "t-shirt",
+        "tshirt",
+        "jeans",
+        "bikini",
+        "hoodie",
+        "pullover",
+        "jacke",
+        "kleid",
+        "hose",
+        "pyjama",
+        "romper",
+        "onesie",
+    ),
+    "книги_медіа": (
+        "paperback",
+        "hardcover",
+        "novel",
+        "roman",
+        "livre",
+        "buch",
+        "dvd",
+        "blu-ray",
+        "bluray",
+        "comic book",
+        "junior novel",
+        "cd",
+        "vinyl",
+        "slipcase",
+        "slipcover",
+        "album cover",
+        "book cover",
+    ),
+    "меблі_ляльок": (
+        "dollhouse",
+        "doll house",
+        "doll furniture",
+        "bunk bed",
+        "nursery set",
+        "miniature furniture",
+    ),
+    # Постери / карти / принти — без голого "card"/"print".
+    "мерч_друк": (
+        "poster",
+        "plakat",
+        "wall poster",
+        "posterdruck",
+        "art print",
+        "fanart print",
+        "poster print",
+        "t-shirt print",
+        "shirt print",
+        "bedrucktes shirt",
+        "trading card",
+        "trading cards",
+        "sammelkarte",
+        "sammelkarten",
+        "collectible card",
+        "collector card",
+        "carte collector",
+        "sticker album",
+        "stickeralbum",
+    ),
+}
+
+
+def _compile_keyword_pattern(keywords: tuple[str, ...]) -> re.Pattern:
+    """Один regex з межами слова (\\b) для списку ключових слів."""
+    escaped = [re.escape(k) for k in keywords]
+    return re.compile(r"\b(?:" + "|".join(escaped) + r")\b", re.IGNORECASE)
+
+
+_BANNED_PATTERNS: dict[str, re.Pattern] = {
+    category: _compile_keyword_pattern(words)
+    for category, words in BANNED_KEYWORDS.items()
+}
+
+
+def _banned_category(title: str) -> str | None:
+    """Категорія безумовного бану за назвою, інакше None."""
+    for category, pattern in _BANNED_PATTERNS.items():
+        if pattern.search(title):
+            return category
+    return None
+
+
+# Free спочатку; платну VL — через OPENROUTER_MODELS коли є баланс.
 DEFAULT_MODELS: tuple[str, ...] = (
-    # Free спочатку: без кредитів OpenRouter не сиплемо 402/ERROR на кожен лот.
-    # Платну VL увімкніть першою через OPENROUTER_MODELS=… коли баланс є:
-    #   OPENROUTER_MODELS=qwen/qwen3-vl-8b-instruct,google/gemma-4-31b-it:free,openrouter/free
     "google/gemma-4-31b-it:free",
     "openrouter/free",
     "qwen/qwen3-vl-8b-instruct",
 )
 
-# Безкоштовний тір OpenRouter лімітує запити/хв на кожну модель окремо
-# (офіційно ~20 запитів/хв, 200/день на модель станом на вересень 2026).
-# Після 429 не пробуємо ту саму модель раніше, ніж через цей час —
-# натомість ротуємось на наступну в списку.
 RATE_LIMIT_COOLDOWN_SECONDS = 60.0
-
-# 403 від OpenRouter для конкретної моделі (найчастіше — модель тимчасово
-# недоступна для цього ключа/тіру, модерація провайдера, або регіональне
-# обмеження провайдера-бекенду). На відміну від 429 це не завжди чітко
-# документований ретрай-інтервал, тож ставимо трохи довший, ніж rate-limit,
-# щоб не бити по забороненій моделі так само часто.
 FORBIDDEN_COOLDOWN_SECONDS = 90.0
-
-# Мережевий збій (таймаут, розрив з'єднання, DNS) — швидше за все тимчасовий
-# (флап мережі/провайдера), тож короткий cooldown і швидка повторна спроба.
 CONNECTION_ERROR_COOLDOWN_SECONDS = 20.0
-
-# 400/404 означає, що моделі більше не існує / вона видалена з каталогу /
-# не приймає такий формат запиту (напр. немає vision) — це НЕ минеться
-# само собою за секунди, як rate-limit. Без cooldown ми б били цю мертву
-# модель на кожному(!) виклику is_relevant/chat_completion, витрачаючи
-# зайвий HTTP round-trip щоразу. Ставимо довгий cooldown (а не назавжди
-# видаляємо), бо каталог іноді відновлює/повертає моделі, і на випадок
-# помилки в самому payload, а не в моделі.
 MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 300.0
-
-# 402 Payment Required — на акаунті OpenRouter закінчились кредити
-# (типово для платної моделі на кшталт qwen3-vl). Довший кулдаун, щоб
-# не сипати traceback на кожному лоті, поки не поповнять баланс.
 PAYMENT_REQUIRED_COOLDOWN_SECONDS = 600.0
 
 SYSTEM_PROMPT = (
-    "Ти фільтр релевантності оголошень для маркетплейс-моніторингу. "
-    "Тобі дають ключові слова пошуку, назву знайденого оголошення і, якщо "
-    "доступне, фото товару. Відповідай ЛИШЕ одним словом: 'так' або 'ні'. "
-    "'так' — якщо це той самий тип товару/тема пошуку (назва або фото "
-    "підтверджують). 'ні' — інший товар, лише картка/постер замість "
-    "фігурки, запчастина замість цілого товару, спам, або фото явно "
-    "суперечить назві. "
-    "НЕ відхиляй через стан: брудне волосся іграшки, used/played-with, "
-    "неохайне фото, домашній фон — якщо на фото видно саме той товар "
-    "(напр. My Little Pony / MLP фігурка при пошуку млп/pony). "
-    "Без пояснень і розділових знаків."
+    "Ти фільтр релевантності оголошень для маркетплейс-моніторингу "
+    "колекційних іграшок (eBay/Vinted/Kleinanzeigen). Тобі дають ключові "
+    "слова пошуку, назву оголошення і, якщо доступне, фото товару. "
+    "Відповідай ЛИШЕ одним словом: 'так' або 'ні'.\n\n"
+    "Застосовуй ці правила по черзі (перше правило, що спрацювало, "
+    "визначає відповідь):\n"
+    "1. Безумовний бан НЕЗАЛЕЖНО від бренду в назві чи на фото: плюшеві/"
+    "м'які іграшки, одяг для людини (НЕ вбрання самої ляльки з "
+    "комплекту — його дозволено), книги/журнали/DVD/Blu-ray/CD/вінілові "
+    "платівки, обкладинки чи постери медіа без самої іграшки, trading "
+    "cards / колекційні картки / стікер-альбоми без фігурки, art print / "
+    "принти на футболках і постерах без іграшки, меблі та будиночки для "
+    "ляльок. Приклад: книга чи футболка з написом 'My Little Pony' — "
+    "'ні'; сама пластикова іграшка — 'так'.\n"
+    "2. Пластикові фігурки/ляльки дозволені ЛИШЕ цих брендів: Bratz, "
+    "Monster High, My Little Pony (будь-яке покоління — і старі G1/G2/"
+    "G3, і нові), Littlest Pet Shop. Інші ляльки/фігурки (Barbie, Fisher "
+    "Price Little People, реборн-ляльки, порцелянові колекційні ляльки, "
+    "аніме-фігурки тощо) — 'ні', навіть якщо в назві є слово 'doll'.\n"
+    "3. Nintendo Switch (консоль, ігри під Switch, аксесуари до Switch) — "
+    "'так'. Будь-яка ІНША консоль/приставка Nintendo (Wii, Game & Watch, "
+    "Game Boy, SNES/Super Nintendo, NES, GameCube, 3DS, N64 тощо) — "
+    "'ні'.\n"
+    "4. Аксесуари, що НЕ є самою іграшкою (сумки/рюкзаки, велосипеди, "
+    "викрійки/шаблони для шиття, наклейки, листівки, постери, "
+    "колекційні картки без самої фігурки) — 'ні', навіть з потрібним "
+    "брендом у назві.\n"
+    "5. Якщо фото підтверджує, що це справжня фігурка/лялька дозволеного "
+    "бренду (правило 2) або Nintendo Switch (правило 3) — 'так'. НЕ "
+    "відхиляй через стан товару: брудне волосся іграшки, used/"
+    "played-with, потерта фарба, неохайний фон, відсутність коробки чи "
+    "бірки — якщо на фото видно саме той товар.\n\n"
+    "Без пояснень і розділових знаків — лише 'так' або 'ні'."
 )
 
 
 class _RateLimited(Exception):
-    """429 від OpenRouter для конкретної моделі — не помилка сама по собі,
-    сигнал ротувати на наступну модель і поставити цю в кулдаун."""
+    """429 від OpenRouter для конкретної моделі."""
 
 
 class _Forbidden(Exception):
-    """403 від OpenRouter для конкретної моделі — модель зараз недоступна
-    для цього ключа/тіру/регіону. Ротуємо і ставимо в довший кулдаун,
-    бо причина зазвичай не минається за секунди."""
+    """403 від OpenRouter для конкретної моделі."""
 
 
 class _ConnectionIssue(Exception):
-    """Мережевий збій (таймаут, розрив з'єднання, DNS) під час запиту до
-    конкретної моделі — найімовірніше тимчасовий флап, короткий кулдаун
-    і швидка повторна спроба цієї ж моделі згодом."""
+    """Мережевий збій під час запиту до моделі."""
 
 
 class _ModelUnavailable(Exception):
-    """Модель видалена з тіру / не існує / не приймає такий запит (400/404) —
-    ротуємо на наступну; довгий кулдаун, бо ця причина сама по собі
-    найближчим часом не зникне."""
+    """Модель видалена / 400/404."""
 
 
 class _PaymentRequired(Exception):
-    """402 від OpenRouter — немає кредитів на цю (зазвичай платну) модель.
-    Ротуємо на free fallback; довгий кулдаун до поповнення балансу."""
+    """402 — немає кредитів на (зазвичай платну) модель."""
 
 
 class AiFilter:
-    """Обгортка над OpenRouter (:free моделі, з ротацією) для бінарної
-    класифікації 'відповідає keywords (і фото) чи ні'. Fail-open: якщо ВСІ
-    моделі в списку недоступні (мережа, 4xx, вичерпаний ліміт) — вважаємо
-    лот релевантним, щоб не втрачати реальні знахідки через тимчасову
-    недоступність провайдера."""
+    """OpenRouter (:free + ротація). Fail-open, якщо всі моделі недоступні."""
 
     def __init__(
         self,
@@ -135,9 +215,6 @@ class AiFilter:
         self._cooldown_until[model] = time.monotonic() + seconds
 
     def _ordered_models(self) -> list[str]:
-        """Round-robin починаючи з _rotation_start (рівномірний розподіл
-        навантаження між моделями), моделі в кулдауні — в кінець списку,
-        а не викидаються повністю (раптом інші теж впадуть)."""
         now = time.monotonic()
         n = len(self.models)
         rotated = [self.models[(self._rotation_start + i) % n] for i in range(n)]
@@ -150,6 +227,16 @@ class AiFilter:
     ) -> bool:
         if not self.enabled or not title:
             return True
+
+        banned = _banned_category(title)
+        if banned is not None:
+            logger.info(
+                "AI filter: %r rejected by keyword pre-filter (category=%s), "
+                "AI call skipped",
+                title,
+                banned,
+            )
+            return False
 
         text = (
             f"Ключові слова пошуку: {' '.join(keywords)}\n"
@@ -218,17 +305,12 @@ class AiFilter:
                 )
                 continue
             except Exception:
-                # Непередбачена помилка (баг у розборі відповіді тощо) —
-                # короткий кулдаун про всяк випадок, щоб не зациклитись
-                # на тій самій моделі щоразу, якщо проблема повторюється.
                 self._set_cooldown(model, CONNECTION_ERROR_COOLDOWN_SECONDS)
                 logger.exception(
                     "AI filter: %s request failed, trying next model", model
                 )
                 continue
 
-            # успішна відповідь від цієї моделі — наступний виклик почнемо
-            # з наступної в списку, щоб рівномірно розподіляти навантаження
             self._rotation_start = (self.models.index(model) + 1) % len(self.models)
 
             try:
@@ -263,16 +345,6 @@ class AiFilter:
         max_tokens: int = 512,
         temperature: float = 0,
     ) -> dict | None:
-        """Публічна обгортка для довільних (не is_relevant-специфічних)
-        запитів до OpenRouter — та сама ротація моделей і кулдауни, що
-        й у is_relevant(), але без фіксованого SYSTEM_PROMPT/зображення:
-        викликач сам формує messages (наприклад, diagnose_field у
-        vinted_extractors.py).
-
-        На відміну від is_relevant(), тут немає осмисленого fail-open
-        значення (немає "так"/"ні" за замовчуванням для довільного
-        запиту) — якщо ВСІ моделі недоступні, повертається None, і
-        викликач має сам вирішити, що робити з відсутньою відповіддю."""
         if not self.enabled:
             return None
 
@@ -365,10 +437,6 @@ class AiFilter:
                     },
                 )
         except httpx.RequestError as exc:
-            # Таймаут, розрив з'єднання, DNS-помилка тощо — сама модель тут
-            # ні до чого, це проблема мережі/тимчасова недоступність
-            # бекенду провайдера. Відрізняємо від _ModelUnavailable, бо тут
-            # коротший кулдаун і сенс повторити спробу пізніше.
             raise _ConnectionIssue(str(exc)) from exc
 
         if response.status_code == 429:
@@ -378,6 +446,8 @@ class AiFilter:
         if response.status_code == 402:
             raise _PaymentRequired(f"HTTP 402: {response.text[:200]}")
         if response.status_code in (400, 404):
-            raise _ModelUnavailable(f"HTTP {response.status_code}: {response.text[:200]}")
+            raise _ModelUnavailable(
+                f"HTTP {response.status_code}: {response.text[:200]}"
+            )
         response.raise_for_status()
         return response.json()
