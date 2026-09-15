@@ -247,14 +247,19 @@ Watch також створюється вставкою URL пошуку (Vinte
 
 - HTTP через `curl_cffi` (Chrome JA3); ставити в **venv**, не в system Python.
 - Анонімний session per-region — **не** змішувати з user `storage_state`.
-- 401/403: один bootstrap-retry; далі circuit-break ~5–30 хв (404/порожнє
-  тіло/не-JSON теж). `force` bootstrap **не** обходить cooldown.
+- 401/403: один bootstrap-retry; далі circuit-break ~5–30 хв. API 404/не-JSON
+  → HTML `/catalog` fallback (ItemBox `data-testid`). `force` bootstrap **не**
+  обходить cooldown.
 - 429: per-domain cooldown (`Retry-After`). Опційно `VINTED_HTTP_PROXY`.
-- Нічна AI-діагностика екстракторів (`photo`/`description`/`price`/`location`)
-  → pending → `/approve_extractor` (адмін). У пам’яті процесу — рестарт
-  відкочує.
+- Нічна діагностика о **23:05**:
+  1. **Transport probe** (API vs HTML) → алерт адміну при `html_fallback` /
+     `markup_drift` / `broken` або зміні mode. **Автоперепис ендпоінта немає** —
+     для цього потрібен агент/людина.
+  2. **FIELD_STRATEGIES** (JSON-шляхи `photo`/`price`/…) → pending →
+     `/approve_extractor`. Працює лише коли є raw JSON/HTML-псевдо-items.
 - Опційно: `VINTED_LATENCY_LOG`. `VINTED_SKIP_ZERO_FEEDBACK=1` (дефолт):
-  0 відгуків → скіп; немає поля → пост.
+  0 відгуків → скіп; немає поля → пост. HTML-fallback без `user.*` —
+  seller-фільтри на таких лотах не спрацьовують.
 
 ## Надійність Telegram-постингу
 

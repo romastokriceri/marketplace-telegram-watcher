@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 # щоб не збільшувати навантаження/ризик rate-limit на додачу до звичайних watches)
 KA_DESCRIPTION_SAMPLE_SIZE = 10
 
+# Нічний transport-probe: не спамити адміна щоночі про штатний html_fallback.
+# Алертимо лише needs_human АБО зміну mode порівняно з попереднім прогоном.
+_last_vinted_transport_mode: dict[str, str] = {}
+
 
 def _is_valid_sample_value(field: str, value) -> bool:
     if value in (None, "", [], {}):
@@ -84,6 +88,71 @@ def _admin_chat_ids(config: Config) -> list[str]:
     return sorted(ids)
 
 
+async def run_vinted_transport_diagnostics(config: Config, parser: VintedParser) -> None:
+    """Перевірка JSON API vs SSR HTML — окремо від FIELD_STRATEGIES.
+
+    Автоперепис ендпоінта/HTML-парсера нічний job НЕ робить: це інший клас
+    змін, ніж JSON-path drift (там є /approve_extractor). Тут лише алерт
+    адміну: «працює через fallback» / «потрібен агент».
+    """
+    global _last_vinted_transport_mode
+
+    admin_chat_ids = _admin_chat_ids(config)
+    domains = sorted(
+        {
+            str((_watch_params(w).get("domain") or "de")).lower()
+            for w in await get_active_watches(config.db_path)
+            if w.platform == "vinted"
+        }
+        or {"de"}
+    )
+
+    for domain in domains:
+        probe = await parser.probe_transport(domain=domain)
+        logger.info(
+            "Vinted transport probe domain=%s mode=%s api_status=%s "
+            "api_json=%s api_items=%s html_status=%s html_items=%s needs_human=%s",
+            probe.domain,
+            probe.mode,
+            probe.api_status,
+            probe.api_json_ok,
+            probe.api_item_count,
+            probe.html_status,
+            probe.html_item_count,
+            probe.needs_human,
+        )
+        prev = _last_vinted_transport_mode.get(domain)
+        _last_vinted_transport_mode[domain] = probe.mode
+        mode_changed = prev is not None and prev != probe.mode
+        first_non_api = prev is None and probe.mode != "api"
+        if not (probe.needs_human or mode_changed or first_non_api):
+            continue
+
+        text = (
+            "Vinted transport diagnostics\n"
+            f"Domain: {probe.domain}\n"
+            f"Mode: {probe.mode}"
+            + (f" (was {prev})" if mode_changed else "")
+            + "\n"
+            f"API: HTTP {probe.api_status}, json_ok={probe.api_json_ok}, "
+            f"items={probe.api_item_count}\n"
+            f"HTML: HTTP {probe.html_status}, itembox_marker="
+            f"{probe.html_has_itembox_marker}, items={probe.html_item_count}\n"
+            f"Needs human/agent rewrite: {'YES' if probe.needs_human else 'no'}\n"
+            f"{probe.summary}\n\n"
+            "Note: FIELD_STRATEGIES AI (/approve_extractor) чинить лише JSON-шляхи "
+            "полів. Злам ендпоінта чи data-testid — окремо, через агента/ручний патч."
+        )
+        if not admin_chat_ids:
+            logger.warning(
+                "Vinted transport alert (no admin chat): %s",
+                text.replace("\n", " | "),
+            )
+            continue
+        for chat_id in admin_chat_ids:
+            await send_alert(config.telegram_bot_token, chat_id, text)
+
+
 async def run_vinted_extractor_diagnostics(config: Config) -> None:
     purge_expired_pending()
 
@@ -94,6 +163,12 @@ async def run_vinted_extractor_diagnostics(config: Config) -> None:
     ]
     if not watches:
         logger.info("Vinted extractor diagnostics: no active Vinted watches")
+        # усе одно пробуємо transport на de — щоб зловити даун без watches
+        parser = VintedParser()
+        try:
+            await run_vinted_transport_diagnostics(config, parser)
+        finally:
+            await parser.aclose()
         return
 
     admin_chat_ids = _admin_chat_ids(config)
@@ -110,6 +185,8 @@ async def run_vinted_extractor_diagnostics(config: Config) -> None:
     )
     parser = VintedParser()
     try:
+        await run_vinted_transport_diagnostics(config, parser)
+
         # Збираємо raw_items з усіх watches ПЕРЕД діагностикою полів, щоб
         # рахувати ok/fail на об'єднаній вибірці і робити щонайбільше ОДНУ
         # AI-діагностику (і одну pending-пропозицію) на поле за ніч, замість

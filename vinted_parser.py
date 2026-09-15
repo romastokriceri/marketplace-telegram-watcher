@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass
 from typing import List
 from urllib.parse import urlencode
 
@@ -26,6 +27,82 @@ from vinted_extractors import extract_field, get_path
 
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class VintedTransportProbe:
+    """Нічна перевірка: JSON API vs SSR HTML (не плутати з FIELD_STRATEGIES)."""
+
+    domain: str
+    api_status: int
+    api_json_ok: bool
+    api_item_count: int
+    html_status: int
+    html_has_itembox_marker: bool
+    html_item_count: int
+    mode: str  # api | html_fallback | markup_drift | broken
+    needs_human: bool
+    summary: str
+
+
+def classify_vinted_transport(
+    *,
+    api_json_ok: bool,
+    api_item_count: int,
+    html_status: int,
+    html_has_itembox_marker: bool,
+    html_item_count: int,
+    domain: str = "de",
+) -> tuple[str, bool, str]:
+    """Чиста класифікація для тестів і нічного алерта.
+
+    Автоперепис ендпоінта/парсера тут НЕ робимо — лише сигнал адміну.
+    JSON-path drift лишається на нічному diagnose_field + /approve_extractor.
+    """
+    if api_json_ok and api_item_count > 0:
+        return (
+            "api",
+            False,
+            f"Vinted {domain}: JSON API OK ({api_item_count} items). HTML fallback не потрібен.",
+        )
+    if api_json_ok and api_item_count == 0 and html_item_count == 0:
+        # валідна порожня видача по ключовому слову — не бити на сполох
+        return (
+            "api",
+            False,
+            f"Vinted {domain}: JSON API відповідає, 0 items (порожній пошук або фільтри).",
+        )
+    if html_item_count > 0:
+        return (
+            "html_fallback",
+            False,
+            f"Vinted {domain}: JSON API мертвий/не-JSON, HTML catalog OK "
+            f"({html_item_count} ItemBox). Полінг іде через SSR fallback — "
+            "автофікс ендпоінта не застосовується; якщо треба seller_meta з API — "
+            "ручний/агентний rewrite.",
+        )
+    if html_status == 200 and html_has_itembox_marker and html_item_count == 0:
+        return (
+            "markup_drift",
+            True,
+            f"Vinted {domain}: HTML 200 і є маркери ItemBox, але парсер витягнув 0. "
+            "Змінилась розмітка data-testid — потрібен ручний/агентний rewrite HTML-парсера "
+            "(нічний FIELD_STRATEGIES AI тут не допоможе).",
+        )
+    if html_status == 200 and not html_has_itembox_marker:
+        return (
+            "markup_drift",
+            True,
+            f"Vinted {domain}: HTML catalog 200 без product-item-id — "
+            "SSR/селектори змінилися або це challenge-сторінка. Потрібен агент/людина.",
+        )
+    return (
+        "broken",
+        True,
+        f"Vinted {domain}: ні JSON API, ні HTML catalog не дали лотів "
+        f"(html_status={html_status}). Ймовірно Datadome/IP або повний даун — "
+        "перевір proxy/curl_cffi; автоrewrite не спрацює.",
+    )
 
 
 def _latency_log_enabled() -> bool:
@@ -839,6 +916,120 @@ class VintedParser(Parser):
             published_at_ts=published_at_ts,
             seller_meta={k: v for k, v in seller_meta.items() if k != "_user_keys"},
         )
+
+    def probe_transport_sync(
+        self,
+        domain: str = DEFAULT_DOMAIN,
+        keywords: list[str] | None = None,
+    ) -> VintedTransportProbe:
+        """Окремо стукає JSON API і HTML catalog (для нічного аналізатора).
+
+        Не вважає API-404 приводом гасити домен, якщо HTML ще живий —
+        той самий контракт, що й у звичайному fetch з fallback.
+        """
+        keywords = keywords or ["nike"]
+        params = self._params(keywords)
+        api_status = 0
+        api_json_ok = False
+        api_item_count = 0
+        html_status = 0
+        html_has_marker = False
+        html_item_count = 0
+
+        if not self._bootstrap_session(domain):
+            mode, needs_human, summary = classify_vinted_transport(
+                api_json_ok=False,
+                api_item_count=0,
+                html_status=0,
+                html_has_itembox_marker=False,
+                html_item_count=0,
+                domain=domain,
+            )
+            return VintedTransportProbe(
+                domain=domain,
+                api_status=0,
+                api_json_ok=False,
+                api_item_count=0,
+                html_status=0,
+                html_has_itembox_marker=False,
+                html_item_count=0,
+                mode=mode,
+                needs_human=needs_human,
+                summary="Vinted bootstrap failed (cooldown/Datadome). " + summary,
+            )
+
+        session = self._get_session(domain)
+        host = self._host_for(domain)
+        api_url = f"https://www.{host}/api/v2/catalog/items"
+        try:
+            api_resp = self._session_get(
+                session,
+                api_url,
+                params=params,
+                headers=self._bearer_headers(session),
+                timeout=20,
+            )
+            api_status = self._http_status(api_resp)
+            parsed = self._items_from_api_response(api_resp, domain)
+            if parsed is not None:
+                api_json_ok = True
+                api_item_count = len(parsed)
+        except RequestException:
+            api_status = 0
+
+        query = self._catalog_query(params)
+        catalog_url = f"https://www.{host}/catalog?{urlencode(query)}"
+        try:
+            html_resp = self._session_get(
+                session,
+                catalog_url,
+                headers={
+                    **self.BOOTSTRAP_HEADERS,
+                    "Referer": f"https://www.{host}/",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+                timeout=45,
+                allow_redirects=True,
+            )
+            html_status = self._http_status(html_resp)
+            body = getattr(html_resp, "text", None) or ""
+            html_has_marker = "product-item-id-" in body
+            if html_status == 200 and body.strip():
+                html_item_count = len(
+                    self.parse_catalog_html(body, host=host, domain=domain)
+                )
+                if html_item_count > 0:
+                    self._clear_block_streak(domain)
+        except RequestException:
+            html_status = 0
+
+        mode, needs_human, summary = classify_vinted_transport(
+            api_json_ok=api_json_ok,
+            api_item_count=api_item_count,
+            html_status=html_status,
+            html_has_itembox_marker=html_has_marker,
+            html_item_count=html_item_count,
+            domain=domain,
+        )
+        return VintedTransportProbe(
+            domain=domain,
+            api_status=api_status,
+            api_json_ok=api_json_ok,
+            api_item_count=api_item_count,
+            html_status=html_status,
+            html_has_itembox_marker=html_has_marker,
+            html_item_count=html_item_count,
+            mode=mode,
+            needs_human=needs_human,
+            summary=summary,
+        )
+
+    async def probe_transport(
+        self,
+        domain: str = DEFAULT_DOMAIN,
+        keywords: list[str] | None = None,
+    ) -> VintedTransportProbe:
+        return await asyncio.to_thread(self.probe_transport_sync, domain, keywords)
 
     async def aclose(self) -> None:
         for session in self._sessions.values():
