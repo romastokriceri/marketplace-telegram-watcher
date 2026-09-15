@@ -24,11 +24,12 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # тому список краще тримати з кількома незалежними кандидатами, а не
 # з однієї моделі.
 DEFAULT_MODELS: tuple[str, ...] = (
-    # Платна дешева китайська VL (рекомендовано при бюджеті ~$15/міс)
-    "qwen/qwen3-vl-8b-instruct",
-    # Free fallbacks (часто 404/429 — тоді fail-open)
+    # Free спочатку: без кредитів OpenRouter не сиплемо 402/ERROR на кожен лот.
+    # Платну VL увімкніть першою через OPENROUTER_MODELS=… коли баланс є:
+    #   OPENROUTER_MODELS=qwen/qwen3-vl-8b-instruct,google/gemma-4-31b-it:free,openrouter/free
     "google/gemma-4-31b-it:free",
     "openrouter/free",
+    "qwen/qwen3-vl-8b-instruct",
 )
 
 # Безкоштовний тір OpenRouter лімітує запити/хв на кожну модель окремо
