@@ -318,6 +318,13 @@ class Scheduler:
         try:
             await stats.record_request_async(group.platform, self.config.stats_db_path)
             items = await parser.fetch(**group.params)
+            logger.info(
+                "Fetched %s item(s) for %s group watches=%s params=%s",
+                len(items),
+                group.platform,
+                [w.id for w in group.watches],
+                {k: group.params.get(k) for k in ("keywords", "domain", "catalog_ids", "price_min", "price_max")},
+            )
             for item in items:
                 if await self.dedupe.is_new(item):
                     if fetch_detail is not None:

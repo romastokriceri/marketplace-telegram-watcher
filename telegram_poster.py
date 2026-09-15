@@ -65,6 +65,17 @@ def buy_buttons_enabled(config_flag: bool | None = None) -> bool:
     }
 
 
+def purchase_confirm_enabled() -> bool:
+    """Buy (confirm) / purchase_intents — scaffold без реальної оплати.
+    За замовчуванням ВИМКНЕНО, щоб не плутати підтвердженнями в DM."""
+    return os.getenv("ENABLE_PURCHASE_CONFIRM", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 async def _lock_for_chat(chat_id: str) -> asyncio.Lock:
     lock = _chat_locks.get(chat_id)
     if lock is not None:
@@ -279,7 +290,7 @@ def build_keyboard(
     if action is not None:
         rows.append([action])
 
-    if intent_id is not None:
+    if intent_id is not None and purchase_confirm_enabled():
         rows.append(
             [
                 InlineKeyboardButton(
@@ -355,7 +366,7 @@ async def post_item(
         return False
 
     intent_id: int | None = None
-    if purchase_intents_db_path:
+    if purchase_intents_db_path and purchase_confirm_enabled():
         try:
             import purchase_intents
 

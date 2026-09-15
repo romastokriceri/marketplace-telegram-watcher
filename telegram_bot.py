@@ -13,6 +13,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -835,6 +836,27 @@ async def tag_pauseall_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 # ---------- мої акаунти (OAuth) ----------
 
+async def _safe_edit_message_text(query, text: str, **kwargs) -> None:
+    """edit_message_text часто падає (немає тексту / photo / not modified) —
+    тоді шлемо нове повідомлення, щоб UI не сипав ERROR у Better Stack."""
+    try:
+        await query.edit_message_text(text, **kwargs)
+        return
+    except BadRequest as exc:
+        logger.info("edit_message_text skipped (%s); sending new message", exc)
+    except TelegramError:
+        logger.exception("edit_message_text failed; sending new message")
+    chat = query.message.chat if query.message else None
+    if chat is None:
+        return
+    await query.message.get_bot().send_message(
+        chat_id=chat.id,
+        text=text,
+        message_thread_id=getattr(query.message, "message_thread_id", None),
+        **kwargs,
+    )
+
+
 async def show_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, user: access.AccessUser) -> None:
     config: Config = context.application.bot_data["config"]
     await update.effective_message.reply_text(
@@ -845,7 +867,8 @@ async def show_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 
 async def _edit_accounts_menu(query, chat_id: int, config: Config, text: str) -> None:
-    await query.edit_message_text(
+    await _safe_edit_message_text(
+        query,
         text,
         parse_mode="HTML",
         reply_markup=accounts_menu_keyboard(chat_id, config),
@@ -860,7 +883,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     user = await _get_active_user(chat_id, config)
     if user is None:
-        await query.edit_message_text("🔒 Немає доступу.")
+        await _safe_edit_message_text(query, "🔒 Немає доступу.")
         return
 
     data = query.data or ""
@@ -869,7 +892,8 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if data == "account:ebay:setup":
         problem = oauth_config_problem(config) or "Невідома помилка OAuth."
-        await query.edit_message_text(
+        await _safe_edit_message_text(
+            query,
             "⚠️ <b>eBay OAuth не налаштований</b>\n\n"
             f"{html.escape(problem)}\n\n"
             "Найчастіша причина HTTP 400 <code>invalid_request</code>: "
@@ -888,7 +912,8 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if data == "account:vinted:consent":
-        await query.edit_message_text(
+        await _safe_edit_message_text(
+            query,
             VINTED_CONSENT_TEXT,
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
@@ -935,7 +960,8 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         url = build_connect_url(chat_id, config)
-        await query.edit_message_text(
+        await _safe_edit_message_text(
+            query,
             "Згоду записано. Натисніть кнопку нижче — відкриється "
             "сторінка логіну Vinted (email/пароль). Посилання дійсне ~30 хв.\n\n"
             + ACCOUNTS_MENU_TEXT,
@@ -984,7 +1010,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if data == "account:vinted:check":
-        await query.edit_message_text("Перевіряю Vinted-сесію (браузер)…")
+        await _safe_edit_message_text(query, "Перевіряю Vinted-сесію (браузер)…")
         result = await vinted_actor.check_session(
             chat_id,
             config.accounts_encryption_key,
@@ -1539,6 +1565,15 @@ def build_application(config: Config) -> Application:
     application.add_handler(CallbackQueryHandler(watch_action_callback, pattern=r"^watch:"))
 
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+
+    async def _on_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        logger.exception(
+            "Telegram handler error (update=%s)",
+            getattr(update, "update_id", None),
+            exc_info=context.error,
+        )
+
+    application.add_error_handler(_on_telegram_error)
 
     return application
 
