@@ -1005,7 +1005,8 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             config,
             f"✅ Vinted ({html.escape(domain)}) збережено зашифровано. "
             "Видаліть <code>vinted_session.json</code> з диска сервера. "
-            "Покупок бот ще не робить.\n\n" + ACCOUNTS_MENU_TEXT,
+            "Кнопка «Придбати» готує checkout до Pay (ви клікаєте оплату на сайті).\n\n"
+            + ACCOUNTS_MENU_TEXT,
         )
         return
 
@@ -1195,18 +1196,43 @@ async def approve_extractor_command(update: Update, context: ContextTypes.DEFAUL
         await update.effective_message.reply_text("Format: /approve_extractor <id>")
         return
 
-    pending = vinted_extractors.approve_pending_extractor(context.args[0])
-    if pending is None:
+    pending_id = context.args[0]
+    pending = vinted_extractors.approve_pending_extractor(pending_id)
+    if pending is not None:
         await update.effective_message.reply_text(
-            "Pending extractor was not found or was already applied."
+            "Extractor updated\n"
+            f"Field: {pending.field}\n"
+            f"Old path: {pending.old_path or '-'}\n"
+            f"New path: {pending.new_path}"
+        )
+        return
+
+    import kleinanzeigen_extractors as ka_extractors
+
+    ka = ka_extractors.approve_pending_ka_extractor(pending_id)
+    if ka is not None:
+        await update.effective_message.reply_text(
+            "KA extractor updated\n"
+            f"Field: {ka.field}\n"
+            f"Old: {ka.old_selector or '-'}\n"
+            f"New: {ka.new_selector}"
+        )
+        return
+
+    import vinted_checkout_selectors as checkout_sel
+
+    co = checkout_sel.approve_pending(pending_id)
+    if co is not None:
+        await update.effective_message.reply_text(
+            "Vinted checkout selector updated\n"
+            f"Kind: {co.kind}\n"
+            f"Old: {co.old_selector or '-'}\n"
+            f"New: {co.new_selector}"
         )
         return
 
     await update.effective_message.reply_text(
-        "Extractor updated\n"
-        f"Field: {pending.field}\n"
-        f"Old path: {pending.old_path or '-'}\n"
-        f"New path: {pending.new_path}"
+        "Pending extractor/selector was not found or was already applied."
     )
 
 
@@ -1615,10 +1641,27 @@ def build_application(config: Config) -> Application:
     return application
 
 
+class _SuppressCancelledShutdown(logging.Filter):
+    """PTB логить CancelledError як CRITICAL при graceful stop — це шум, не інцидент."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "CancelledError" in msg and record.levelno >= logging.ERROR:
+            return False
+        if record.exc_info and record.exc_info[0] is not None:
+            if issubclass(record.exc_info[0], asyncio.CancelledError):
+                return False
+        return True
+
+
 async def run_bot() -> None:
     """Async entrypoint — сумісний з asyncio.gather в run.py (без run_polling())."""
     config = load_config()
     application = build_application(config)
+
+    # Better Stack / root: не піднімати CRITICAL від штатного CancelledError на stop.
+    for name in ("telegram.ext.Application", "telegram.ext", "telegram"):
+        logging.getLogger(name).addFilter(_SuppressCancelledShutdown())
 
     await application.initialize()
     await application.start()
@@ -1626,10 +1669,22 @@ async def run_bot() -> None:
     logger.info("Telegram bot polling started")
     try:
         await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        logger.info("Telegram bot task cancelled — shutting down")
     finally:
-        await application.updater.stop()
-        await application.stop()
-        await application.shutdown()
+        try:
+            if application.updater.running:
+                await application.updater.stop()
+        except asyncio.CancelledError:
+            pass
+        try:
+            await application.stop()
+        except asyncio.CancelledError:
+            logger.info("application.stop CancelledError (expected on shutdown)")
+        try:
+            await application.shutdown()
+        except asyncio.CancelledError:
+            pass
 
 
 def main() -> None:

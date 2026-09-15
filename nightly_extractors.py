@@ -140,8 +140,9 @@ async def run_vinted_transport_diagnostics(config: Config, parser: VintedParser)
             f"{probe.html_has_itembox_marker}, items={probe.html_item_count}\n"
             f"Needs human/agent rewrite: {'YES' if probe.needs_human else 'no'}\n"
             f"{probe.summary}\n\n"
-            "Note: FIELD_STRATEGIES AI (/approve_extractor) чинить лише JSON-шляхи "
-            "полів. Злам ендпоінта чи data-testid — окремо, через агента/ручний патч."
+            "Note: FIELD_STRATEGIES AI (/approve_extractor) чинить JSON-шляхи полів; "
+            "checkout Buy/Pay селектори — теж через /approve_extractor після fail prep. "
+            "Злам ендпоінта чи Datadome/bootstrap — proxy/агент, не auto-rewrite."
         )
         if not admin_chat_ids:
             logger.warning(

@@ -63,6 +63,7 @@ def test_kleinanzeigen_contact_not_buy():
 def test_keyboard_adds_action_row_without_removing_open(monkeypatch):
     monkeypatch.setenv("ENABLE_BUY_BUTTON", "1")
     monkeypatch.setenv("ENABLE_PURCHASE_CONFIRM", "1")
+    monkeypatch.setenv("VINTED_CHECKOUT_PREP", "0")
     item = _item(platform="vinted", url="https://www.vinted.de/items/1", item_id="1")
     kb = build_keyboard(item, intent_id=7, enable_buy_button=True)
     assert kb is not None
@@ -72,9 +73,23 @@ def test_keyboard_adds_action_row_without_removing_open(monkeypatch):
     assert kb.inline_keyboard[2][0].callback_data == "buy:ask:7"
 
 
+def test_vinted_checkout_prep_button(monkeypatch):
+    monkeypatch.setenv("ENABLE_BUY_BUTTON", "1")
+    monkeypatch.setenv("VINTED_CHECKOUT_PREP", "1")
+    monkeypatch.setenv("ENABLE_PURCHASE_CONFIRM", "0")
+    item = _item(platform="vinted", url="https://www.vinted.de/items/1", item_id="1")
+    kb = build_keyboard(item, intent_id=7, enable_buy_button=True)
+    assert kb is not None
+    assert len(kb.inline_keyboard) == 2
+    assert kb.inline_keyboard[0][0].text == "Open item"
+    assert kb.inline_keyboard[1][0].callback_data == "buy:prep:7"
+    assert "Придбати" in kb.inline_keyboard[1][0].text
+
+
 def test_purchase_confirm_off_hides_buy_confirm(monkeypatch):
     monkeypatch.setenv("ENABLE_BUY_BUTTON", "1")
     monkeypatch.setenv("ENABLE_PURCHASE_CONFIRM", "0")
+    monkeypatch.setenv("VINTED_CHECKOUT_PREP", "0")
     item = _item(platform="vinted", url="https://www.vinted.de/items/1", item_id="1")
     kb = build_keyboard(item, intent_id=7, enable_buy_button=True)
     assert kb is not None

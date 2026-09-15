@@ -134,6 +134,10 @@ def mark_cancelled(intent_id: int, db_path: str = DEFAULT_DB_PATH) -> PurchaseIn
     return _set(intent_id, status=STATUS_CANCELLED, db_path=db_path)
 
 
+def mark_failed(intent_id: int, db_path: str = DEFAULT_DB_PATH) -> PurchaseIntent | None:
+    return _set(intent_id, status=STATUS_FAILED, db_path=db_path)
+
+
 def delete_for_chat(chat_id: int, db_path: str = DEFAULT_DB_PATH) -> int:
     init_db(db_path)
     with sqlite3.connect(db_path) as conn:

@@ -51,3 +51,18 @@ def test_classify_broken_needs_human():
     )
     assert mode == "broken"
     assert needs is True
+
+
+def test_classify_bootstrap_blocked():
+    mode, needs, summary = classify_vinted_transport(
+        api_json_ok=False,
+        api_item_count=0,
+        html_status=0,
+        html_has_itembox_marker=False,
+        html_item_count=0,
+        domain="fr",
+        bootstrap_ok=False,
+    )
+    assert mode == "blocked"
+    assert needs is True
+    assert "proxy" in summary.lower() or "Datadome" in summary

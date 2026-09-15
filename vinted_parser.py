@@ -53,12 +53,21 @@ def classify_vinted_transport(
     html_has_itembox_marker: bool,
     html_item_count: int,
     domain: str = "de",
+    bootstrap_ok: bool = True,
 ) -> tuple[str, bool, str]:
     """Чиста класифікація для тестів і нічного алерта.
 
     Автоперепис ендпоінта/парсера тут НЕ робимо — лише сигнал адміну.
     JSON-path drift лишається на нічному diagnose_field + /approve_extractor.
     """
+    if not bootstrap_ok:
+        return (
+            "blocked",
+            True,
+            f"Vinted {domain}: session bootstrap failed (Datadome/cooldown/IP). "
+            "Постав VINTED_HTTP_PROXY (residential) або перевір curl_cffi/IP; "
+            "FIELD_STRATEGIES (/approve_extractor) і checkout-селектори тут не допоможуть.",
+        )
     if api_json_ok and api_item_count > 0:
         return (
             "api",
@@ -1159,6 +1168,7 @@ class VintedParser(Parser):
                 html_has_itembox_marker=False,
                 html_item_count=0,
                 domain=domain,
+                bootstrap_ok=False,
             )
             return VintedTransportProbe(
                 domain=domain,
@@ -1170,7 +1180,7 @@ class VintedParser(Parser):
                 html_item_count=0,
                 mode=mode,
                 needs_human=needs_human,
-                summary="Vinted bootstrap failed (cooldown/Datadome). " + summary,
+                summary=summary,
             )
 
         session = self._get_session(domain)

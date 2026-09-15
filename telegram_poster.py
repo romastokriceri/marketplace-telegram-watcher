@@ -76,6 +76,16 @@ def purchase_confirm_enabled() -> bool:
     }
 
 
+def vinted_checkout_prep_enabled() -> bool:
+    """Vinted: кнопка «Придбати» → Playwright до екрана Pay (людина клікає Pay)."""
+    return os.getenv("VINTED_CHECKOUT_PREP", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 async def _lock_for_chat(chat_id: str) -> asyncio.Lock:
     lock = _chat_locks.get(chat_id)
     if lock is not None:
@@ -275,6 +285,7 @@ def build_keyboard(
     enable_buy_button: bool | None = None,
 ) -> InlineKeyboardMarkup | None:
     rows: list[list[InlineKeyboardButton]] = []
+    platform = (item.platform or "").lower()
 
     if _is_valid_item_url(item.url):
         rows.append([InlineKeyboardButton(text="Open item", url=item.url)])
@@ -286,19 +297,38 @@ def build_keyboard(
             item.url,
         )
 
-    action = build_action_button(item, enabled=enable_buy_button)
-    if action is not None:
-        rows.append([action])
-
-    if intent_id is not None and purchase_confirm_enabled():
+    # Vinted checkout-prep: callback замість прямого URL на лот —
+    # бот доводить сесію до кнопки Pay, людина лише клікає на сайті.
+    if (
+        platform == "vinted"
+        and vinted_checkout_prep_enabled()
+        and intent_id is not None
+        and buy_buttons_enabled(enable_buy_button)
+    ):
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="Buy (confirm)",
-                    callback_data=f"buy:ask:{intent_id}",
+                    text="🛒 Придбати",
+                    callback_data=f"buy:prep:{intent_id}",
                 )
             ]
         )
+    else:
+        action = build_action_button(item, enabled=enable_buy_button)
+        if action is not None:
+            rows.append([action])
+
+    if intent_id is not None and purchase_confirm_enabled():
+        # Для Vinted з checkout-prep окремий confirm не потрібен (prep = дія).
+        if not (platform == "vinted" and vinted_checkout_prep_enabled()):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="Buy (confirm)",
+                        callback_data=f"buy:ask:{intent_id}",
+                    )
+                ]
+            )
 
     if not rows:
         return None
@@ -366,7 +396,14 @@ async def post_item(
         return False
 
     intent_id: int | None = None
-    if purchase_intents_db_path and purchase_confirm_enabled():
+    need_intent = purchase_intents_db_path and (
+        purchase_confirm_enabled()
+        or (
+            (item.platform or "").lower() == "vinted"
+            and vinted_checkout_prep_enabled()
+        )
+    )
+    if need_intent:
         try:
             import purchase_intents
 
