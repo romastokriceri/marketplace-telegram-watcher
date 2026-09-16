@@ -10,6 +10,10 @@ set "PATH=%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem;%PATH%"
 set "CF_DIR=%USERPROFILE%\.cloudflared"
 set "BIN_DIR=%CD%\tools\cloudflared"
 set "BIN=%BIN_DIR%\cloudflared.exe"
+if not exist "%BIN%" if exist "C:\apps\tools\cloudflared\cloudflared.exe" (
+    set "BIN=C:\apps\tools\cloudflared\cloudflared.exe"
+    set "BIN_DIR=C:\apps\tools\cloudflared"
+)
 set "HOSTNAME=oauth.z4r91.pp.ua"
 set "ORIGIN=http://127.0.0.1:8443"
 set "TUNNEL_NAME=oauth-watcher"
@@ -58,11 +62,15 @@ echo.
 echo [3/6] cloudflared tunnel login — Authorize in the Incognito window.
 echo       Domain: z4r91.pp.ua
 echo       After success in browser, return here.
-"%BIN%" tunnel login
-if errorlevel 1 (
-    echo [ERROR] tunnel login failed
-    pause
-    exit /b 1
+if exist "%CF_DIR%\cert.pem" (
+    echo       cert.pem already exists — skip login ^(OK^).
+) else (
+    "%BIN%" tunnel login
+    if errorlevel 1 (
+        echo [ERROR] tunnel login failed
+        pause
+        exit /b 1
+    )
 )
 echo Login OK. Press any key to create tunnel + DNS...
 pause >nul

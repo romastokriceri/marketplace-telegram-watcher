@@ -39,6 +39,8 @@ TUNNEL_NAME = os.getenv("CF_TUNNEL_NAME", "oauth-watcher")
 CF_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".cloudflared"
 BIN_CANDIDATES = [
     ROOT / "tools" / "cloudflared" / "cloudflared.exe",
+    Path(r"C:\apps\tools\cloudflared\cloudflared.exe"),
+    Path(r"C:\apps\VintedParsWinDoc\tools\cloudflared\cloudflared.exe"),
     Path(os.environ.get("LOCALAPPDATA", "")) / "cloudflared" / "cloudflared.exe",
     Path(r"C:\cloudflared\cloudflared.exe"),
 ]
