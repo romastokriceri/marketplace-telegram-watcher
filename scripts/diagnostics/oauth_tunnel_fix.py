@@ -115,8 +115,26 @@ def start_detached(title: str, args: list[str], cwd: Path | None = None) -> None
     subprocess.Popen(full, cwd=str(cwd or ROOT))
 
 
+def check_local_origin(timeout: float = 5.0) -> tuple[bool, str]:
+    url = f"http://127.0.0.1:{PORT}/"
+    try:
+        req = urllib.request.Request(url, method="GET", headers={"User-Agent": "oauth-fix-local"})
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = resp.status
+            ms = int((time.monotonic() - t0) * 1000)
+            return True, f"HTTP {code} за {ms}ms"
+    except urllib.error.HTTPError as exc:
+        # FastAPI RedirectResponse інколи як HTTPError
+        if 300 <= exc.code < 400:
+            return True, f"HTTP {exc.code} redirect"
+        return False, f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
 def check_public(timeout: float = 45.0) -> tuple[str, str]:
-    """Повертає (status, detail): ok | error1033 | timeout | fail | http_N."""
+    """Повертає (status, detail): ok | error1033 | error524 | timeout | fail."""
     url = BASE_URL + "/"
     try:
         req = urllib.request.Request(
@@ -128,6 +146,8 @@ def check_public(timeout: float = 45.0) -> tuple[str, str]:
             code = resp.status
             if 200 <= code < 400:
                 return "ok", f"HTTP {code}"
+            if code == 524:
+                return "error524", "HTTP 524 origin timeout"
             return "fail", f"HTTP {code}"
     except TimeoutError as exc:
         return "timeout", str(exc)
@@ -142,9 +162,11 @@ def check_public(timeout: float = 45.0) -> tuple[str, str]:
     except urllib.error.HTTPError as exc:
         body = ""
         try:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
+            body = exc.read().decode("utf-8", errors="replace")[:800]
         except Exception:
             pass
+        if exc.code == 524 or "524" in body:
+            return "error524", "HTTP 524 A Timeout Occurred (origin не відповів)"
         if exc.code == 1033 or "1033" in body or "Cloudflare Tunnel error" in body:
             return "error1033", f"HTTP {exc.code} Tunnel error"
         if 300 <= exc.code < 400:
@@ -153,6 +175,8 @@ def check_public(timeout: float = 45.0) -> tuple[str, str]:
     except Exception as exc:
         msg = str(exc)
         low = msg.lower()
+        if "524" in msg:
+            return "error524", msg
         if "timed out" in low or "timeout" in low:
             return "timeout", msg
         if "1033" in msg:
@@ -207,23 +231,45 @@ def start_tunnel(bin_path: Path) -> bool:
     return cloudflared_running()
 
 
-def ensure_oauth_server(py: Path) -> bool:
+def ensure_oauth_server(py: Path, *, force_restart: bool = False) -> bool:
     print("\n=== oauth_server (localhost) ===")
-    if tcp_ok("127.0.0.1", PORT):
-        _ok(f"порт {PORT} слухає")
-        return True
-    _fail(f"порт {PORT} закритий — стартую oauth_server.py")
+    if force_restart:
+        _warn("рестарт oauth_server")
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "python.exe", "/FI", "WINDOWTITLE eq oauth_server*"],
+                check=False,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+        # м’якше: просто стартуємо новий на порт — якщо зайнятий, юзер закриє старе вікно
+        time.sleep(1)
+
+    if tcp_ok("127.0.0.1", PORT) and not force_restart:
+        ok, detail = check_local_origin()
+        if ok:
+            _ok(f"порт {PORT} слухає · {detail}")
+            return True
+        _fail(f"порт відкритий, але HTTP поганий: {detail}")
+        _info("Закрий старе вікно oauth_server і дай скрипту підняти нове.")
+
+    _fail(f"порт {PORT} — стартую oauth_server.py")
     oauth = ROOT / "oauth_server.py"
     if not oauth.is_file():
         _fail(f"немає {oauth}")
         return False
     start_detached("oauth_server", [str(py), str(oauth)], cwd=ROOT)
-    for _ in range(15):
+    for _ in range(20):
         time.sleep(1)
-        if tcp_ok("127.0.0.1", PORT):
-            _ok(f"oauth_server піднявся на :{PORT}")
+        if not tcp_ok("127.0.0.1", PORT):
+            continue
+        ok, detail = check_local_origin()
+        if ok:
+            _ok(f"oauth_server піднявся · {detail}")
             return True
-    _fail("oauth_server не відкрив порт за 15с — глянь вікно oauth_server")
+    _fail("oauth_server не відповідає HTTP за 20с — глянь вікно oauth_server")
     return False
 
 
@@ -288,26 +334,34 @@ def main() -> int:
         print("\nГотово. Реєстрація eBay / Vinted Connect знову через цей URL.")
         return 0 if oauth_ok and tunnel_ok else 1
 
-    if status in {"timeout", "error1033", "fail"}:
+    if status in {"timeout", "error1033", "error524", "fail"}:
         _fail(f"{BASE_URL}/ → {detail}")
-        if status == "timeout":
-            _info("Типово: QUIC flaky на UA. Рестарт тунелю з http2…")
-        tunnel_ok = ensure_cloudflared(bin_path, force_restart=True)
-        _warn("чекаю 10с на Registered tunnel connection…")
+        if status == "error524":
+            _info("524 = тунель є, але origin :8443 не відповів вчасно.")
+            _info("Рестарт oauth_server (без редіректу на t.me)…")
+            oauth_ok = ensure_oauth_server(py, force_restart=True)
+        if status in {"timeout", "error1033"}:
+            _info("Рестарт тунелю з http2…")
+            tunnel_ok = ensure_cloudflared(bin_path, force_restart=True)
+        elif status == "error524":
+            # часто досить оновити origin; тунель лишаємо, або легкий рестарт
+            tunnel_ok = ensure_cloudflared(bin_path, force_restart=True)
+        _warn("чекаю 10с…")
         time.sleep(10)
         status2, detail2 = check_public()
         if status2 == "ok":
             _ok(f"після рестарту OK → {detail2}")
             return 0 if oauth_ok and tunnel_ok else 1
         _fail(f"досі погано: {detail2}")
-        _info("У вікні cloudflared мають бути рядки Registered tunnel connection.")
-        _info("Потім з ПК: curl.exe -s -o NUL -w \"%{http_code}\" " + BASE_URL + "/")
-        _info("DNS: CNAME oauth → 8aa6102a-8a3d-4b5f-8941-5f6074a78816.cfargotunnel.com Proxied")
-        if not oauth_ok:
-            _info("Спочатку полагодь локальний oauth_server.")
+        ok_local, local_detail = check_local_origin()
+        if ok_local:
+            _ok(f"локально origin OK: {local_detail}")
+            _info("Тоді проблема CF↔tunnel. У вікні cloudflared — Registered…?")
+        else:
+            _fail(f"локально origin: {local_detail}")
+            _info("Закрий ВСІ старі python oauth_server, запусти run.bat / oauth знову.")
+        _info("Потім: curl.exe -s -o NUL -w \"%{http_code}\" " + BASE_URL + "/")
         return 2
-
-    return 1
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Form, Query
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from telegram import Bot
 from telegram.error import TelegramError
 
@@ -261,8 +261,14 @@ async def vinted_connect_status(token: str = Query(...)) -> JSONResponse:
 
 
 @app.get("/")
-async def root() -> RedirectResponse:
-    return RedirectResponse("https://t.me/", status_code=302)
+async def root() -> HTMLResponse:
+    # Не редіректити на зовнішній t.me: cloudflared/CF інколи йдуть за 302
+    # і ловлять 524, якщо зовнішній хост з UA повільний.
+    return _page(
+        "OAuth OK",
+        "<h1>OAuth server OK</h1>"
+        "<p>eBay: <code>/ebay/callback</code> · Vinted: <code>/vinted/connect</code></p>",
+    )
 
 
 def main() -> None:
