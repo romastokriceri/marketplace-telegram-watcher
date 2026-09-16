@@ -91,10 +91,16 @@ def save_proxy_list_text(text: str, path: Path | None = None) -> int:
             seen.add(url)
             urls.append(url)
     logger.info("Saved %d proxies to %s", len(urls), path)
-    try:
-        get_pool().reload()
-    except Exception:
-        pass
+    # Не викликати get_pool() тут: під час VintedProxyPool.__init__
+    # (ensure_fresh → download → save) get_pool тримає _POOL_LOCK → дедлок,
+    # і run.py зависає одразу після "Saved N proxies".
+    # __init__ сам зробить self.reload(); для вже живого пулу — reload напряму.
+    pool = _POOL
+    if pool is not None:
+        try:
+            pool.reload()
+        except Exception:
+            logger.exception("Proxy pool reload after save failed")
     return len(urls)
 
 

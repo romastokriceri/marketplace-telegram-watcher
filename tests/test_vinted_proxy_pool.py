@@ -55,3 +55,48 @@ def test_ensure_fresh_downloads(tmp_path, monkeypatch):
     n = ensure_fresh_proxy_list(force=True)
     assert n == 2
     assert path.is_file()
+
+
+def test_get_pool_init_download_no_deadlock(tmp_path, monkeypatch):
+    """Регресія: save→get_pool під час __init__ раніше вішав увесь run.py."""
+    import threading
+
+    import vinted_proxy_pool as vpp
+
+    path = tmp_path / "proxies.txt"
+    monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
+    monkeypatch.setenv("VINTED_PROXY_LIST_URL", "https://example.test/list")
+    monkeypatch.delenv("VINTED_HTTP_PROXY", raising=False)
+    monkeypatch.setattr(vpp, "_POOL", None)
+
+    def fake_urlopen(req, timeout=60):
+        class Resp:
+            def read(self):
+                return b"1.2.3.4:1000:a:b\n"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return Resp()
+
+    monkeypatch.setattr(vpp.urllib.request, "urlopen", fake_urlopen)
+
+    result: list = []
+    err: list = []
+
+    def run() -> None:
+        try:
+            pool = vpp.get_pool()
+            result.append(pool.status()["total"])
+        except Exception as exc:  # pragma: no cover
+            err.append(exc)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "get_pool() deadlocked during initial download"
+    assert err == []
+    assert result == [1]
