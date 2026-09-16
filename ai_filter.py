@@ -463,12 +463,40 @@ class AiFilter:
             self._rotation_start = (self.models.index(model) + 1) % len(self.models)
 
             try:
-                answer = data["choices"][0]["message"]["content"].strip().lower()
+                raw_content = data["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError):
                 logger.warning(
                     "AI filter: %s unexpected response shape %r; trying next model",
                     model,
                     data,
+                )
+                continue
+
+            # Деякі :free vision-моделі інколи вертають content=null
+            # (порожня відповідь / tool-only) — не валимо is_relevant.
+            if raw_content is None:
+                logger.warning(
+                    "AI filter: %s empty content (null); trying next model",
+                    model,
+                )
+                continue
+            if not isinstance(raw_content, str):
+                # інколи list parts — беремо текстовий шматок
+                if isinstance(raw_content, list):
+                    parts = []
+                    for part in raw_content:
+                        if isinstance(part, str):
+                            parts.append(part)
+                        elif isinstance(part, dict) and part.get("type") == "text":
+                            parts.append(str(part.get("text") or ""))
+                    raw_content = " ".join(parts)
+                else:
+                    raw_content = str(raw_content)
+            answer = raw_content.strip().lower()
+            if not answer:
+                logger.warning(
+                    "AI filter: %s blank content; trying next model",
+                    model,
                 )
                 continue
 
