@@ -1462,6 +1462,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     posted = summary["items_posted"]
     ai_filtered = summary["items_ai_filtered"]
     snipes = summary["snipe_outcomes"]
+    auctions = summary.get("ebay_auctions_posted", 0)
 
     dedupe_path = config.dedupe_db_path
     today = total = None
@@ -1483,6 +1484,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "<b>За 24 год</b>",
         f"Знайдено: eBay {found.get('ebay', 0)} · Vinted {found.get('vinted', 0)} · KA {found.get('kleinanzeigen', 0)}",
         f"Опубліковано: eBay {posted.get('ebay', 0)} · Vinted {posted.get('vinted', 0)} · KA {posted.get('kleinanzeigen', 0)}",
+        f"з них eBay аукціони: {auctions}",
         f"AI відсіяло: eBay {ai_filtered.get('ebay', 0)} · Vinted {ai_filtered.get('vinted', 0)} · KA {ai_filtered.get('kleinanzeigen', 0)}",
         f"Снайпи: fired {snipes.get('fired', 0)} · failed {snipes.get('failed', 0)} · cancelled {snipes.get('cancelled', 0)}",
     ]

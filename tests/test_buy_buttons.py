@@ -44,7 +44,10 @@ def test_ebay_buy_url_xo_for_fixed_price_de():
 def test_ebay_buy_url_hidden_for_auction():
     item = _item(listing_type="AUCTION")
     assert build_ebay_buy_url(item) is None
-    assert build_action_button(item, enabled=True) is None
+    btn = build_action_button(item, enabled=True)
+    assert btn is not None
+    assert "ставку" in btn.text.lower() or "Ставка" in btn.text or "🔨" in btn.text
+    assert btn.url == item.url
 
 
 def test_kleinanzeigen_contact_not_buy():
@@ -103,3 +106,23 @@ def test_enable_buy_button_false_skips_action():
     assert kb is not None
     assert len(kb.inline_keyboard) == 1
     assert kb.inline_keyboard[0][0].text == "Open item"
+
+
+def test_ebay_auction_keyboard_and_caption(monkeypatch):
+    monkeypatch.setenv("ENABLE_BUY_BUTTON", "1")
+    monkeypatch.setenv("VINTED_CHECKOUT_PREP", "0")
+    item = _item(
+        listing_type="AUCTION",
+        url="https://www.ebay.de/itm/123456789012",
+    )
+    from telegram_poster import build_caption
+
+    caption = build_caption(item)
+    assert "AUCTION" in caption
+    assert "/snipe" in caption
+    kb = build_keyboard(item, enable_buy_button=True)
+    assert kb is not None
+    texts = [btn.text for row in kb.inline_keyboard for btn in row]
+    assert "Open auction" in texts
+    assert "🔨 Зробити ставку" in texts
+    assert all("Придбати" not in t for t in texts)

@@ -113,16 +113,30 @@ def record_item_found(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> No
     record_event(EVENT_ITEM_FOUND, platform=platform, db_path=db_path)
 
 
-async def record_item_found_async(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
+async def record_item_found_async(
+    platform: str, db_path: str = DEFAULT_STATS_DB_PATH
+) -> None:
     await record_event_async(EVENT_ITEM_FOUND, platform=platform, db_path=db_path)
 
 
-def record_item_posted(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
-    record_event(EVENT_ITEM_POSTED, platform=platform, db_path=db_path)
+def record_item_posted(
+    platform: str,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+    *,
+    detail: str = "",
+) -> None:
+    record_event(EVENT_ITEM_POSTED, platform=platform, detail=detail, db_path=db_path)
 
 
-async def record_item_posted_async(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
-    await record_event_async(EVENT_ITEM_POSTED, platform=platform, db_path=db_path)
+async def record_item_posted_async(
+    platform: str,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+    *,
+    detail: str = "",
+) -> None:
+    await record_event_async(
+        EVENT_ITEM_POSTED, platform=platform, detail=detail, db_path=db_path
+    )
 
 
 def record_item_ai_filtered(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
@@ -167,19 +181,33 @@ def counts_per_platform(
     event_type: str,
     since_hours: float = 24.0,
     db_path: str = DEFAULT_STATS_DB_PATH,
+    *,
+    detail: str | None = None,
 ) -> dict[str, int]:
-    """Скільки подій event_type за останні since_hours, згруповано по platform."""
+    """Скільки подій event_type за останні since_hours, згруповано по platform.
+
+    detail=None — усі; detail="AUCTION" — лише з таким detail.
+    """
     init_stats_db(db_path)
-    with sqlite3.connect(db_path) as conn:
-        rows = conn.execute(
-            """
+    if detail is None:
+        sql = """
             SELECT platform, COUNT(*)
             FROM events
             WHERE event_type = ? AND datetime(created_at) >= datetime(?)
             GROUP BY platform
-            """,
-            (event_type, _since_str(since_hours)),
-        ).fetchall()
+            """
+        params: tuple = (event_type, _since_str(since_hours))
+    else:
+        sql = """
+            SELECT platform, COUNT(*)
+            FROM events
+            WHERE event_type = ? AND detail = ?
+              AND datetime(created_at) >= datetime(?)
+            GROUP BY platform
+            """
+        params = (event_type, detail, _since_str(since_hours))
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
     return {platform: int(count) for platform, count in rows}
 
 
@@ -237,6 +265,7 @@ def daily_summary(
       "items_found":         {...за since_hours...},
       "items_posted":        {...},
       "items_ai_filtered":   {...},
+      "ebay_auctions_posted": N,  # detail=AUCTION у item_posted
       "snipe_outcomes":      {"fired": N, "failed": N, "cancelled": N},
       "errors":              {source: N, ...},
     }
@@ -247,6 +276,9 @@ def daily_summary(
     found = counts_per_platform(EVENT_ITEM_FOUND, since_hours, db_path)
     posted = counts_per_platform(EVENT_ITEM_POSTED, since_hours, db_path)
     ai_filtered = counts_per_platform(EVENT_ITEM_AI_FILTERED, since_hours, db_path)
+    auctions = counts_per_platform(
+        EVENT_ITEM_POSTED, since_hours, db_path, detail="AUCTION"
+    )
 
     def _fill(d: dict[str, int]) -> dict[str, int]:
         return {p: d.get(p, 0) for p in platforms}
@@ -256,6 +288,7 @@ def daily_summary(
         "items_found": _fill(found),
         "items_posted": _fill(posted),
         "items_ai_filtered": _fill(ai_filtered),
+        "ebay_auctions_posted": int(auctions.get("ebay", 0)),
         "snipe_outcomes": snipe_outcome_counts(since_hours, db_path),
         "errors": error_counts(since_hours, db_path),
     }

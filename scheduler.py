@@ -385,6 +385,9 @@ class Scheduler:
                             )
                             await self.dedupe.mark_posted(item)
                             continue
+                    await stats.record_item_found_async(
+                        item.platform, self.config.stats_db_path
+                    )
                     if fetch_detail is not None:
                         try:
                             item = await fetch_detail(item)
@@ -406,6 +409,17 @@ class Scheduler:
                         continue
                     posted = await self._post_to_group_owners(item, group)
                     if posted:
+                        detail = ""
+                        if (
+                            item.platform == "ebay"
+                            and getattr(item, "listing_type", "") == "AUCTION"
+                        ):
+                            detail = "AUCTION"
+                        await stats.record_item_posted_async(
+                            item.platform,
+                            self.config.stats_db_path,
+                            detail=detail,
+                        )
                         await self.dedupe.mark_posted(item)
         except Exception as exc:
             # Мережеві збої (httpx ConnectTimeout тощо) — не повний CRITICAL traceback

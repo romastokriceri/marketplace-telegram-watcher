@@ -162,13 +162,27 @@ def build_caption(item: Item, tag: str | None = None) -> str:
     lines = []
     if tag == "AI_FILTER_REJECTED":
         lines.append("AI FILTER: NOT PASSED")
-    lines.extend(
-        [
-            f"New {item.platform.upper()} item",
-            item.title,
-            f"Price: {price}",
-        ]
-    )
+
+    listing = (getattr(item, "listing_type", None) or "FIXED_PRICE").upper()
+    is_auction = (item.platform or "").lower() == "ebay" and listing == "AUCTION"
+
+    if is_auction:
+        lines.extend(
+            [
+                "🔨 eBay AUCTION",
+                item.title,
+                f"Current bid / price: {price}",
+                f"Снайп: /snipe {item.item_id} <макс_ставка>",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"New {item.platform.upper()} item",
+                item.title,
+                f"Price: {price}",
+            ]
+        )
     if tag:
         lines.append(f"Tag: {tag}")
     if not _is_valid_item_url(item.url):
@@ -249,10 +263,23 @@ def build_kleinanzeigen_contact_url(item: Item) -> str | None:
     return None
 
 
+def build_ebay_auction_url(item: Item) -> str | None:
+    """Лінк на сторінку аукціону (ставка / перегляд), не xo Buy Now."""
+    if item.platform != "ebay":
+        return None
+    if (item.listing_type or "").upper() != "AUCTION":
+        return None
+    if _is_valid_item_url(item.url):
+        return item.url
+    if item.item_id:
+        return f"https://www.ebay.de/itm/{item.item_id}"
+    return None
+
+
 def build_action_button(
     item: Item, *, enabled: bool | None = None
 ) -> InlineKeyboardButton | None:
-    """Per-platform fastest action URL button (Buy Now / contact seller)."""
+    """Per-platform fastest action URL button (Buy Now / Bid / contact)."""
     if not buy_buttons_enabled(enabled):
         return None
 
@@ -264,6 +291,11 @@ def build_action_button(
         return None
 
     if platform == "ebay":
+        if (item.listing_type or "FIXED_PRICE").upper() == "AUCTION":
+            url = build_ebay_auction_url(item)
+            if url:
+                return InlineKeyboardButton(text="🔨 Зробити ставку", url=url)
+            return None
         url = build_ebay_buy_url(item)
         if url:
             return InlineKeyboardButton(text="🛒 Придбати зараз", url=url)
@@ -286,9 +318,14 @@ def build_keyboard(
 ) -> InlineKeyboardMarkup | None:
     rows: list[list[InlineKeyboardButton]] = []
     platform = (item.platform or "").lower()
+    is_auction = (
+        platform == "ebay"
+        and (item.listing_type or "FIXED_PRICE").upper() == "AUCTION"
+    )
 
     if _is_valid_item_url(item.url):
-        rows.append([InlineKeyboardButton(text="Open item", url=item.url)])
+        open_label = "Open auction" if is_auction else "Open item"
+        rows.append([InlineKeyboardButton(text=open_label, url=item.url)])
     else:
         logger.warning(
             "Skipping Open-item button for %s:%s — invalid/home-page url: %r",
@@ -297,8 +334,7 @@ def build_keyboard(
             item.url,
         )
 
-    # Vinted checkout-prep: callback замість прямого URL на лот —
-    # бот доводить сесію до кнопки Pay, людина лише клікає на сайті.
+    # Vinted checkout-prep: callback замість прямого URL на лот
     if (
         platform == "vinted"
         and vinted_checkout_prep_enabled()
@@ -319,16 +355,16 @@ def build_keyboard(
             rows.append([action])
 
     if intent_id is not None and purchase_confirm_enabled():
-        # Для Vinted з checkout-prep окремий confirm не потрібен (prep = дія).
         if not (platform == "vinted" and vinted_checkout_prep_enabled()):
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="Buy (confirm)",
-                        callback_data=f"buy:ask:{intent_id}",
-                    )
-                ]
-            )
+            if not is_auction:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text="Buy (confirm)",
+                            callback_data=f"buy:ask:{intent_id}",
+                        )
+                    ]
+                )
 
     if not rows:
         return None

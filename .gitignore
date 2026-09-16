@@ -13,6 +13,7 @@ __pycache__/
 
 # Environment secrets
 .env
+scripts/mac_proxy.env
 vinted_cookies.txt
 vinted_session.json
 *.cookies

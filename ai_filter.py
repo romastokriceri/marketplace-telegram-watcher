@@ -33,6 +33,10 @@ BANNED_KEYWORDS: dict[str, tuple[str, ...]] = {
         "stuffed animal",
         "peluche",
         "peluches",
+        # м'яка іграшка навіть під брендом ("My little pony teddy")
+        "teddy",
+        "soft toy",
+        "knuffel",
     ),
     "одяг": (
         "t-shirt",
@@ -47,6 +51,93 @@ BANNED_KEYWORDS: dict[str, tuple[str, ...]] = {
         "pyjama",
         "romper",
         "onesie",
+        # сукні/спідниці людини ("My little pony dress", "babydoll dress");
+        # вбрання ляльки в описах іде як "Clothes/Outfit", не "dress"
+        "dress",
+        "robe",
+        "skirt",
+        "jupe",
+    ),
+    # Взуття людини під брендом іграшки. "shoes" свідомо НЕ тут —
+    # воно легітимне у "Doll ... Clothes Shoes Accessories".
+    "взуття": (
+        "trainers",
+        "sneakers",
+        "sandals",
+        "sandalen",
+        "boots",
+        "botte",
+        "bottes",
+        "slippers",
+        "chaussures",
+        "schuhe",
+        "wedge",
+        "high-top",
+        "footwear",
+        "stiefel",
+        "baskets",
+    ),
+    # Сумки/рюкзаки/гаманці — аксесуар, не іграшка, навіть з брендом.
+    "сумки": (
+        "handbag",
+        "sac à main",
+        "sac a main",
+        "borsa",
+        "backpack",
+        "rucksack",
+        "tote bag",
+        "shoulder bag",
+        "purse",
+        "wallet",
+        "geldbörse",
+    ),
+    # Дозволена ЛИШЕ Switch; решта консолей/ігор Nintendo — бан.
+    "нінтендо_не_switch": (
+        "wii",
+        "gamecube",
+        "game cube",
+        "nes game",
+        "super nintendo",
+        "snes",
+        "game boy",
+        "gameboy",
+        "nintendo ds",
+        "nintendo 3ds",
+        "game & watch",
+        "game and watch",
+        "n64",
+        "nintendo 64",
+    ),
+    # Ляльки поза дозволеним списком (Bratz / Monster High / MLP / LPS).
+    # Ляльки поза дозволеним списком. Ever After High свідомо НЕ тут —
+    # власник приймає її нарівні з Monster High (той самий Mattel,
+    # часто продаються одним лотом).
+    "чужі_бренди_ляльок": (
+        "rainbow high",
+        "barbie",
+        "reborn",
+        "l.o.l. surprise",
+        "lol surprise",
+        "amiibo",
+    ),
+    # Промо-міні-поні з фастфуду — не колекційні фігурки, які нас цікавлять.
+    "промо_фастфуд": (
+        "happy meal",
+        "mcdonald's",
+        "mcdonalds",
+        "burger king toy",
+        "kinder surprise",
+    ),
+    # Порожня упаковка без самої фігурки.
+    "порожня_упаковка": (
+        "empty box",
+        "box only",
+        "empty blister",
+        "blister only",
+        "leere schachtel",
+        "nur verpackung",
+        "boîte vide",
+        "boite vide",
     ),
     "книги_медіа": (
         "paperback",
@@ -74,6 +165,14 @@ BANNED_KEYWORDS: dict[str, tuple[str, ...]] = {
         "bunk bed",
         "nursery set",
         "miniature furniture",
+        # транспорт / плейсети / шафки — бан навіть під дозволеним брендом
+        "playset",
+        "play set",
+        "scooter",
+        "camper",
+        "locker",
+        "spielset",
+        "wardrobe",
     ),
     # Постери / карти / принти — без голого "card"/"print".
     "мерч_друк": (
@@ -94,6 +193,11 @@ BANNED_KEYWORDS: dict[str, tuple[str, ...]] = {
         "collectible card",
         "collector card",
         "carte collector",
+        # "postcard" свідомо НЕ тут — частина назви серії LPS "Postcard Pets"
+        "carte rare",
+        "kayou",
+        "booster pack",
+        "card pack",
         "sticker album",
         "stickeralbum",
     ),
@@ -112,11 +216,32 @@ _BANNED_PATTERNS: dict[str, re.Pattern] = {
 }
 
 
+# Категорії, які НЕ застосовуються, якщо в назві є ознака, що це річ для
+# САМОЇ ляльки: одяг і взуття лялькового розміру власник приймає навіть
+# окремо, без ляльки. Без цього винятку "Monster High doll boots" чи
+# "vêtements de poupée Bratz" хибно падали б у бан по слову boots/robe.
+_DOLL_SCOPED_CATEGORIES = ("одяг", "взуття")
+
+_DOLL_CONTEXT = _compile_keyword_pattern(
+    (
+        "doll", "dolls", "doll's", "puppen", "puppe", "poupée", "poupee",
+        "barbie size", "monster high", "bratz", "ever after high",
+        "littlest pet shop", "my little pony", "mlp",
+    )
+)
+
+
 def _banned_category(title: str) -> str | None:
     """Категорія безумовного бану за назвою, інакше None."""
+    doll_context = bool(_DOLL_CONTEXT.search(title))
     for category, pattern in _BANNED_PATTERNS.items():
-        if pattern.search(title):
-            return category
+        if not pattern.search(title):
+            continue
+        if category in _DOLL_SCOPED_CATEGORIES and doll_context:
+            # Ймовірно вбрання/взуття самої ляльки — віддаємо на AI,
+            # який бачить фото і відрізнить лялькове від людського.
+            continue
+        return category
     return None
 
 
@@ -148,19 +273,43 @@ SYSTEM_PROMPT = (
     "принти на футболках і постерах без іграшки, меблі та будиночки для "
     "ляльок. Приклад: книга чи футболка з написом 'My Little Pony' — "
     "'ні'; сама пластикова іграшка — 'так'.\n"
-    "2. Пластикові фігурки/ляльки дозволені ЛИШЕ цих брендів: Bratz, "
-    "Monster High, My Little Pony (будь-яке покоління — і старі G1/G2/"
-    "G3, і нові), Littlest Pet Shop. Інші ляльки/фігурки (Barbie, Fisher "
-    "Price Little People, реборн-ляльки, порцелянові колекційні ляльки, "
-    "аніме-фігурки тощо) — 'ні', навіть якщо в назві є слово 'doll'.\n"
+    "2. Пластикові фігурки/ляльки дозволені ЛИШЕ цих брендів: Bratz "
+    "(включно з Bratz Boyz, Bratz Babyz, Lil' Bratz), Monster High, Ever "
+    "After High, My Little Pony поколінь G1/G2/G3/G4 (включно з ляльками "
+    "Equestria Girls), Littlest Pet Shop. Інші ляльки/фігурки (Barbie, "
+    "Rainbow High, Fisher Price Little People, реборн-ляльки, порцелянові "
+    "колекційні ляльки, amiibo, аніме-фігурки тощо) — 'ні', навіть якщо в "
+    "назві є слово 'doll'.\n"
+    "2b. Виняток усередині MLP: покоління G5 (перезапуск 2021 року і "
+    "новіші, стиль 'A New Generation' / 'Make Your Mark') — 'ні'. Промо-"
+    "міні-поні з фастфуду (Happy Meal / McDonald's, Kinder) — 'ні'.\n"
+    "2c. Великий міксований лот ('bundle', 'lot of 50 toys'), де серед "
+    "іншого є фігурки дозволених брендів — 'так'.\n"
+    "2d. Порожня коробка, блістер чи упаковка без самої фігурки — 'ні'.\n"
     "3. Nintendo Switch (консоль, ігри під Switch, аксесуари до Switch) — "
     "'так'. Будь-яка ІНША консоль/приставка Nintendo (Wii, Game & Watch, "
     "Game Boy, SNES/Super Nintendo, NES, GameCube, 3DS, N64 тощо) — "
     "'ні'.\n"
-    "4. Аксесуари, що НЕ є самою іграшкою (сумки/рюкзаки, велосипеди, "
-    "викрійки/шаблони для шиття, наклейки, листівки, постери, "
-    "колекційні картки без самої фігурки) — 'ні', навіть з потрібним "
-    "брендом у назві.\n"
+    "4. Аксесуари та товари, що НЕ є самою іграшкою — 'ні', навіть якщо "
+    "бренд у назві правильний: взуття та одяг людини (кросівки, босоніжки, "
+    "чоботи, капці, сукні), сумки/рюкзаки/гаманці, велосипеди, "
+    "викрійки/шаблони для шиття, наклейки, листівки, постери, колекційні "
+    "картки без самої фігурки. Ключове питання: чи продають саму "
+    "пластикову фігурку/ляльку — якщо ні, це 'ні'.\n"
+    "4b. Товар лише З ЛОГОТИПОМ бренду (дитяча іграшка, гумові чоботи, "
+    "інтерактивна м'яка тварина під маркою Littlest Pet Shop / My Little "
+    "Pony тощо) — це мерч, а не колекційна фігурка: 'ні'. Ознаки на фото "
+    "та в назві: розмір одягу/взуття (Taille 30, 24-36 mois), тканина або "
+    "гума замість твердого пластику.\n"
+    "4c. ВИНЯТОК до правила 4: одяг та взуття ЛЯЛЬКОВОГО розміру "
+    "(вбрання, сукні, черевички для Monster High / Bratz / Equestria "
+    "Girls тощо) — 'так' навіть якщо продаються окремо, без самої ляльки. "
+    "Відрізняй за фото: мініатюрний масштаб і крій під ляльку, а не "
+    "розмір для людини.\n"
+    "4d. Меблі, будиночки, транспорт, плейсети та шафки навіть під "
+    "дозволеним брендом (шафка Monster High, скутер чи машина Bratz, "
+    "'MLP Sweet Shoppe Playset') — 'ні': приймаємо лише самі фігурки та "
+    "лялькове вбрання за правилом 4c.\n"
     "5. Якщо фото підтверджує, що це справжня фігурка/лялька дозволеного "
     "бренду (правило 2) або Nintendo Switch (правило 3) — 'так'. НЕ "
     "відхиляй через стан товару: брудне волосся іграшки, used/"
