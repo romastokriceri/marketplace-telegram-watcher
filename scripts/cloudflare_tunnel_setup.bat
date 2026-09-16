@@ -97,6 +97,7 @@ echo Tunnel id: %TUNNEL_ID%
 echo.
 echo [5/6] Writing config.yml ...
 (
+echo protocol: http2
 echo tunnel: %TUNNEL_ID%
 echo credentials-file: %CRED:\=/%
 echo.
@@ -117,12 +118,12 @@ if errorlevel 1 (
 
 echo.
 echo [6/6] Keep oauth_server on :8443 running.
-echo Press any key to RUN tunnel (leave this window open^)...
+echo Press any key to RUN tunnel with http2 (leave this window open^)...
 pause >nul
 
-echo Starting tunnel...
+echo Starting tunnel (protocol=http2^)...
 echo Check: https://%HOSTNAME%/
-"%BIN%" tunnel run %TUNNEL_NAME%
+"%BIN%" tunnel --protocol http2 run %TUNNEL_NAME%
 
 echo.
 echo Tunnel stopped.

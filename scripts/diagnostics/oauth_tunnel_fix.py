@@ -36,6 +36,8 @@ HOSTNAME = os.getenv("OAUTH_PUBLIC_HOST", "oauth.z4r91.pp.ua").strip()
 BASE_URL = (os.getenv("OAUTH_CALLBACK_BASE_URL") or f"https://{HOSTNAME}").rstrip("/")
 PORT = int(os.getenv("OAUTH_CALLBACK_PORT") or "8443")
 TUNNEL_NAME = os.getenv("CF_TUNNEL_NAME", "oauth-watcher")
+# QUIC на UA часто timeout — http2 стабільніше для tunnel edge.
+TUNNEL_PROTOCOL = os.getenv("CF_TUNNEL_PROTOCOL", "http2").strip() or "http2"
 CF_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".cloudflared"
 BIN_CANDIDATES = [
     ROOT / "tools" / "cloudflared" / "cloudflared.exe",
@@ -113,8 +115,8 @@ def start_detached(title: str, args: list[str], cwd: Path | None = None) -> None
     subprocess.Popen(full, cwd=str(cwd or ROOT))
 
 
-def check_public() -> tuple[str, str]:
-    """Повертає (status, detail): ok | error1033 | fail | http_N."""
+def check_public(timeout: float = 45.0) -> tuple[str, str]:
+    """Повертає (status, detail): ok | error1033 | timeout | fail | http_N."""
     url = BASE_URL + "/"
     try:
         req = urllib.request.Request(
@@ -122,11 +124,21 @@ def check_public() -> tuple[str, str]:
             headers={"User-Agent": "oauth-tunnel-fix/1.0"},
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             code = resp.status
             if 200 <= code < 400:
                 return "ok", f"HTTP {code}"
             return "fail", f"HTTP {code}"
+    except TimeoutError as exc:
+        return "timeout", str(exc)
+    except urllib.error.URLError as exc:
+        reason = str(getattr(exc, "reason", exc))
+        low = reason.lower()
+        if "timed out" in low or "timeout" in low:
+            return "timeout", reason
+        if "1033" in reason:
+            return "error1033", reason
+        return "fail", reason
     except urllib.error.HTTPError as exc:
         body = ""
         try:
@@ -140,9 +152,59 @@ def check_public() -> tuple[str, str]:
         return "fail", f"HTTP {exc.code}"
     except Exception as exc:
         msg = str(exc)
+        low = msg.lower()
+        if "timed out" in low or "timeout" in low:
+            return "timeout", msg
         if "1033" in msg:
             return "error1033", msg
         return "fail", msg
+
+
+def ensure_protocol_in_config(cfg: Path) -> None:
+    """Дописує protocol: http2 якщо немає (QUIC flaky на UA)."""
+    text = cfg.read_text(encoding="utf-8", errors="replace")
+    if re_search_protocol(text):
+        return
+    cfg.write_text(f"protocol: {TUNNEL_PROTOCOL}\n" + text, encoding="utf-8")
+    _ok(f"у config.yml додано protocol: {TUNNEL_PROTOCOL}")
+
+
+def re_search_protocol(text: str) -> bool:
+    for line in text.splitlines():
+        if line.strip().startswith("protocol:"):
+            return True
+    return False
+
+
+def kill_cloudflared() -> None:
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "cloudflared.exe"],
+            check=False,
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+    time.sleep(2)
+
+
+def start_tunnel(bin_path: Path) -> bool:
+    start_detached(
+        "cloudflared-oauth",
+        [
+            str(bin_path),
+            "tunnel",
+            "--protocol",
+            TUNNEL_PROTOCOL,
+            "run",
+            TUNNEL_NAME,
+        ],
+        cwd=ROOT,
+    )
+    time.sleep(5)
+    return cloudflared_running()
 
 
 def ensure_oauth_server(py: Path) -> bool:
@@ -165,7 +227,7 @@ def ensure_oauth_server(py: Path) -> bool:
     return False
 
 
-def ensure_cloudflared(bin_path: Path) -> bool:
+def ensure_cloudflared(bin_path: Path, *, force_restart: bool = False) -> bool:
     print("\n=== cloudflared tunnel ===")
     cfg = CF_DIR / "config.yml"
     if not cfg.is_file():
@@ -173,24 +235,22 @@ def ensure_cloudflared(bin_path: Path) -> bool:
         _info("Спочатку: scripts\\cloudflare_tunnel_setup.bat")
         return False
     _ok(f"config: {cfg}")
+    ensure_protocol_in_config(cfg)
 
-    if cloudflared_running():
+    if force_restart and cloudflared_running():
+        _warn("рестарт cloudflared з protocol=" + TUNNEL_PROTOCOL)
+        kill_cloudflared()
+
+    if cloudflared_running() and not force_restart:
         _ok("cloudflared.exe уже в процесах")
-    else:
-        _warn("cloudflared не запущений — стартую tunnel run")
-        start_detached(
-            "cloudflared-oauth",
-            [str(bin_path), "tunnel", "run", TUNNEL_NAME],
-            cwd=ROOT,
-        )
-        time.sleep(4)
-        if cloudflared_running():
-            _ok("cloudflared запущено")
-        else:
-            _fail("процес cloudflared не з’явився — глянь вікно cloudflared-oauth")
-            return False
+        return True
 
-    return True
+    _warn(f"стартую tunnel run --protocol {TUNNEL_PROTOCOL}")
+    if start_tunnel(bin_path):
+        _ok("cloudflared запущено")
+        return True
+    _fail("процес cloudflared не з’явився — глянь вікно cloudflared-oauth")
+    return False
 
 
 def main() -> int:
@@ -204,6 +264,7 @@ def main() -> int:
     print(f"  public = {BASE_URL}")
     print(f"  origin = http://127.0.0.1:{PORT}")
     print(f"  tunnel = {TUNNEL_NAME}")
+    print(f"  protocol = {TUNNEL_PROTOCOL}")
     print(f"  cwd    = {ROOT}")
 
     py = find_venv_python()
@@ -220,7 +281,6 @@ def main() -> int:
     tunnel_ok = ensure_cloudflared(bin_path)
 
     print("\n=== Публічний URL ===")
-    # даємо тунелю час зареєструвати конекшени
     time.sleep(3)
     status, detail = check_public()
     if status == "ok":
@@ -228,28 +288,25 @@ def main() -> int:
         print("\nГотово. Реєстрація eBay / Vinted Connect знову через цей URL.")
         return 0 if oauth_ok and tunnel_ok else 1
 
-    if status == "error1033":
-        _fail(f"{BASE_URL}/ → Error 1033 (Tunnel offline)")
-        _info("Cloudflare не бачить cloudflared.")
-        _info("1) Залиш відкритим вікно cloudflared-oauth (Registered tunnel connection).")
-        _info("2) Windows: не гаси сесію RDP повністю, або постав cloudflared як service:")
-        _info(f"     {bin_path} service install")
-        _info("     net start cloudflared")
-        _info("3) DNS: CNAME oauth → <tunnel-id>.cfargotunnel.com Proxied")
-        # друга спроба рестарту
-        if tunnel_ok:
-            _warn("Чекаю 8с і перевіряю ще раз…")
-            time.sleep(8)
-            status2, detail2 = check_public()
-            if status2 == "ok":
-                _ok(f"повторно OK → {detail2}")
-                return 0
-            _fail(f"досі погано: {detail2}")
+    if status in {"timeout", "error1033", "fail"}:
+        _fail(f"{BASE_URL}/ → {detail}")
+        if status == "timeout":
+            _info("Типово: QUIC flaky на UA. Рестарт тунелю з http2…")
+        tunnel_ok = ensure_cloudflared(bin_path, force_restart=True)
+        _warn("чекаю 10с на Registered tunnel connection…")
+        time.sleep(10)
+        status2, detail2 = check_public()
+        if status2 == "ok":
+            _ok(f"після рестарту OK → {detail2}")
+            return 0 if oauth_ok and tunnel_ok else 1
+        _fail(f"досі погано: {detail2}")
+        _info("У вікні cloudflared мають бути рядки Registered tunnel connection.")
+        _info("Потім з ПК: curl.exe -s -o NUL -w \"%{http_code}\" " + BASE_URL + "/")
+        _info("DNS: CNAME oauth → 8aa6102a-8a3d-4b5f-8941-5f6074a78816.cfargotunnel.com Proxied")
+        if not oauth_ok:
+            _info("Спочатку полагодь локальний oauth_server.")
         return 2
 
-    _fail(f"{BASE_URL}/ → {detail}")
-    if not oauth_ok:
-        _info("Спочатку полагодь локальний oauth_server.")
     return 1
 
 
