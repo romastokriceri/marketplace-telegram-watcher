@@ -115,10 +115,12 @@ def record_consent(
     platform: str,
     db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
 ) -> None:
+    """Дозволяє/оновлює pending-рядок для наступного імпорту.
+
+    Можна викликати знову, коли вже є active-сесії інших регіонів
+    (uk + fr + us у одного chat_id) — PRIMARY KEY по (chat_id, platform, domain).
+    """
     now = time.time()
-    existing = list_sessions(chat_id, platform, db_path)
-    if any(s.status == STATUS_ACTIVE for s in existing):
-        return
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -142,6 +144,20 @@ def record_consent(
                 now,
                 STATUS_AWAITING_IMPORT,
             ),
+        )
+        conn.commit()
+
+
+def delete_domain(
+    chat_id: int,
+    platform: str,
+    domain: str,
+    db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
+) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "DELETE FROM user_sessions WHERE chat_id = ? AND platform = ? AND domain = ?",
+            (chat_id, platform, domain),
         )
         conn.commit()
 

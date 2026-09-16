@@ -5,6 +5,7 @@ from bs4 import BeautifulSoup
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from ai_filter import AiFilter
 from config import Config
@@ -423,5 +424,68 @@ def start_nightly_extractor_scheduler(config: Config) -> AsyncIOScheduler:
         id="kleinanzeigen_extractor_diagnostics",
         replace_existing=True,
     )
+
+    # Щоденне оновлення Webshare/іншого download URL для Vinted proxy pool.
+    import os
+
+    if os.getenv("VINTED_PROXY_LIST_URL", "").strip():
+        hour = int(os.getenv("VINTED_PROXY_REFRESH_HOUR", "6"))
+        minute = int(os.getenv("VINTED_PROXY_REFRESH_MINUTE", "15"))
+
+        async def _refresh_proxies() -> None:
+            import asyncio
+
+            import vinted_proxy_pool as vpp
+
+            try:
+                n = await asyncio.to_thread(vpp.ensure_fresh_proxy_list, force=True)
+                logger.info("Daily Vinted proxy refresh: %s", n)
+            except Exception:
+                logger.exception("Daily Vinted proxy refresh failed")
+
+        scheduler.add_job(
+            _refresh_proxies,
+            trigger=CronTrigger(hour=hour, minute=minute, timezone=config.timezone),
+            id="vinted_proxy_list_refresh",
+            replace_existing=True,
+        )
+        logger.info(
+            "Vinted proxy list auto-refresh scheduled at %02d:%02d (%s)",
+            hour,
+            minute,
+            config.timezone,
+        )
+
+    # Екстрений алерт: >N хв без постів удень + проби ендпоінтів.
+    from silence_watchdog import (
+        check_posting_silence,
+        silence_alert_enabled,
+        silence_check_minutes,
+        silence_threshold_minutes,
+    )
+
+    if silence_alert_enabled():
+        check_every = silence_check_minutes()
+
+        async def _silence_watch() -> None:
+            try:
+                await check_posting_silence(config)
+            except Exception:
+                logger.exception("Silence watchdog failed")
+
+        scheduler.add_job(
+            _silence_watch,
+            trigger=IntervalTrigger(minutes=check_every),
+            id="posting_silence_watchdog",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        logger.info(
+            "Silence watchdog every %.0f min (alert after %.0f min no posts)",
+            check_every,
+            silence_threshold_minutes(),
+        )
+
     scheduler.start()
     return scheduler

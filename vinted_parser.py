@@ -237,6 +237,7 @@ class VintedParser(Parser):
         # Після довгого 403/429 cooldown — scheduler зробить seed dedupe
         # (не постити backlog «старих» лотів з першої сторінки).
         self._reseed_pending: dict[str, bool] = {}
+        self._session_proxy: dict[str, str | None] = {}
         self._domain_locks: dict[str, threading.Lock] = {}
         # Мінімальна довжина cooldown, після якої потрібен reseed (сек).
         self.reseed_after_cooldown_seconds = float(
@@ -279,11 +280,41 @@ class VintedParser(Parser):
     def _drop_session(self, domain: str) -> None:
         session = self._sessions.pop(domain, None)
         self._bootstrapped_at.pop(domain, None)
+        self._session_proxy.pop(domain, None)
         if session is not None:
             try:
                 session.close()
             except Exception:
                 pass
+
+    def _current_proxy_url(self) -> str | None:
+        try:
+            from vinted_proxy_pool import get_pool
+
+            return get_pool().current()
+        except Exception:
+            return os.getenv("VINTED_HTTP_PROXY", "").strip() or None
+
+    def _mark_proxy_bad(self, domain: str, seconds: float = 600.0) -> None:
+        proxy = self._session_proxy.get(domain)
+        try:
+            from vinted_proxy_pool import get_pool
+
+            get_pool().mark_bad(proxy, seconds=seconds)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _playwright_proxy(proxy_url: str) -> dict:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(proxy_url)
+        server = f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"
+        conf: dict = {"server": server}
+        if parsed.username:
+            conf["username"] = parsed.username
+            conf["password"] = parsed.password or ""
+        return conf
 
     def _get_session(self, domain: str):
         session = self._sessions.get(domain)
@@ -294,9 +325,10 @@ class VintedParser(Parser):
             else:
                 # тести патчать requests.Session
                 session = requests.Session()
-            proxy = os.getenv("VINTED_HTTP_PROXY", "").strip()
+            proxy = self._current_proxy_url()
             if proxy:
                 session.proxies = {"http": proxy, "https": proxy}
+            self._session_proxy[domain] = proxy
             headers = dict(self.DEFAULT_HEADERS)
             host = self._host_for(domain)
             headers["Accept-Language"] = self.ACCEPT_LANGUAGE.get(
@@ -350,6 +382,7 @@ class VintedParser(Parser):
         wait = min(base * (2 ** (streak - 1)), self.MAX_403_COOLDOWN_SECONDS)
         until = time.monotonic() + wait
         self._blocked_until[domain] = until
+        self._mark_proxy_bad(domain, seconds=min(wait, 1800.0))
         self._drop_session(domain)
         if wait >= getattr(self, "reseed_after_cooldown_seconds", 120.0):
             if not hasattr(self, "_reseed_pending"):
@@ -811,10 +844,10 @@ class VintedParser(Parser):
             "uk": "en-GB",
             "us": "en-US",
         }.get(domain, "de-DE")
-        proxy = os.getenv("VINTED_HTTP_PROXY", "").strip() or None
+        proxy = self._current_proxy_url()
         launch_kwargs: dict = {"headless": True}
         if proxy:
-            launch_kwargs["proxy"] = {"server": proxy}
+            launch_kwargs["proxy"] = self._playwright_proxy(proxy)
 
         try:
             with sync_playwright() as p:

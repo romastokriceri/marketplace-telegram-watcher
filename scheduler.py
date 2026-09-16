@@ -494,14 +494,9 @@ class Scheduler:
         self, watch: Watch, platform: str, relevant: bool, item: Item | None = None
     ) -> tuple[int, int | None]:
         # 10.09.2026: eBay-аукціони (Item.listing_type == "AUCTION", див.
-        # ebay_parser._resolve_listing_type) раніше йшли в той самий
-        # груповий "ebay"-топік, що й fixed-price лоти, невідрізненними від
-        # решти потоку — власник фізично не бачив їх окремо. Аукціон
-        # типово вимагає швидкої особистої реакції (можливий /snipe), тому
-        # він летить напряму в особисті власника watch, обходячи звичайну
-        # групову топік-логіку нижче (і тег "AI_FILTER_REJECTED", якщо
-        # AI визнав лот нерелевантним, все одно лишається — юзер бачить
-        # позначку, але не втрачає сам аукціон).
+        # ebay_parser._resolve_listing_type). За замовчуванням ідуть у той
+        # самий груповий "ebay"-топік, що й fixed-price (EBAY_AUCTION_TO_OWNER_DM=0).
+        # Якщо True — DM власнику watch (окрема швидка реакція /snipe).
         if (
             item is not None
             and platform == "ebay"

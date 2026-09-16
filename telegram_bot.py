@@ -464,19 +464,47 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
         rows.append(
             [
                 InlineKeyboardButton(
-                    "🔎 Перевірити Vinted-сесію",
-                    callback_data="account:vinted:check",
+                    "➕ Додати ще регіон Vinted",
+                    callback_data="account:vinted:consent",
                 )
             ]
         )
         rows.append(
             [
                 InlineKeyboardButton(
-                    "🗑 Відключити Vinted", callback_data="account:unlink:vinted"
+                    "🔎 Перевірити Vinted-сесії",
+                    callback_data="account:vinted:check",
                 )
             ]
         )
-    elif awaiting:
+        if len(active) == 1:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🗑 Відключити Vinted ({active[0].domain})",
+                        callback_data="account:unlink:vinted",
+                    )
+                ]
+            )
+        else:
+            for s in active:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🗑 Vinted {s.domain}",
+                            callback_data=f"account:unlink:vinted:{s.domain}",
+                        )
+                    ]
+                )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "🗑 Відключити всі Vinted",
+                        callback_data="account:unlink:vinted",
+                    )
+                ]
+            )
+    if awaiting and not active:
         connect_url = None
         try:
             from vinted_connect import build_connect_url, connect_config_problem
@@ -509,7 +537,33 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
                 )
             ]
         )
-    else:
+    elif awaiting and active:
+        # Уже є регіони + чекаємо ще один Connect
+        connect_url = None
+        try:
+            from vinted_connect import build_connect_url, connect_config_problem
+
+            if not connect_config_problem(config):
+                connect_url = build_connect_url(chat_id, config)
+        except Exception:
+            connect_url = None
+        if connect_url:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "🌐 Connect наступний регіон", url=connect_url
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "📥 Імпорт файлу (ще регіон)",
+                    callback_data="account:vinted:import",
+                )
+            ]
+        )
+    if not active and not awaiting:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -963,7 +1017,9 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await _safe_edit_message_text(
             query,
             "Згоду записано. Натисніть кнопку нижче — відкриється "
-            "сторінка логіну Vinted (email/пароль). Посилання дійсне ~30 хв.\n\n"
+            "сторінка логіну Vinted (email/пароль). Оберіть регіон "
+            "(uk / fr / us / de) на формі. Можна підключити кілька регіонів "
+            "по черзі («Додати ще регіон»). Посилання дійсне ~30 хв.\n\n"
             + ACCOUNTS_MENU_TEXT,
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
@@ -1011,28 +1067,64 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if data == "account:vinted:check":
-        await _safe_edit_message_text(query, "Перевіряю Vinted-сесію (браузер)…")
-        result = await vinted_actor.check_session(
-            chat_id,
-            config.accounts_encryption_key,
-            config.accounts_db_path,
-            headless=True,
-        )
-        icon = "✅" if result.ok else "❌"
+        await _safe_edit_message_text(query, "Перевіряю Vinted-сесії (браузер)…")
+        sessions = [
+            s
+            for s in sessions_db.list_sessions(
+                chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+            )
+            if s.status == sessions_db.STATUS_ACTIVE
+        ]
+        if not sessions:
+            await _edit_accounts_menu(
+                query,
+                chat_id,
+                config,
+                "❌ Немає активних Vinted-сесій.\n\n" + ACCOUNTS_MENU_TEXT,
+            )
+            return
+        lines: list[str] = []
+        for s in sessions:
+            result = await vinted_actor.check_session(
+                chat_id,
+                config.accounts_encryption_key,
+                config.accounts_db_path,
+                domain=s.domain,
+                headless=True,
+            )
+            icon = "✅" if result.ok else "❌"
+            lines.append(f"{icon} {s.domain}: {result.message}")
         await _edit_accounts_menu(
             query,
             chat_id,
             config,
-            f"{icon} {html.escape(result.message)}\n\n" + ACCOUNTS_MENU_TEXT,
+            "Перевірка Vinted:\n"
+            + "\n".join(html.escape(x) for x in lines)
+            + "\n\n"
+            + ACCOUNTS_MENU_TEXT,
         )
         return
+
+    if data.startswith("account:unlink:vinted:"):
+        domain = data.rsplit(":", 1)[-1].strip().lower()
+        if domain and domain != "vinted":
+            sessions_db.delete_domain(
+                chat_id, sessions_db.PLATFORM_VINTED, domain, config.accounts_db_path
+            )
+            await _edit_accounts_menu(
+                query,
+                chat_id,
+                config,
+                f"🗑 Vinted ({html.escape(domain)}) стерто.\n\n" + ACCOUNTS_MENU_TEXT,
+            )
+            return
 
     if data == "account:unlink:vinted":
         sessions_db.delete_platform(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
         await _edit_accounts_menu(
-            query, chat_id, config, "🗑 Vinted-сесію стерто.\n\n" + ACCOUNTS_MENU_TEXT
+            query, chat_id, config, "🗑 Усі Vinted-сесії стерто.\n\n" + ACCOUNTS_MENU_TEXT
         )
         return
 
@@ -1085,12 +1177,20 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         import stats as stats_module
 
         summary = stats_module.daily_summary(db_path=config.stats_db_path)
-        rpm = summary["requests_per_minute"]
+        avg = summary["avg_rpm_hour"]
+        req_h = summary["requests_last_hour"]
+        posted_h = summary["items_posted_hour"]
+        auctions_h = summary.get("ebay_auctions_hour", 0)
+        window = int(summary.get("rate_window_minutes", 60))
         await query.edit_message_text(
-            "📊 Запитів за останню хвилину:\n"
-            f"eBay: {rpm.get('ebay', 0)}/хв\n"
-            f"Vinted: {rpm.get('vinted', 0)}/хв\n"
-            f"Kleinanzeigen: {rpm.get('kleinanzeigen', 0)}/хв"
+            f"📊 Середня швидкість (останні {window} хв):\n"
+            f"eBay: {avg.get('ebay', 0):.2f}/хв ({req_h.get('ebay', 0)} запитів)\n"
+            f"Vinted: {avg.get('vinted', 0):.2f}/хв ({req_h.get('vinted', 0)} запитів)\n"
+            f"Kleinanzeigen: {avg.get('kleinanzeigen', 0):.2f}/хв "
+            f"({req_h.get('kleinanzeigen', 0)} запитів)\n\n"
+            f"Пости за {window} хв: eBay {posted_h.get('ebay', 0)} · "
+            f"Vinted {posted_h.get('vinted', 0)} · KA {posted_h.get('kleinanzeigen', 0)}\n"
+            f"eBay аукціони за {window} хв: {auctions_h}"
         )
         return
 
@@ -1182,6 +1282,95 @@ async def pause_tag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await update.effective_message.reply_text(f"Призупинено {len(matched)} watch(es) у тегу «{tag}».")
 
 
+async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Адмін: статус пулу / очікування txt / refresh з URL."""
+    config: Config = context.application.bot_data["config"]
+    caller = update.effective_user.id if update.effective_user else None
+    caller_access = access.get_user(caller, config.access_db_path) if caller else None
+    if caller_access is None or caller_access.role not in ADMIN_ROLES:
+        await update.effective_message.reply_text("Ця команда доступна лише адмінам.")
+        return
+
+    import vinted_proxy_pool as vpp
+
+    args = [a.lower() for a in (context.args or [])]
+    if args and args[0] in {"refresh", "download", "url"}:
+        try:
+            n = await asyncio.to_thread(vpp.download_proxy_list)
+            st = vpp.get_pool().status()
+            await update.effective_message.reply_text(
+                f"✅ Завантажено з VINTED_PROXY_LIST_URL: {n} проксі.\n"
+                f"Ready {st['ready']}/{st['total']}\n"
+                f"Файл: <code>{st['path']}</code>",
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            await update.effective_message.reply_text(f"❌ Download failed: {exc}")
+        return
+
+    if args and args[0] in {"upload", "wait", "file"}:
+        context.user_data["awaiting_vinted_proxies"] = True
+        await update.effective_message.reply_text(
+            "Надішли .txt файл зі списком (Webshare download / host:port:user:pass).\n"
+            "Скасувати: /vinted_proxies cancel"
+        )
+        return
+
+    if args and args[0] == "cancel":
+        context.user_data.pop("awaiting_vinted_proxies", None)
+        await update.effective_message.reply_text("Очікування файлу скасовано.")
+        return
+
+    st = vpp.get_pool().status()
+    age = st.get("file_age_hours")
+    age_s = f"{age:.1f}h" if isinstance(age, (int, float)) else "—"
+    await update.effective_message.reply_text(
+        "🌐 <b>Vinted proxy pool</b>\n"
+        f"Ready: {st['ready']}/{st['total']}\n"
+        f"Current: <code>{st['current'] or '—'}</code>\n"
+        f"File: <code>{st['path']}</code> (age {age_s})\n"
+        f"URL in .env: {'yes' if st.get('url_configured') else 'no'}\n\n"
+        "Авто: старт + щодня з <code>VINTED_PROXY_LIST_URL</code>.\n"
+        "<code>/vinted_proxies refresh</code> — зараз\n"
+        "<code>/vinted_proxies upload</code> — рідко, файл вручну\n"
+        "<code>/vinted_proxies cancel</code>",
+        parse_mode="HTML",
+    )
+
+
+async def vinted_proxies_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.user_data.get("awaiting_vinted_proxies"):
+        return
+    config: Config = context.application.bot_data["config"]
+    caller = update.effective_user.id if update.effective_user else None
+    caller_access = access.get_user(caller, config.access_db_path) if caller else None
+    if caller_access is None or caller_access.role not in ADMIN_ROLES:
+        return
+
+    doc = update.effective_message.document if update.effective_message else None
+    if doc is None:
+        return
+
+    import vinted_proxy_pool as vpp
+
+    try:
+        tg_file = await doc.get_file()
+        raw = await tg_file.download_as_bytearray()
+        text = bytes(raw).decode("utf-8", errors="replace")
+        n = vpp.save_proxy_list_text(text)
+        context.user_data.pop("awaiting_vinted_proxies", None)
+        st = vpp.get_pool().status()
+        await update.effective_message.reply_text(
+            f"✅ Proxy list оновлено: {n} валідних.\n"
+            f"Ready {st['ready']}/{st['total']}\n"
+            f"<code>{st['path']}</code>",
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        logger.exception("vinted proxies upload failed")
+        await update.effective_message.reply_text(f"❌ Не вдалось зберегти: {exc}")
+
+
 async def approve_extractor_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.application.bot_data["config"]
     caller = update.effective_user.id if update.effective_user else None
@@ -1269,6 +1458,42 @@ async def diagnose_extractors_command(update: Update, context: ContextTypes.DEFA
         "Якщо знайдено злам полів — прийде proposal з /approve_extractor.\n"
         "Transport probe: алерт лише при зміні mode / needs_human."
     )
+
+
+async def silence_check_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Адмін: форс-перевірка тиші постів + ендпоінти (ЕКСТРЕННИЙ звіт)."""
+    config: Config = context.application.bot_data["config"]
+    caller = update.effective_user.id if update.effective_user else None
+    caller_access = access.get_user(caller, config.access_db_path) if caller else None
+    if caller_access is None or caller_access.role not in ADMIN_ROLES:
+        await update.effective_message.reply_text("Ця команда доступна лише адмінам.")
+        return
+
+    await update.effective_message.reply_text("⏳ Перевіряю тишу + ендпоінти…")
+    from silence_watchdog import check_posting_silence, silence_minutes, silence_threshold_minutes
+    import stats as stats_mod
+
+    try:
+        last = stats_mod.last_item_posted_at(config.stats_db_path)
+        quiet = silence_minutes(config, last_posted=last)
+        text = await check_posting_silence(config, force=True)
+    except Exception:
+        logger.exception("silence_check failed")
+        await update.effective_message.reply_text("❌ Перевірка впала — дивись логи.")
+        return
+
+    if text:
+        # алерт уже пішов OWNER_* через send_alert; тут короткий ack
+        kind = "ЕКСТРЕННИЙ" if "ЕКСТРЕННО" in text else "діагностичний"
+        await update.effective_message.reply_text(
+            f"Надіслано {kind} звіт (тиша ≈ {quiet:.0f} хв, "
+            f"поріг {silence_threshold_minutes():.0f})."
+        )
+    else:
+        await update.effective_message.reply_text(
+            f"Тиша ≈ {quiet:.0f} хв (поріг {silence_threshold_minutes():.0f}) — "
+            "звіт не зібрався (див. логи)."
+        )
 
 
 async def show_ai_filter_menu(
@@ -1457,12 +1682,16 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     import stats as stats_module
 
     summary = stats_module.daily_summary(db_path=config.stats_db_path)
-    rpm = summary["requests_per_minute"]
+    avg = summary["avg_rpm_hour"]
+    req_h = summary["requests_last_hour"]
     found = summary["items_found"]
     posted = summary["items_posted"]
+    posted_h = summary["items_posted_hour"]
     ai_filtered = summary["items_ai_filtered"]
     snipes = summary["snipe_outcomes"]
     auctions = summary.get("ebay_auctions_posted", 0)
+    auctions_h = summary.get("ebay_auctions_hour", 0)
+    window = int(summary.get("rate_window_minutes", 60))
 
     dedupe_path = config.dedupe_db_path
     today = total = None
@@ -1475,11 +1704,19 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     except sqlite3.OperationalError:
         pass
 
+    def _rpm(p: str) -> str:
+        return f"{avg.get(p, 0.0):.2f}/хв ({req_h.get(p, 0)} за {window}хв)"
+
     lines = [
-        "📊 <b>Зараз (запитів за останню хвилину)</b>",
-        f"eBay: {rpm.get('ebay', 0)}/хв",
-        f"Vinted: {rpm.get('vinted', 0)}/хв",
-        f"Kleinanzeigen: {rpm.get('kleinanzeigen', 0)}/хв",
+        f"📊 <b>Середня швидкість (останні {window} хв)</b>",
+        f"eBay: {_rpm('ebay')}",
+        f"Vinted: {_rpm('vinted')}",
+        f"Kleinanzeigen: {_rpm('kleinanzeigen')}",
+        "",
+        f"<b>Пости за {window} хв</b>",
+        f"eBay {posted_h.get('ebay', 0)} · Vinted {posted_h.get('vinted', 0)} · "
+        f"KA {posted_h.get('kleinanzeigen', 0)}",
+        f"з них eBay аукціони: {auctions_h}",
         "",
         "<b>За 24 год</b>",
         f"Знайдено: eBay {found.get('ebay', 0)} · Vinted {found.get('vinted', 0)} · KA {found.get('kleinanzeigen', 0)}",
@@ -1617,6 +1854,8 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("approve_extractor", approve_extractor_command))
     application.add_handler(CommandHandler("diagnose_extractors", diagnose_extractors_command))
     application.add_handler(CommandHandler("nightly", diagnose_extractors_command))
+    application.add_handler(CommandHandler("silence_check", silence_check_command))
+    application.add_handler(CommandHandler("vinted_proxies", vinted_proxies_command))
 
     snipe_handlers.register(application)
     purchase_handlers.register(application)
@@ -1629,13 +1868,28 @@ def build_application(config: Config) -> Application:
     application.add_handler(CallbackQueryHandler(account_callback, pattern=r"^account:"))
     application.add_handler(CallbackQueryHandler(watch_action_callback, pattern=r"^watch:"))
 
+    application.add_handler(
+        MessageHandler(filters.Document.ALL, vinted_proxies_document)
+    )
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
+    _conflict_warned = {"done": False}
+
     async def _on_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        err = context.error
+        err_name = type(err).__name__ if err is not None else ""
+        if err_name == "Conflict" or (err is not None and "Conflict" in str(err)):
+            if not _conflict_warned["done"]:
+                _conflict_warned["done"] = True
+                logger.error(
+                    "Telegram Conflict: ще один процес polling на цей BOT_TOKEN. "
+                    "Залиш лише один run.bat. Подальші Conflict приглушено в логах."
+                )
+            return
         logger.exception(
             "Telegram handler error (update=%s)",
             getattr(update, "update_id", None),
-            exc_info=context.error,
+            exc_info=err,
         )
 
     application.add_error_handler(_on_telegram_error)
@@ -1644,14 +1898,25 @@ def build_application(config: Config) -> Application:
 
 
 class _SuppressCancelledShutdown(logging.Filter):
-    """PTB логить CancelledError як CRITICAL при graceful stop — це шум, не інцидент."""
+    """Приглушити шум: CancelledError на stop + Telegram Conflict (два polling)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
         if "CancelledError" in msg and record.levelno >= logging.ERROR:
             return False
+        # Два run.py / webhook+polling на один токен → Conflict кожні ~30с у Better Stack
+        if record.levelno >= logging.ERROR and (
+            "Conflict" in msg
+            or "terminated by other getUpdates" in msg
+            or "getUpdates conflict" in msg.lower()
+        ):
+            return False
         if record.exc_info and record.exc_info[0] is not None:
-            if issubclass(record.exc_info[0], asyncio.CancelledError):
+            exc_type = record.exc_info[0]
+            if issubclass(exc_type, asyncio.CancelledError):
+                return False
+            name = getattr(exc_type, "__name__", "")
+            if name == "Conflict":
                 return False
         return True
 
@@ -1661,8 +1926,14 @@ async def run_bot() -> None:
     config = load_config()
     application = build_application(config)
 
-    # Better Stack / root: не піднімати CRITICAL від штатного CancelledError на stop.
-    for name in ("telegram.ext.Application", "telegram.ext", "telegram"):
+    # Better Stack / root: не піднімати CRITICAL від штатного CancelledError на stop
+    # і Conflict від другого інстансу бота.
+    for name in (
+        "telegram.ext.Application",
+        "telegram.ext.Updater",
+        "telegram.ext",
+        "telegram",
+    ):
         logging.getLogger(name).addFilter(_SuppressCancelledShutdown())
 
     await application.initialize()

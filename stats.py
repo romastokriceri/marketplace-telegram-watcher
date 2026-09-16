@@ -80,6 +80,38 @@ def requests_per_minute(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> 
     return int(row[0])
 
 
+def requests_in_window(
+    platform: str,
+    *,
+    minutes: float = 60.0,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> int:
+    """Скільки fetch-запитів за останні `minutes` хвилин."""
+    init_stats_db(db_path)
+    since = datetime.now(timezone.utc) - timedelta(minutes=max(0.1, minutes))
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM requests
+            WHERE platform = ? AND datetime(created_at) >= datetime(?)
+            """,
+            (platform, since.strftime("%Y-%m-%d %H:%M:%S")),
+        ).fetchone()
+    return int(row[0])
+
+
+def avg_requests_per_minute(
+    platform: str,
+    *,
+    minutes: float = 60.0,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> float:
+    """Середня швидкість запитів/хв за вікно (не «остання хвилина», яка часто 0)."""
+    window = max(1.0, float(minutes))
+    return requests_in_window(platform, minutes=window, db_path=db_path) / window
+
+
 # ── Генеричний журнал подій (нове) ───────────────────────────────────────────
 
 def record_event(
@@ -252,43 +284,101 @@ def error_counts(
     return {source: int(count) for source, count in rows}
 
 
+def last_event_at(
+    event_type: str,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+    *,
+    platform: str | None = None,
+) -> datetime | None:
+    """Час останньої події (UTC-naive, як у SQLite CURRENT_TIMESTAMP) або None."""
+    init_stats_db(db_path)
+    if platform is None:
+        sql = """
+            SELECT created_at FROM events
+            WHERE event_type = ?
+            ORDER BY id DESC LIMIT 1
+            """
+        params: tuple = (event_type,)
+    else:
+        sql = """
+            SELECT created_at FROM events
+            WHERE event_type = ? AND platform = ?
+            ORDER BY id DESC LIMIT 1
+            """
+        params = (event_type, platform)
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(sql, params).fetchone()
+    if not row or not row[0]:
+        return None
+    raw = str(row[0])
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def last_item_posted_at(db_path: str = DEFAULT_STATS_DB_PATH) -> datetime | None:
+    return last_event_at(EVENT_ITEM_POSTED, db_path)
+
+
 def daily_summary(
     platforms: tuple[str, ...] = ("ebay", "vinted", "kleinanzeigen"),
     since_hours: float = 24.0,
     db_path: str = DEFAULT_STATS_DB_PATH,
+    *,
+    rate_window_minutes: float = 60.0,
 ) -> dict:
     """Один словник з усім, що потрібно для тексту /stats — щоб не збирати
     кожну цифру окремим викликом у telegram_bot.py:
 
     {
-      "requests_per_minute": {"ebay": N, "vinted": N, "kleinanzeigen": N},
+      "requests_per_minute": {"ebay": N, ...},  # остання 1 хв (legacy)
+      "avg_rpm_hour":        {"ebay": float, ...},  # середнє за rate_window
+      "requests_last_hour":  {"ebay": N, ...},
       "items_found":         {...за since_hours...},
       "items_posted":        {...},
+      "items_posted_hour":   {...за 1 год...},
       "items_ai_filtered":   {...},
-      "ebay_auctions_posted": N,  # detail=AUCTION у item_posted
+      "ebay_auctions_posted": N,       # за since_hours
+      "ebay_auctions_hour":   N,       # за останню годину
       "snipe_outcomes":      {"fired": N, "failed": N, "cancelled": N},
       "errors":              {source: N, ...},
+      "rate_window_minutes": float,
     }
-
-    Платформи, для яких за період не було жодної події, все одно присутні
-    в кожному словнику з 0 — щоб текст /stats не "стрибав" за структурою.
     """
     found = counts_per_platform(EVENT_ITEM_FOUND, since_hours, db_path)
     posted = counts_per_platform(EVENT_ITEM_POSTED, since_hours, db_path)
+    posted_hour = counts_per_platform(EVENT_ITEM_POSTED, 1.0, db_path)
     ai_filtered = counts_per_platform(EVENT_ITEM_AI_FILTERED, since_hours, db_path)
     auctions = counts_per_platform(
         EVENT_ITEM_POSTED, since_hours, db_path, detail="AUCTION"
     )
+    auctions_hour = counts_per_platform(
+        EVENT_ITEM_POSTED, 1.0, db_path, detail="AUCTION"
+    )
+    window = max(1.0, float(rate_window_minutes))
 
     def _fill(d: dict[str, int]) -> dict[str, int]:
         return {p: d.get(p, 0) for p in platforms}
 
     return {
         "requests_per_minute": {p: requests_per_minute(p, db_path) for p in platforms},
+        "avg_rpm_hour": {
+            p: avg_requests_per_minute(p, minutes=window, db_path=db_path)
+            for p in platforms
+        },
+        "requests_last_hour": {
+            p: requests_in_window(p, minutes=window, db_path=db_path) for p in platforms
+        },
         "items_found": _fill(found),
         "items_posted": _fill(posted),
+        "items_posted_hour": _fill(posted_hour),
         "items_ai_filtered": _fill(ai_filtered),
         "ebay_auctions_posted": int(auctions.get("ebay", 0)),
+        "ebay_auctions_hour": int(auctions_hour.get("ebay", 0)),
         "snipe_outcomes": snipe_outcome_counts(since_hours, db_path),
         "errors": error_counts(since_hours, db_path),
+        "rate_window_minutes": window,
     }

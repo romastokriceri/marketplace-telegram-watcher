@@ -1,0 +1,276 @@
+"""Швидкі structured health-проби для TG-алертів (не CLI-друк)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import socket
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    name: str
+    ok: bool
+    detail: str
+    hint: str = ""
+
+    def line(self) -> str:
+        mark = "✅" if self.ok else "❌"
+        text = f"{mark} {self.name}: {self.detail}"
+        if self.hint and not self.ok:
+            text += f"\n   → {self.hint}"
+        return text
+
+
+def _tcp(host: str, port: int, timeout: float = 3.0) -> tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, "connected"
+    except OSError as exc:
+        return False, str(exc)
+
+
+async def _http_status(
+    url: str,
+    *,
+    timeout: float = 12.0,
+    proxy: str | None = None,
+) -> tuple[bool, str]:
+    try:
+        import urllib.error
+        import urllib.request
+
+        def _do() -> tuple[bool, str]:
+            handlers = []
+            if proxy:
+                handlers.append(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                )
+            opener = urllib.request.build_opener(*handlers) if handlers else urllib.request.build_opener()
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "marketplace-watcher-silence-probe/1.0"},
+                method="GET",
+            )
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    return True, f"HTTP {resp.status}"
+            except urllib.error.HTTPError as exc:
+                if 300 <= exc.code < 500:
+                    # 3xx/4xx = endpoint живий (oauth root може бути 200/302)
+                    return True, f"HTTP {exc.code}"
+                return False, f"HTTP {exc.code}: {exc.reason}"
+
+        return await asyncio.to_thread(_do)
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+async def probe_oauth_local(port: int) -> ProbeResult:
+    ok, detail = await asyncio.to_thread(_tcp, "127.0.0.1", port)
+    if not ok:
+        return ProbeResult(
+            "OAuth local",
+            False,
+            f"127.0.0.1:{port} — {detail}",
+            "Запусти oauth_server.py / run.bat окремим вікном",
+        )
+    http_ok, http_detail = await _http_status(f"http://127.0.0.1:{port}/", timeout=5)
+    return ProbeResult(
+        "OAuth local",
+        http_ok,
+        http_detail if http_ok else f"TCP OK, HTTP — {http_detail}",
+        "" if http_ok else "oauth_server слухає порт, але HTTP не відповідає",
+    )
+
+
+async def probe_oauth_public(base_url: str) -> ProbeResult:
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        return ProbeResult(
+            "OAuth public",
+            False,
+            "OAUTH_CALLBACK_BASE_URL порожній",
+            "Постав публічний HTTPS (Cloudflare Tunnel)",
+        )
+    ok, detail = await _http_status(base + "/", timeout=15)
+    hint = ""
+    if not ok:
+        if "522" in detail:
+            hint = "CF 522 = origin down — cloudflared / firewall / oauth_server"
+        elif "1033" in detail:
+            hint = "CF 1033 = tunnel не підключений — перезапусти cloudflared"
+        elif "524" in detail or "timed out" in detail.lower():
+            hint = "CF 524/timeout = origin повільний або зависає"
+        else:
+            hint = "Перевір tunnel → http://127.0.0.1:PORT"
+    return ProbeResult("OAuth public", ok, f"{base} → {detail}", hint)
+
+
+async def probe_vinted_proxy() -> ProbeResult:
+    proxy = (os.getenv("VINTED_HTTP_PROXY") or "").strip()
+    pool_hint = ""
+    try:
+        import vinted_proxy_pool as vpp
+
+        st = vpp.get_pool().status()
+        pool_hint = f"pool ready={st.get('ready')}/{st.get('total')}"
+        if not proxy and st.get("total", 0) > 0:
+            return ProbeResult("Vinted proxy", True, pool_hint)
+    except Exception as exc:
+        pool_hint = f"pool err: {exc}"
+
+    if not proxy:
+        return ProbeResult(
+            "Vinted proxy",
+            True,
+            f"немає VINTED_HTTP_PROXY ({pool_hint or 'no pool'})",
+            "Для fr/uk DC IP часто Datadome — краще VINTED_PROXY_LIST_URL",
+        )
+
+    parsed = urlparse(proxy)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ok, detail = await asyncio.to_thread(_tcp, host, port, 4.0)
+    if not ok:
+        return ProbeResult(
+            "Vinted proxy",
+            False,
+            f"{host}:{port} — {detail}" + (f"; {pool_hint}" if pool_hint else ""),
+            "Mac→UA tunnel / Webshare / VINTED_PROXY_LIST_URL",
+        )
+    return ProbeResult(
+        "Vinted proxy",
+        True,
+        f"TCP {host}:{port} OK" + (f"; {pool_hint}" if pool_hint else ""),
+    )
+
+
+async def probe_ebay_api() -> ProbeResult:
+    env = (os.getenv("EBAY_ENVIRONMENT") or "production").strip()
+    host = "api.sandbox.ebay.com" if env == "sandbox" else "api.ebay.com"
+    try:
+        await asyncio.to_thread(socket.getaddrinfo, host, 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        return ProbeResult(
+            "eBay API",
+            False,
+            f"DNS {host} — {exc}",
+            "DNS/outbound на Windows-сервері",
+        )
+    ok, detail = await asyncio.to_thread(_tcp, host, 443, 8.0)
+    if not ok:
+        return ProbeResult(
+            "eBay API",
+            False,
+            f"TCP {host}:443 — {detail}",
+            "Firewall outbound HTTPS / ConnectError у логах",
+        )
+    return ProbeResult("eBay API", True, f"TCP {host}:443 OK")
+
+
+async def probe_vinted_http() -> ProbeResult:
+    proxy = (os.getenv("VINTED_HTTP_PROXY") or "").strip() or None
+    try:
+        import urllib.error
+        import urllib.request
+
+        def _do() -> tuple[bool, str]:
+            handlers = []
+            if proxy:
+                handlers.append(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                )
+            opener = (
+                urllib.request.build_opener(*handlers)
+                if handlers
+                else urllib.request.build_opener()
+            )
+            req = urllib.request.Request(
+                "https://www.vinted.de/",
+                headers={"User-Agent": "marketplace-watcher-silence-probe/1.0"},
+            )
+            try:
+                with opener.open(req, timeout=20) as resp:
+                    return True, f"HTTP {resp.status}" + (" via proxy" if proxy else "")
+            except urllib.error.HTTPError as exc:
+                # 403/429 = Datadome / rate-limit — для Vinted це FAIL
+                if exc.code in {401, 403, 429, 503}:
+                    return False, f"HTTP {exc.code}"
+                if 300 <= exc.code < 500:
+                    return True, f"HTTP {exc.code}"
+                return False, f"HTTP {exc.code}: {exc.reason}"
+
+        ok, detail = await asyncio.to_thread(_do)
+    except Exception as exc:
+        ok, detail = False, f"{type(exc).__name__}: {exc}"
+
+    hint = ""
+    if not ok:
+        hint = "Datadome/proxy/мережа — дивись VINTED_* і pool"
+    return ProbeResult("Vinted.de", ok, detail, hint)
+
+
+async def probe_active_watches(db_path: str) -> ProbeResult:
+    try:
+        from db import get_active_watches
+
+        watches = await get_active_watches(db_path)
+        if not watches:
+            return ProbeResult(
+                "Watches",
+                False,
+                "0 активних",
+                "Немає що постити — додай/увімкни watches у боті",
+            )
+        by: dict[str, int] = {}
+        for w in watches:
+            by[w.platform] = by.get(w.platform, 0) + 1
+        parts = ", ".join(f"{k}={v}" for k, v in sorted(by.items()))
+        return ProbeResult("Watches", True, parts)
+    except Exception as exc:
+        return ProbeResult("Watches", False, str(exc), "Перевір DB_PATH / locks")
+
+
+async def run_endpoint_probes(*, db_path: str, oauth_port: int, oauth_base_url: str) -> list[ProbeResult]:
+    """Паралельні проби — тримаємо коротко для TG-алерту."""
+    results = await asyncio.gather(
+        probe_oauth_local(oauth_port),
+        probe_oauth_public(oauth_base_url),
+        probe_vinted_proxy(),
+        probe_ebay_api(),
+        probe_vinted_http(),
+        probe_active_watches(db_path),
+        return_exceptions=True,
+    )
+    out: list[ProbeResult] = []
+    names = (
+        "OAuth local",
+        "OAuth public",
+        "Vinted proxy",
+        "eBay API",
+        "Vinted.de",
+        "Watches",
+    )
+    for name, res in zip(names, results):
+        if isinstance(res, ProbeResult):
+            out.append(res)
+        else:
+            out.append(ProbeResult(name, False, f"probe crash: {res}"))
+    return out
+
+
+def format_probe_block(probes: list[ProbeResult]) -> str:
+    return "\n".join(p.line() for p in probes)
+
+
+def failed_hints(probes: list[ProbeResult], *, limit: int = 4) -> list[str]:
+    hints: list[str] = []
+    for p in probes:
+        if not p.ok and p.hint:
+            hints.append(f"• {p.name}: {p.hint}")
+        if len(hints) >= limit:
+            break
+    return hints

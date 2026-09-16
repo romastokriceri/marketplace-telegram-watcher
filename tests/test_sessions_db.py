@@ -74,6 +74,36 @@ def test_list_sessions_does_not_expose_blob(tmp_path):
     assert "secret-cookie" not in repr(meta)
 
 
+def test_multi_domain_vinted_sessions(tmp_path):
+    """uk + fr + us одночасно в одного chat_id."""
+    db = str(tmp_path / "accounts.db")
+    key = _key()
+    sessions_db.init_db(db)
+    sessions_db.record_consent(7, "vinted", db)
+    sessions_db.save_blob(
+        7, "vinted", "uk", _state(".vinted.co.uk"), key, consented_at=1.0, db_path=db
+    )
+    # друга згода після вже активного регіону — раніше блокувалась
+    sessions_db.record_consent(7, "vinted", db)
+    sessions_db.save_blob(
+        7, "vinted", "fr", _state(".vinted.fr"), key, consented_at=1.0, db_path=db
+    )
+    sessions_db.record_consent(7, "vinted", db)
+    sessions_db.save_blob(
+        7, "vinted", "us", _state(".vinted.com"), key, consented_at=1.0, db_path=db
+    )
+    metas = sessions_db.list_sessions(7, "vinted", db)
+    active = [m for m in metas if m.status == sessions_db.STATUS_ACTIVE]
+    assert {m.domain for m in active} == {"uk", "fr", "us"}
+    sessions_db.delete_domain(7, "vinted", "fr", db)
+    left = {
+        m.domain
+        for m in sessions_db.list_sessions(7, "vinted", db)
+        if m.status == sessions_db.STATUS_ACTIVE
+    }
+    assert left == {"uk", "us"}
+
+
 def test_unlink_wipes_rows(tmp_path):
     db = str(tmp_path / "accounts.db")
     key = _key()
