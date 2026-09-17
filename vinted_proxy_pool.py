@@ -1,15 +1,16 @@
-"""Пул проксі лише для Vinted: файл + ротація при 403.
+"""Пул проксі лише для Vinted: файл + ротація при 403/402.
 
 Формати рядка (один проксі на рядок, # коментарі):
   host:port:user:pass          ← експорт Webshare download
   user:pass@host:port
   http://user:pass@host:port
 
-Автооновлення (рекомендовано):
-  VINTED_PROXY_LIST_URL=<webshare download link>  у .env
-  → підтягує при старті (якщо файл старий/немає) і щодня по cron.
+VINTED_HTTP_PROXY (Mac→UA tunnel тощо) — завжди preferred:
+  якщо живий — йде першим; якщо ні — пул Webshare; коли тунель
+  знову слухає — автоматично повертається (не викидається з конфігу).
 
-Опційно вручну: /vinted_proxies refresh або файл у TG.
+Автооновлення:
+  VINTED_PROXY_LIST_URL=<webshare download link>  у .env
 """
 
 from __future__ import annotations
@@ -19,12 +20,16 @@ import os
 import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_LIST_PATH = "data/vinted_proxies.txt"
+# Дешевий HTTP endpoint для CONNECT/GET через проксі (не Vinted — лише «живий?»).
+_PROBE_URL = os.getenv("VINTED_PROXY_PROBE_URL", "http://1.1.1.1/").strip() or "http://1.1.1.1/"
 
 
 def _list_path() -> Path:
@@ -40,6 +45,12 @@ def _max_age_hours() -> float:
         return float(os.getenv("VINTED_PROXY_LIST_MAX_AGE_HOURS", "24").strip() or "24")
     except ValueError:
         return 24.0
+
+
+def preferred_proxy_url() -> str | None:
+    """Mac / одиночний VINTED_HTTP_PROXY — ніколи не стираємо з конфігу."""
+    raw = os.getenv("VINTED_HTTP_PROXY", "").strip()
+    return raw or None
 
 
 def parse_proxy_line(line: str) -> str | None:
@@ -63,6 +74,7 @@ def parse_proxy_line(line: str) -> str | None:
 
 
 def load_proxy_urls(path: Path | None = None) -> list[str]:
+    """Лише файл пулу. Preferred (Mac) — окремо через preferred_proxy_url()."""
     path = path or _list_path()
     urls: list[str] = []
     seen: set[str] = set()
@@ -73,35 +85,90 @@ def load_proxy_urls(path: Path | None = None) -> list[str]:
             if url and url not in seen:
                 seen.add(url)
                 urls.append(url)
-    single = os.getenv("VINTED_HTTP_PROXY", "").strip()
-    if single and single not in seen:
-        # Mac→UA tunnel часто мертвий: якщо 127.0.0.1 не слухає —
-        # НЕ ставити першим (інакше весь Vinted падає curl error 7).
-        if _is_dead_loopback_proxy(single):
-            logger.warning(
-                "VINTED_HTTP_PROXY %s not listening — skip; using pool only",
-                _redact(single),
-            )
-        else:
-            # fallback в кінці, не ahead of Webshare pool
-            urls.append(single)
-            seen.add(single)
     return urls
 
 
-def _is_dead_loopback_proxy(proxy_url: str) -> bool:
-    from urllib.parse import urlparse
-
+def _proxy_host_port(proxy_url: str) -> tuple[str, int] | None:
     parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
-    host = (parsed.hostname or "").lower()
-    if host not in {"127.0.0.1", "localhost", "::1"}:
+    host = parsed.hostname
+    if not host:
+        return None
+    return host, int(parsed.port or 80)
+
+
+def is_loopback_proxy(proxy_url: str) -> bool:
+    hp = _proxy_host_port(proxy_url)
+    if hp is None:
         return False
-    port = parsed.port or 80
+    return hp[0].lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _tcp_listening(proxy_url: str, timeout: float = 0.5) -> bool:
+    hp = _proxy_host_port(proxy_url)
+    if hp is None:
+        return False
+    host, port = hp
     try:
-        with socket.create_connection((host, port), timeout=0.5):
-            return False
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
     except OSError:
-        return True
+        return False
+
+
+def _is_dead_loopback_proxy(proxy_url: str) -> bool:
+    if not is_loopback_proxy(proxy_url):
+        return False
+    return not _tcp_listening(proxy_url)
+
+
+def probe_proxy(proxy_url: str, timeout: float = 6.0) -> bool:
+    """True якщо через проксі можна встановити HTTP (не 402/407/connect fail)."""
+    if not proxy_url:
+        return False
+    if is_loopback_proxy(proxy_url):
+        return _tcp_listening(proxy_url, timeout=min(timeout, 1.0))
+
+    if not _tcp_listening(proxy_url, timeout=min(2.0, timeout)):
+        return False
+
+    try:
+        handler = urllib.request.ProxyHandler(
+            {"http": proxy_url, "https": proxy_url}
+        )
+        opener = urllib.request.build_opener(handler)
+        req = urllib.request.Request(
+            _PROBE_URL,
+            headers={"User-Agent": "marketplace-watcher-proxy-probe/1.0"},
+            method="GET",
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", None) or resp.getcode()
+            # Будь-яка відповідь від origin = тунель живий (навіть 301/404).
+            return int(code or 0) < 500
+    except urllib.error.HTTPError as exc:
+        # 402/407 від проксі-шлюзу = мертвий/немає квоти
+        if exc.code in (402, 407, 403):
+            return False
+        # 4xx від цілі за тунелем — проксі ок
+        return exc.code < 500
+    except Exception as exc:
+        text = str(exc).lower()
+        if any(
+            n in text
+            for n in (
+                "402",
+                "407",
+                "payment required",
+                "tunnel connection failed",
+                "connect tunnel failed",
+                "proxyerror",
+                "timed out",
+                "connection refused",
+            )
+        ):
+            return False
+        logger.debug("Proxy probe soft-fail %s: %s", _redact(proxy_url), exc)
+        return False
 
 
 def save_proxy_list_text(text: str, path: Path | None = None) -> int:
@@ -118,9 +185,7 @@ def save_proxy_list_text(text: str, path: Path | None = None) -> int:
             urls.append(url)
     logger.info("Saved %d proxies to %s", len(urls), path)
     # Не викликати get_pool() тут: під час VintedProxyPool.__init__
-    # (ensure_fresh → download → save) get_pool тримає _POOL_LOCK → дедлок,
-    # і run.py зависає одразу після "Saved N proxies".
-    # __init__ сам зробить self.reload(); для вже живого пулу — reload напряму.
+    # (ensure_fresh → download → save) get_pool тримає _POOL_LOCK → дедлок.
     pool = _POOL
     if pool is not None:
         try:
@@ -187,14 +252,17 @@ def ensure_fresh_proxy_list(*, force: bool = False) -> int | None:
 
 
 class VintedProxyPool:
-    """Round-robin + mark_bad після Datadome/403."""
+    """Preferred Mac + round-robin пул; skip dead; probe живих."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._urls: list[str] = []
         self._index = 0
         self._bad_until: dict[str, float] = {}
+        # cache: url -> (ok, monotonic_expires)
+        self._alive_cache: dict[str, tuple[bool, float]] = {}
         self._mtime: float = 0.0
+        self._probe_lock = threading.Lock()
         try:
             ensure_fresh_proxy_list()
         except Exception:
@@ -205,11 +273,25 @@ class VintedProxyPool:
         path = _list_path()
         mtime = path.stat().st_mtime if path.is_file() else 0.0
         urls = load_proxy_urls(path)
+        pref = preferred_proxy_url()
         with self._lock:
             self._urls = urls
             self._mtime = mtime
             self._index = 0
-        logger.info("Vinted proxy pool: %d URL(s) from %s", len(urls), path)
+            # не чистимо _bad_until / cache повністю — лише зниклі URL
+            known = set(urls)
+            if pref:
+                known.add(pref)
+            self._bad_until = {k: v for k, v in self._bad_until.items() if k in known}
+            self._alive_cache = {
+                k: v for k, v in self._alive_cache.items() if k in known
+            }
+        logger.info(
+            "Vinted proxy pool: %d URL(s) from %s; preferred=%s",
+            len(urls),
+            path,
+            _redact(pref) if pref else "none",
+        )
         return len(urls)
 
     def _maybe_reload_file(self) -> None:
@@ -221,28 +303,140 @@ class VintedProxyPool:
         if mtime > self._mtime:
             self.reload()
 
-    def current(self) -> str | None:
-        self._maybe_reload_file()
-        with self._lock:
-            return self._pick_locked()
+    def _cache_get(self, url: str) -> bool | None:
+        hit = self._alive_cache.get(url)
+        if hit is None:
+            return None
+        ok, exp = hit
+        if time.monotonic() > exp:
+            return None
+        return ok
 
-    def _pick_locked(self) -> str | None:
+    def _cache_set(self, url: str, ok: bool, *, ttl_ok: float = 120.0, ttl_bad: float = 45.0) -> None:
+        ttl = ttl_ok if ok else ttl_bad
+        self._alive_cache[url] = (ok, time.monotonic() + ttl)
+
+    def _is_cooling(self, url: str, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        return self._bad_until.get(url, 0.0) > now
+
+    def _preferred_ready(self) -> str | None:
+        pref = preferred_proxy_url()
+        if not pref:
+            return None
+        now = time.monotonic()
+        if self._is_cooling(pref, now):
+            return None
+        cached = self._cache_get(pref)
+        if cached is True:
+            return pref
+        if cached is False:
+            return None
+        # Живий? (Mac: порт слухає; remote: probe)
+        ok = probe_proxy(pref, timeout=3.0 if is_loopback_proxy(pref) else 6.0)
+        self._cache_set(pref, ok, ttl_ok=60.0, ttl_bad=20.0)
+        if ok:
+            logger.info("Vinted preferred proxy alive: %s", _redact(pref))
+            return pref
+        logger.debug(
+            "Vinted preferred proxy not ready (will use pool): %s",
+            _redact(pref),
+        )
+        return None
+
+    def _pick_from_pool_locked(self) -> str | None:
         if not self._urls:
             return None
         now = time.monotonic()
         n = len(self._urls)
+        candidates: list[str] = []
         for _ in range(n):
             url = self._urls[self._index % n]
             self._index = (self._index + 1) % n
-            if self._bad_until.get(url, 0.0) <= now:
+            if self._is_cooling(url, now):
+                continue
+            cached = self._cache_get(url)
+            if cached is False:
+                continue
+            if cached is True:
                 return url
+            candidates.append(url)
+
+        # Пробуємо кандидатів поза lock (щоб не блокувати mark_bad), але
+        # викликач тримає lock — probe робимо коротко з TCP, повний probe
+        # у current() без lock.
+        for url in candidates:
+            return url
+
+        # Усі в cooldown — найраніший «відігріється»
         return min(self._urls, key=lambda u: self._bad_until.get(u, 0.0))
+
+    def current(self) -> str | None:
+        """Preferred якщо живий, інакше перший живий з пулу."""
+        self._maybe_reload_file()
+        pref = self._preferred_ready()
+        if pref:
+            return pref
+        return self._find_live_pool_proxy()
+
+    def _find_live_pool_proxy(self, max_probes: int = 8) -> str | None:
+        """Round-robin + probe: пропускає мертві/402, повертає перший живий."""
+        probed = 0
+        last_fallback: str | None = None
+        with self._lock:
+            pool_snapshot = list(self._urls)
+            start = self._index
+            n = len(pool_snapshot)
+        if n == 0:
+            # Немає пулу — спробувати preferred навіть якщо cache казав dead
+            # (короткий re-check уже був у _preferred_ready)
+            return preferred_proxy_url()
+
+        for i in range(n):
+            with self._lock:
+                url = pool_snapshot[(start + i) % n]
+                self._index = (start + i + 1) % n
+                if self._is_cooling(url):
+                    continue
+                cached = self._cache_get(url)
+            if cached is False:
+                continue
+            if cached is True:
+                return url
+            last_fallback = url
+            if probed >= max_probes:
+                continue
+            probed += 1
+            ok = probe_proxy(url)
+            with self._lock:
+                self._cache_set(url, ok)
+                if not ok:
+                    # Короткий skip; довгий 402-cooldown ставить parser.mark_bad
+                    self._bad_until[url] = time.monotonic() + 120.0
+            if ok:
+                logger.info(
+                    "Vinted proxy live after probe: %s",
+                    _redact(url),
+                )
+                return url
+            logger.info("Vinted proxy dead/skip: %s", _redact(url))
+
+        if last_fallback:
+            return last_fallback
+        with self._lock:
+            if not self._urls:
+                return None
+            return min(self._urls, key=lambda u: self._bad_until.get(u, 0.0))
 
     def mark_bad(self, proxy_url: str | None, seconds: float = 600.0) -> None:
         if not proxy_url:
             return
+        # Mac tunnel: короткий cooldown — тунель часто піднімають знову
+        if is_loopback_proxy(proxy_url):
+            seconds = min(seconds, 90.0)
         with self._lock:
-            self._bad_until[proxy_url] = time.monotonic() + max(60.0, seconds)
+            self._bad_until[proxy_url] = time.monotonic() + max(30.0, seconds)
+            self._cache_set(proxy_url, False, ttl_bad=min(seconds, 120.0))
             logger.warning(
                 "Vinted proxy cooldown %.0fs: %s",
                 seconds,
@@ -250,26 +444,44 @@ class VintedProxyPool:
             )
 
     def rotate(self) -> str | None:
+        """Наступний живий (після fail поточного). Preferred знову, якщо ожив."""
         self._maybe_reload_file()
-        with self._lock:
-            return self._pick_locked()
+        pref = self._preferred_ready()
+        if pref:
+            return pref
+        return self._find_live_pool_proxy()
 
     def status(self) -> dict:
         self._maybe_reload_file()
         now = time.monotonic()
+        pref = preferred_proxy_url()
+        pref_alive = False
+        if pref:
+            pref_alive = (not self._is_cooling(pref, now)) and (
+                self._cache_get(pref) is not False
+            ) and (
+                _tcp_listening(pref) if is_loopback_proxy(pref) else True
+            )
         with self._lock:
             ready = sum(1 for u in self._urls if self._bad_until.get(u, 0.0) <= now)
-            return {
-                "total": len(self._urls),
-                "ready": ready,
-                "path": str(_list_path()),
-                "url_configured": bool(_list_url()),
-                "file_age_hours": file_age_hours(),
-                "current": _redact(self._pick_locked() or ""),
-            }
+            current = self._pick_from_pool_locked()
+        if pref_alive and pref:
+            current = pref
+        return {
+            "total": len(self._urls),
+            "ready": ready,
+            "preferred": _redact(pref) if pref else "",
+            "preferred_alive": pref_alive,
+            "path": str(_list_path()),
+            "url_configured": bool(_list_url()),
+            "file_age_hours": file_age_hours(),
+            "current": _redact(current or ""),
+        }
 
 
 def _redact(url: str) -> str:
+    if not url:
+        return ""
     if "@" not in url:
         return url
     try:

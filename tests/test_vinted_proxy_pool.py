@@ -3,6 +3,7 @@ from vinted_proxy_pool import (
     ensure_fresh_proxy_list,
     load_proxy_urls,
     parse_proxy_line,
+    preferred_proxy_url,
     save_proxy_list_text,
 )
 
@@ -26,13 +27,15 @@ def test_save_and_pool(tmp_path, monkeypatch):
     n = save_proxy_list_text(text, path)
     assert n == 2
     pool = VintedProxyPool()
+    # без мережі probe може скіпнути обидва — підміняємо на «живі»
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", lambda url, timeout=6.0: True)
     a = pool.current()
     b = pool.rotate()
     assert a and b
     assert a != b or n == 1
 
 
-def test_dead_loopback_proxy_skipped(tmp_path, monkeypatch):
+def test_dead_loopback_not_in_file_pool_but_preferred_kept(tmp_path, monkeypatch):
     path = tmp_path / "proxies.txt"
     path.write_text("1.1.1.1:1000:u:p\n", encoding="utf-8")
     monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
@@ -40,7 +43,56 @@ def test_dead_loopback_proxy_skipped(tmp_path, monkeypatch):
     monkeypatch.delenv("VINTED_PROXY_LIST_URL", raising=False)
     urls = load_proxy_urls(path)
     assert urls == ["http://u:p@1.1.1.1:1000"]
-    assert all("127.0.0.1" not in u for u in urls)
+    assert preferred_proxy_url() == "http://127.0.0.1:18080"
+
+    monkeypatch.setattr(
+        "vinted_proxy_pool.probe_proxy",
+        lambda url, timeout=6.0: "127.0.0.1" not in url,
+    )
+    pool = VintedProxyPool()
+    cur = pool.current()
+    assert cur == "http://u:p@1.1.1.1:1000"
+    st = pool.status()
+    assert st["preferred"] == "http://127.0.0.1:18080"
+    assert st["preferred_alive"] is False
+
+
+def test_preferred_mac_used_when_alive(tmp_path, monkeypatch):
+    path = tmp_path / "proxies.txt"
+    path.write_text("1.1.1.1:1000:u:p\n", encoding="utf-8")
+    monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
+    monkeypatch.setenv("VINTED_HTTP_PROXY", "http://127.0.0.1:18080")
+    monkeypatch.delenv("VINTED_PROXY_LIST_URL", raising=False)
+
+    def fake_probe(url, timeout=6.0):
+        return "127.0.0.1" in url
+
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", fake_probe)
+    monkeypatch.setattr("vinted_proxy_pool._tcp_listening", lambda url, timeout=0.5: "127.0.0.1" in url)
+    pool = VintedProxyPool()
+    assert pool.current() == "http://127.0.0.1:18080"
+    assert pool.status()["preferred_alive"] is True
+
+
+def test_skips_dead_pool_proxies(tmp_path, monkeypatch):
+    path = tmp_path / "proxies.txt"
+    path.write_text(
+        "1.1.1.1:1000:u:p\n2.2.2.2:2000:u:p\n3.3.3.3:3000:u:p\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
+    monkeypatch.delenv("VINTED_HTTP_PROXY", raising=False)
+    monkeypatch.delenv("VINTED_PROXY_LIST_URL", raising=False)
+
+    def fake_probe(url, timeout=6.0):
+        return "2.2.2.2" in url
+
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", fake_probe)
+    pool = VintedProxyPool()
+    assert pool.current() == "http://u:p@2.2.2.2:2000"
+
+
+def test_ensure_fresh_download(tmp_path, monkeypatch):
     path = tmp_path / "proxies.txt"
     monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
     monkeypatch.setenv("VINTED_PROXY_LIST_MAX_AGE_HOURS", "24")

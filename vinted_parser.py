@@ -374,8 +374,14 @@ class VintedParser(Parser):
     def _rotate_proxy_after_connect_fail(self, domain: str, exc: BaseException) -> bool:
         """Позначити поточний проксі bad і скинути сесію. True якщо є наступний."""
         text = str(exc).lower()
-        # 402 від Webshare = план/ліміт — довгий cooldown, не крутити той самий кожні 5с
-        bad_s = 3600.0 if ("402" in text or "payment required" in text) else 300.0
+        # 402 від Webshare = план/ліміт — довгий cooldown.
+        # Інакше коротше, щоб швидко знайти живий з пулу / Mac.
+        if "402" in text or "payment required" in text:
+            bad_s = 3600.0
+        elif "407" in text:
+            bad_s = 1800.0
+        else:
+            bad_s = 180.0
         logger.warning(
             "Vinted %s proxy connect failed (%s) — rotate (cooldown %.0fs)",
             domain,
@@ -384,15 +390,33 @@ class VintedParser(Parser):
         )
         self._mark_proxy_bad(domain, seconds=bad_s)
         self._drop_session(domain)
-        nxt = self._current_proxy_url()
+        # rotate() знову перевірить Mac і пробне наступні живі з пулу
+        try:
+            from vinted_proxy_pool import get_pool
+
+            nxt = get_pool().rotate()
+        except Exception:
+            nxt = self._current_proxy_url()
         return bool(nxt)
+
+    def _proxy_retry_budget(self) -> int:
+        try:
+            from vinted_proxy_pool import get_pool
+
+            st = get_pool().status()
+            # preferred + ready pool, але не менше 5 і не більше 15
+            n = int(st.get("ready") or 0) + (1 if st.get("preferred") else 0)
+            return max(5, min(15, n or 5))
+        except Exception:
+            return 5
 
     def _fetch_with_proxy_retries(
         self, domain: str, do_get
     ):
         """Кілька спроб з ротацією проксі; ніколи не кидає CurlError назовні."""
         last_exc: BaseException | None = None
-        for attempt in range(1, 6):
+        budget = self._proxy_retry_budget()
+        for attempt in range(1, budget + 1):
             try:
                 return do_get()
             except Exception as exc:
@@ -410,9 +434,10 @@ class VintedParser(Parser):
                     )
                     return None
                 logger.info(
-                    "Vinted %s: proxy retry %s/5 after %s",
+                    "Vinted %s: proxy retry %s/%s after %s",
                     domain,
                     attempt,
+                    budget,
                     type(exc).__name__,
                 )
         logger.warning(

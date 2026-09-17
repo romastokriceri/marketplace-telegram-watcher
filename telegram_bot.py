@@ -1316,13 +1316,22 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
     st = vpp.get_pool().status()
     age = st.get("file_age_hours")
     age_s = f"{age:.1f}h" if isinstance(age, (int, float)) else "—"
+    pref = st.get("preferred") or "—"
+    pref_s = (
+        f"{'🟢' if st.get('preferred_alive') else '🔴'} <code>{pref}</code>"
+        if st.get("preferred")
+        else "—"
+    )
     await update.effective_message.reply_text(
         "🌐 <b>Vinted proxy pool</b>\n"
-        f"Ready: {st['ready']}/{st['total']}\n"
+        f"Mac/preferred: {pref_s}\n"
+        f"Pool ready: {st['ready']}/{st['total']}\n"
         f"Current: <code>{st['current'] or '—'}</code>\n"
         f"File: <code>{st['path']}</code> (age {age_s})\n"
         f"URL in .env: {'yes' if st.get('url_configured') else 'no'}\n\n"
         "Авто: старт + щодня з <code>VINTED_PROXY_LIST_URL</code>.\n"
+        "Якщо Mac-тунель мертвий — трафік через живі з пулу; "
+        "коли знову слухає — preferred повертається сам.\n"
         "<code>/vinted_proxies refresh</code> — зараз\n"
         "<code>/vinted_proxies upload</code> — рідко, файл вручну\n"
         "<code>/vinted_proxies cancel</code>",
