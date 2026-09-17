@@ -122,7 +122,7 @@ def _is_dead_loopback_proxy(proxy_url: str) -> bool:
 
 
 def probe_proxy(proxy_url: str, timeout: float = 6.0) -> bool:
-    """True якщо через проксі можна встановити HTTP (не 402/407/connect fail)."""
+    """True якщо через проксі можна CONNECT (HTTPS) — ловить Webshare 402."""
     if not proxy_url:
         return False
     if is_loopback_proxy(proxy_url):
@@ -131,26 +131,31 @@ def probe_proxy(proxy_url: str, timeout: float = 6.0) -> bool:
     if not _tcp_listening(proxy_url, timeout=min(2.0, timeout)):
         return False
 
+    # HTTPS probe: саме CONNECT до 443 ловить «response 402» від Webshare.
+    # Звичайний HTTP GET на 1.1.1.1 може пройти, а Vinted HTTPS — ні.
+    https_probe = (
+        os.getenv("VINTED_PROXY_HTTPS_PROBE_URL", "https://www.google.com/")
+        .strip()
+        or "https://www.google.com/"
+    )
     try:
         handler = urllib.request.ProxyHandler(
             {"http": proxy_url, "https": proxy_url}
         )
         opener = urllib.request.build_opener(handler)
         req = urllib.request.Request(
-            _PROBE_URL,
+            https_probe,
             headers={"User-Agent": "marketplace-watcher-proxy-probe/1.0"},
-            method="GET",
+            method="HEAD",
         )
         with opener.open(req, timeout=timeout) as resp:
             code = getattr(resp, "status", None) or resp.getcode()
-            # Будь-яка відповідь від origin = тунель живий (навіть 301/404).
             return int(code or 0) < 500
     except urllib.error.HTTPError as exc:
-        # 402/407 від проксі-шлюзу = мертвий/немає квоти
-        if exc.code in (402, 407, 403):
+        if exc.code in (402, 407):
             return False
-        # 4xx від цілі за тунелем — проксі ок
-        return exc.code < 500
+        # 403/404 від origin за живим тунелем — проксі ок
+        return exc.code not in (402, 407) and exc.code < 500
     except Exception as exc:
         text = str(exc).lower()
         if any(
@@ -164,11 +169,30 @@ def probe_proxy(proxy_url: str, timeout: float = 6.0) -> bool:
                 "proxyerror",
                 "timed out",
                 "connection refused",
+                "could not connect",
             )
         ):
             return False
-        logger.debug("Proxy probe soft-fail %s: %s", _redact(proxy_url), exc)
-        return False
+        # Fallback: дешевий HTTP (якщо HTTPS probe блокує ціль, не проксі)
+        try:
+            handler = urllib.request.ProxyHandler(
+                {"http": proxy_url, "https": proxy_url}
+            )
+            opener = urllib.request.build_opener(handler)
+            req = urllib.request.Request(
+                _PROBE_URL,
+                headers={"User-Agent": "marketplace-watcher-proxy-probe/1.0"},
+                method="GET",
+            )
+            with opener.open(req, timeout=timeout) as resp:
+                code = getattr(resp, "status", None) or resp.getcode()
+                return int(code or 0) < 500
+        except Exception as exc2:
+            text2 = str(exc2).lower()
+            if any(n in text2 for n in ("402", "407", "payment required", "tunnel")):
+                return False
+            logger.debug("Proxy probe soft-fail %s: %s", _redact(proxy_url), exc2)
+            return False
 
 
 def save_proxy_list_text(text: str, path: Path | None = None) -> int:

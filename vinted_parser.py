@@ -254,7 +254,11 @@ class VintedParser(Parser):
                 "TLS fingerprint часто ловить 403; "
                 "venv\\Scripts\\python.exe -m pip install curl_cffi"
             )
-        self._bootstrap_session(self.DEFAULT_DOMAIN, force=True)
+        try:
+            self._bootstrap_session(self.DEFAULT_DOMAIN, force=True)
+        except Exception as exc:
+            # Нічний diagnostics / старт не повинні падати на 402 проксі.
+            logger.warning("Vinted initial bootstrap soft-fail: %s", exc)
 
     def _host_for(self, domain: str) -> str:
         return self.DOMAIN_HOSTS.get(domain, self.DOMAIN_HOSTS[self.DEFAULT_DOMAIN])
@@ -517,107 +521,102 @@ class VintedParser(Parser):
         if not force and now - last < self.session_ttl_seconds:
             return True
 
-        session = self._get_session(domain)
         host = self._host_for(domain)
         url = f"https://www.{host}/"
-        try:
-            response = self._session_get(
-                session,
-                url,
-                headers=self.BOOTSTRAP_HEADERS,
-                timeout=20,
-            )
-        except Exception as exc:
-            if self._is_proxy_connect_error(exc):
-                if self._rotate_proxy_after_connect_fail(domain, exc):
-                    try:
-                        session = self._get_session(domain)
-                        response = self._session_get(
-                            session,
-                            url,
-                            headers=self.BOOTSTRAP_HEADERS,
-                            timeout=20,
-                        )
-                    except Exception as exc2:
-                        self._apply_block_cooldown(
-                            domain,
-                            0,
-                            base_seconds=min(120.0, self.DEFAULT_403_COOLDOWN_SECONDS),
-                        )
-                        self._log_block_error(
-                            domain,
-                            "Vinted session bootstrap still failing after proxy rotate (%s): %s",
-                            host,
-                            exc2,
-                        )
-                        return False
-                else:
+        budget = self._proxy_retry_budget()
+        last_exc: BaseException | None = None
+
+        for attempt in range(1, budget + 1):
+            session = self._get_session(domain)
+            try:
+                response = self._session_get(
+                    session,
+                    url,
+                    headers=self.BOOTSTRAP_HEADERS,
+                    timeout=20,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if self._is_proxy_connect_error(exc):
+                    if not self._rotate_proxy_after_connect_fail(domain, exc):
+                        break
+                    logger.info(
+                        "Vinted bootstrap %s proxy retry %s/%s after %s",
+                        domain,
+                        attempt,
+                        budget,
+                        type(exc).__name__,
+                    )
+                    continue
+                if isinstance(exc, RequestException):
+                    status = 0
+                    resp = getattr(exc, "response", None)
+                    if resp is not None:
+                        status = self._http_status(resp)
+                    if status not in self.BLOCK_HTTP_STATUSES and status == 0:
+                        text = str(exc)
+                        for code in (403, 401, 404, 407, 451, 503):
+                            if str(code) in text:
+                                status = code
+                                break
                     self._apply_block_cooldown(
                         domain,
-                        0,
-                        base_seconds=min(120.0, self.DEFAULT_403_COOLDOWN_SECONDS),
+                        status or 403,
+                        base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS,
                     )
-                    self._log_block_error(
-                        domain,
-                        "Vinted session bootstrap failed for %s (no proxy left): %s",
+                    logger.warning(
+                        "Vinted session bootstrap failed for %s: %s",
                         host,
                         exc,
                     )
                     return False
-            elif isinstance(exc, RequestException):
-                status = 0
-                resp = getattr(exc, "response", None)
-                if resp is not None:
-                    status = self._http_status(resp)
-                if status not in self.BLOCK_HTTP_STATUSES and status == 0:
-                    text = str(exc)
-                    for code in (403, 401, 404, 407, 451, 503):
-                        if str(code) in text:
-                            status = code
-                            break
-                self._apply_block_cooldown(
-                    domain,
-                    status or 403,
-                    base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS,
+                logger.warning(
+                    "Vinted session bootstrap unexpected error for %s: %s",
+                    host,
+                    exc,
                 )
-                self._log_block_error(
-                    domain,
+                return False
+
+            status = self._http_status(response)
+            if status in self.BLOCK_HTTP_STATUSES:
+                self._apply_block_cooldown(domain, status)
+                logger.warning(
+                    "Vinted session bootstrap HTTP %s for %s",
+                    status,
+                    host,
+                )
+                return False
+
+            try:
+                response.raise_for_status()
+            except RequestException as exc:
+                self._apply_block_cooldown(
+                    domain, status or 0, base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS
+                )
+                logger.warning(
                     "Vinted session bootstrap failed for %s: %s",
                     host,
                     exc,
                 )
                 return False
-            else:
-                raise
 
-        status = self._http_status(response)
-        if status in self.BLOCK_HTTP_STATUSES:
-            self._apply_block_cooldown(domain, status)
-            self._log_block_error(
-                domain,
-                "Vinted session bootstrap HTTP %s for %s",
-                status,
-                host,
-            )
-            return False
+            self._apply_csrf_headers(session, domain)
+            self._bootstrapped_at[domain] = time.monotonic()
+            self._clear_block_streak(domain)
+            return True
 
-        try:
-            response.raise_for_status()
-        except RequestException as exc:
-            self._apply_block_cooldown(
-                domain, status or 0, base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS
-            )
-            self._log_block_error(
-                domain,
-                "Vinted session bootstrap failed for %s: %s",
-                host,
-                exc,
-            )
-            return False
-
-        self._apply_csrf_headers(session, domain)
-        self._bootstrapped_at[domain] = now
-        return True
+        self._apply_block_cooldown(
+            domain,
+            0,
+            base_seconds=min(120.0, self.DEFAULT_403_COOLDOWN_SECONDS),
+        )
+        logger.warning(
+            "Vinted session bootstrap proxy exhausted for %s after %s tries: %s",
+            host,
+            budget,
+            last_exc,
+        )
+        return False
 
     def _params(
         self,
@@ -675,8 +674,26 @@ class VintedParser(Parser):
     def _fetch_raw_sync(
         self, params: dict[str, str | int | float], domain: str
     ) -> list[dict]:
-        with self._lock_for(domain):
-            return self._fetch_raw_sync_locked(params, domain)
+        try:
+            with self._lock_for(domain):
+                return self._fetch_raw_sync_locked(params, domain)
+        except Exception as exc:
+            if self._is_proxy_connect_error(exc):
+                logger.warning(
+                    "Vinted %s fetch aborted (proxy): %s", domain, exc
+                )
+                return []
+            # curl_cffi / мережа — не валити scheduler ERROR traceback
+            mod = type(exc).__module__ or ""
+            name = type(exc).__name__
+            if (
+                "curl_cffi" in mod
+                or name in {"CurlError", "RequestsError", "ProxyError", "ConnectionError"}
+                or "curl: (" in str(exc).lower()
+            ):
+                logger.warning("Vinted %s fetch soft-fail (%s): %s", domain, name, exc)
+                return []
+            raise
 
     def _fetch_raw_sync_locked(
         self, params: dict[str, str | int | float], domain: str

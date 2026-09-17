@@ -446,14 +446,18 @@ class Scheduler:
                 "ProxyError",
                 "CurlError",
                 "RequestsError",
+                "RequestException",
+                "ConnectionError",
             } or "ConnectError" in msg or "All connection attempts failed" in msg or (
                 "curl: (7)" in msg.lower()
+                or "curl: (" in msg.lower()
                 or "connect tunnel failed" in msg.lower()
                 or "response 402" in msg.lower()
+                or "could not connect to server" in msg.lower()
             )
-            # httpx обгортає в httpx.ConnectError / RequestError
+            # httpx / curl_cffi обгортки
             mod = type(exc).__module__ or ""
-            if "httpx" in mod or "httpcore" in mod:
+            if "httpx" in mod or "httpcore" in mod or "curl_cffi" in mod:
                 transient = True
             if transient:
                 logger.warning(
