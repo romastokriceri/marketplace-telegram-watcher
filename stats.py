@@ -11,6 +11,7 @@ DEFAULT_STATS_DB_PATH = "stats.db"
 EVENT_ITEM_FOUND = "item_found"
 EVENT_ITEM_POSTED = "item_posted"
 EVENT_ITEM_AI_FILTERED = "item_ai_filtered"
+EVENT_ITEM_FILTERED = "item_filtered"  # detail: seller|text|photo|ai|age
 EVENT_SNIPE_OUTCOME = "snipe_outcome"
 EVENT_ERROR = "error"
 
@@ -172,11 +173,34 @@ async def record_item_posted_async(
 
 
 def record_item_ai_filtered(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
-    record_event(EVENT_ITEM_AI_FILTERED, platform=platform, db_path=db_path)
+    record_item_filtered(platform, "ai", db_path=db_path)
 
 
 async def record_item_ai_filtered_async(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
-    await record_event_async(EVENT_ITEM_AI_FILTERED, platform=platform, db_path=db_path)
+    await record_item_filtered_async(platform, "ai", db_path=db_path)
+
+
+def record_item_filtered(
+    platform: str,
+    reason: str,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> None:
+    """reason: seller | text | photo | ai | age"""
+    record_event(EVENT_ITEM_FILTERED, platform=platform, detail=reason, db_path=db_path)
+    if reason == "ai":
+        record_event(EVENT_ITEM_AI_FILTERED, platform=platform, db_path=db_path)
+
+
+async def record_item_filtered_async(
+    platform: str,
+    reason: str,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+) -> None:
+    await record_event_async(
+        EVENT_ITEM_FILTERED, platform=platform, detail=reason, db_path=db_path
+    )
+    if reason == "ai":
+        await record_event_async(EVENT_ITEM_AI_FILTERED, platform=platform, db_path=db_path)
 
 
 def record_snipe_outcome(status: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
@@ -323,45 +347,89 @@ def last_item_posted_at(db_path: str = DEFAULT_STATS_DB_PATH) -> datetime | None
     return last_event_at(EVENT_ITEM_POSTED, db_path)
 
 
+def counts_since_local_midnight(
+    event_type: str,
+    db_path: str = DEFAULT_STATS_DB_PATH,
+    *,
+    tz_name: str = "Europe/Berlin",
+    detail: str | None = None,
+) -> dict[str, int]:
+    """Події з локальної півночі (календарний день)."""
+    init_stats_db(db_path)
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = timezone.utc
+    now_local = datetime.now(tz)
+    start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_utc = start_local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    if detail is None:
+        sql = """
+            SELECT platform, COUNT(*)
+            FROM events
+            WHERE event_type = ? AND datetime(created_at) >= datetime(?)
+            GROUP BY platform
+            """
+        params: tuple = (event_type, start_utc)
+    else:
+        sql = """
+            SELECT platform, COUNT(*)
+            FROM events
+            WHERE event_type = ? AND detail = ?
+              AND datetime(created_at) >= datetime(?)
+            GROUP BY platform
+            """
+        params = (event_type, detail, start_utc)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {platform: int(count) for platform, count in rows}
+
+
 def daily_summary(
     platforms: tuple[str, ...] = ("ebay", "vinted", "kleinanzeigen"),
     since_hours: float = 24.0,
     db_path: str = DEFAULT_STATS_DB_PATH,
     *,
     rate_window_minutes: float = 60.0,
+    tz_name: str = "Europe/Berlin",
 ) -> dict:
-    """Один словник з усім, що потрібно для тексту /stats — щоб не збирати
-    кожну цифру окремим викликом у telegram_bot.py:
-
-    {
-      "requests_per_minute": {"ebay": N, ...},  # остання 1 хв (legacy)
-      "avg_rpm_hour":        {"ebay": float, ...},  # середнє за rate_window
-      "requests_last_hour":  {"ebay": N, ...},
-      "items_found":         {...за since_hours...},
-      "items_posted":        {...},
-      "items_posted_hour":   {...за 1 год...},
-      "items_ai_filtered":   {...},
-      "ebay_auctions_posted": N,       # за since_hours
-      "ebay_auctions_hour":   N,       # за останню годину
-      "snipe_outcomes":      {"fired": N, "failed": N, "cancelled": N},
-      "errors":              {source: N, ...},
-      "rate_window_minutes": float,
-    }
-    """
+    """Агрегати для /stats."""
     found = counts_per_platform(EVENT_ITEM_FOUND, since_hours, db_path)
     posted = counts_per_platform(EVENT_ITEM_POSTED, since_hours, db_path)
     posted_hour = counts_per_platform(EVENT_ITEM_POSTED, 1.0, db_path)
+    posted_today = counts_since_local_midnight(
+        EVENT_ITEM_POSTED, db_path, tz_name=tz_name
+    )
     ai_filtered = counts_per_platform(EVENT_ITEM_AI_FILTERED, since_hours, db_path)
+    filtered_today = counts_since_local_midnight(
+        EVENT_ITEM_FILTERED, db_path, tz_name=tz_name
+    )
+    # legacy AI-only rows without item_filtered
+    ai_today = counts_since_local_midnight(
+        EVENT_ITEM_AI_FILTERED, db_path, tz_name=tz_name
+    )
     auctions = counts_per_platform(
         EVENT_ITEM_POSTED, since_hours, db_path, detail="AUCTION"
     )
     auctions_hour = counts_per_platform(
         EVENT_ITEM_POSTED, 1.0, db_path, detail="AUCTION"
     )
+    auctions_today = counts_since_local_midnight(
+        EVENT_ITEM_POSTED, db_path, tz_name=tz_name, detail="AUCTION"
+    )
     window = max(1.0, float(rate_window_minutes))
 
     def _fill(d: dict[str, int]) -> dict[str, int]:
         return {p: d.get(p, 0) for p in platforms}
+
+    filtered_merged: dict[str, int] = {}
+    for p in platforms:
+        if filtered_today.get(p, 0):
+            filtered_merged[p] = filtered_today[p]
+        else:
+            filtered_merged[p] = ai_today.get(p, 0)
 
     return {
         "requests_per_minute": {p: requests_per_minute(p, db_path) for p in platforms},
@@ -375,10 +443,14 @@ def daily_summary(
         "items_found": _fill(found),
         "items_posted": _fill(posted),
         "items_posted_hour": _fill(posted_hour),
+        "items_posted_today": _fill(posted_today),
         "items_ai_filtered": _fill(ai_filtered),
+        "items_filtered_today": _fill(filtered_merged),
         "ebay_auctions_posted": int(auctions.get("ebay", 0)),
         "ebay_auctions_hour": int(auctions_hour.get("ebay", 0)),
+        "ebay_auctions_today": int(auctions_today.get("ebay", 0)),
         "snipe_outcomes": snipe_outcome_counts(since_hours, db_path),
         "errors": error_counts(since_hours, db_path),
         "rate_window_minutes": window,
+        "stats_day_tz": tz_name,
     }

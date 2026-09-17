@@ -156,8 +156,9 @@ async def test_place_bid_failure_raises():
 @pytest.mark.asyncio
 async def test_sniper_fire_marks_fired(tmp_path):
     import snipes_db
-    from ebay_sniper import _fire
-    from ebay_trading import PlaceOfferResult
+    from datetime import datetime, timezone
+    from ebay_sniper import _fire_trend_bid
+    from ebay_trading import ItemStatus, PlaceOfferResult
     from types import SimpleNamespace
 
     db = str(tmp_path / "snipes.db")
@@ -181,17 +182,29 @@ async def test_sniper_fire_marks_fired(tmp_path):
         owner_chat_id=1,
         ebay_environment="sandbox",
     )
+    status = ItemStatus(
+        item_id="999",
+        title="t",
+        end_time=datetime(2026, 9, 12, 20, 0, tzinfo=timezone.utc),
+        current_price=5.0,
+        currency="EUR",
+        bid_count=2,
+        listing_status="Active",
+    )
 
     with (
         patch("ebay_sniper.ensure_fresh_token", AsyncMock(return_value="tok")),
+        patch("ebay_sniper.get_item_status", AsyncMock(return_value=status)),
         patch(
             "ebay_sniper.place_bid",
             AsyncMock(return_value=PlaceOfferResult(ack="Success", errors=[])),
         ),
+        patch("ebay_sniper._resolve_outcome", AsyncMock()),
         patch("ebay_sniper._notify_owner_and_admin", AsyncMock()),
         patch("ebay_sniper.stats.record_snipe_outcome_async", AsyncMock()),
+        patch("ebay_sniper.asyncio.sleep", AsyncMock()),
     ):
-        await _fire(snipe, config)
+        await _fire_trend_bid(snipe, config)
 
     assert snipes_db.get_snipe(sid, db).status == snipes_db.STATUS_FIRED
 
@@ -199,7 +212,7 @@ async def test_sniper_fire_marks_fired(tmp_path):
 @pytest.mark.asyncio
 async def test_sniper_fire_no_token_fails(tmp_path):
     import snipes_db
-    from ebay_sniper import _fire
+    from ebay_sniper import _fire_trend_bid
     from types import SimpleNamespace
 
     db = str(tmp_path / "snipes.db")
@@ -227,5 +240,5 @@ async def test_sniper_fire_no_token_fails(tmp_path):
         patch("ebay_sniper._notify_owner_and_admin", AsyncMock()),
         patch("ebay_sniper.stats.record_snipe_outcome_async", AsyncMock()),
     ):
-        await _fire(snipes_db.get_snipe(sid, db), config)
+        await _fire_trend_bid(snipes_db.get_snipe(sid, db), config)
     assert snipes_db.get_snipe(sid, db).status == snipes_db.STATUS_FAILED

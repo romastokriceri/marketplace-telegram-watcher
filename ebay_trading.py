@@ -1,15 +1,7 @@
-"""
-Тонкий клієнт для XML-based eBay Trading API.
+"""Тонкий клієнт для XML-based eBay Trading API (GetItem / PlaceOffer / GetUser)."""
 
-Використовується сніпером (ebay_sniper.py) і командою /snipe в telegram_bot.py
-для двох викликів:
-    - GetItemStatus  — дізнатись item_end_time / поточну ціну лота
-    - PlaceOffer     — власне зробити ставку (Action=Bid, Offer.MaxBid=...)
+from __future__ import annotations
 
-Авторизація — через X-EBAY-API-IAF-TOKEN (OAuth user access token, той самий,
-що зберігається в accounts_db для платформи "ebay"), а не через застарілий
-eBayAuthToken у тілі запиту.
-"""
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,18 +13,9 @@ logger = logging.getLogger(__name__)
 
 TRADING_API_URL_PRODUCTION = "https://api.ebay.com/ws/api.dll"
 TRADING_API_URL_SANDBOX = "https://api.sandbox.ebay.com/ws/api.dll"
-
-# Актуальна версія Trading API станом на впровадження — за потреби підняти,
-# звірившись з https://developer.ebay.com/api-docs/user-guides/static/trading-user-guide/version.html
 TRADING_API_COMPATIBILITY_LEVEL = "1423"
-
 NS = "urn:ebay:apis:eBLBaseComponents"
 
-# Ті самі короткі коди маркетплейсу, що й у ebay_parser.MARKETPLACE_IDS
-# (de/uk/fr/us/...), перетворені на числовий Trading API SiteID. Без цього
-# GetItemStatus/PlaceOffer завжди йшли на SiteID Німеччини (77), незалежно
-# від того, на якому реальному маркетплейсі виставлений лот — офіційні
-# значення звірені з developer.ebay.com/DevZone/XML/docs/Reference/ebay/types/SiteCodeType.html
 SITE_IDS_BY_MARKETPLACE = {
     "us": "0",
     "uk": "3",
@@ -44,6 +27,42 @@ SITE_IDS_BY_MARKETPLACE = {
     "ch": "193",
 }
 DEFAULT_SITE_ID = "77"
+
+EBAY_HOST_BY_MARKETPLACE = {
+    "de": "www.ebay.de",
+    "uk": "www.ebay.co.uk",
+    "us": "www.ebay.com",
+    "fr": "www.ebay.fr",
+    "it": "www.ebay.it",
+    "es": "www.ebay.es",
+    "at": "www.ebay.at",
+    "ch": "www.ebay.ch",
+}
+
+
+class EbayTradingError(Exception):
+    """Trading API повернув Ack=Failure або HTTP-помилку."""
+
+
+@dataclass(frozen=True)
+class ItemStatus:
+    item_id: str
+    title: str | None
+    end_time: datetime  # UTC
+    current_price: float | None
+    currency: str | None
+    bid_count: int
+    listing_status: str  # Active / Completed / Ended …
+    high_bidder_user_id: str | None = None
+    minimum_to_bid: float | None = None
+
+
+@dataclass(frozen=True)
+class PlaceOfferResult:
+    ack: str
+    errors: list[str]
+    high_bidder_user_id: str | None = None
+    current_price: float | None = None
 
 
 def resolve_site_id(marketplace: str | None) -> str:
@@ -59,25 +78,71 @@ def resolve_site_id(marketplace: str | None) -> str:
     return site_id
 
 
-class EbayTradingError(Exception):
-    """Trading API повернув Ack=Failure або HTTP-помилку."""
+def auction_item_url(item_id: str, marketplace: str = "de") -> str:
+    host = EBAY_HOST_BY_MARKETPLACE.get((marketplace or "de").lower(), "www.ebay.de")
+    return f"https://{host}/itm/{item_id}"
 
 
-@dataclass(frozen=True)
-class ItemStatus:
-    item_id: str
-    title: str | None
-    end_time: datetime  # UTC
-    current_price: float | None
-    currency: str | None
-    bid_count: int
-    listing_status: str  # напр. "Active", "Completed"
+def auction_pay_hint_url(item_id: str, marketplace: str = "de") -> str:
+    """Після виграшу: сторінка лоту з Pay Now (повний Order API без buy.order недоступний)."""
+    return auction_item_url(item_id, marketplace)
 
 
-@dataclass(frozen=True)
-class PlaceOfferResult:
-    ack: str  # "Success" | "Warning" | "Failure"
-    errors: list[str]
+def bid_increment(price: float) -> float:
+    """Типові кроки eBay (спрощено для EU/US)."""
+    if price < 1:
+        return 0.05
+    if price < 5:
+        return 0.20
+    if price < 25:
+        return 0.50
+    if price < 100:
+        return 1.00
+    if price < 250:
+        return 2.50
+    if price < 500:
+        return 5.00
+    if price < 1000:
+        return 10.00
+    if price < 2500:
+        return 25.00
+    if price < 5000:
+        return 50.00
+    return 100.00
+
+
+def compute_trend_bid(
+    *,
+    current_price: float | None,
+    max_bid: float,
+    bid_count: int = 0,
+    minimum_to_bid: float | None = None,
+) -> float | None:
+    """Сума MaxBid для PlaceOffer: достатньо для тренду, не вище ліміту юзера.
+
+    eBay proxy-bidding все одно підніме лише до потрібного рівня ≤ MaxBid.
+    Якщо мінімум для ставки вже > max_bid — None (не стріляти).
+    """
+    if max_bid <= 0:
+        return None
+    floor = minimum_to_bid
+    if floor is None and current_price is not None:
+        # +1 крок зараз; при високій активності +2–3 кроки
+        steps = 1
+        if bid_count >= 10:
+            steps = 3
+        elif bid_count >= 4:
+            steps = 2
+        floor = current_price
+        for _ in range(steps):
+            floor = round(floor + bid_increment(floor), 2)
+    if floor is None:
+        return round(max_bid, 2)
+    if floor > max_bid + 1e-9:
+        return None
+    # Ceiling = max_bid (proxy не переплатить). Не ставимо floor як MaxBid,
+    # бо тоді при догоні програємо; MaxBid=ліміт юзера, eBay візьме мінімум.
+    return round(max_bid, 2)
 
 
 def _endpoint(environment: str) -> str:
@@ -95,8 +160,44 @@ def _headers(call_name: str, iaf_token: str, site_id: str) -> dict:
 
 
 def _parse_dt(raw: str) -> datetime:
-    # eBay віддає ISO8601 з "Z" — datetime.fromisoformat не любить "Z" до 3.11
     return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _extract_errors(root: ET.Element) -> list[str]:
+    out = []
+    for err in root.findall(f".//{{{NS}}}Errors"):
+        msg = err.find(f"{{{NS}}}LongMessage")
+        code = err.find(f"{{{NS}}}ErrorCode")
+        if msg is not None and msg.text:
+            out.append(f"[{code.text if code is not None else '?'}] {msg.text}")
+    return out
+
+
+async def get_my_ebay_user_id(
+    iaf_token: str,
+    environment: str = "production",
+    marketplace: str = "de",
+    timeout: float = 10.0,
+) -> str | None:
+    site_id = resolve_site_id(marketplace)
+    body = f"""<?xml version="1.0" encoding="utf-8"?>
+<GetUserRequest xmlns="{NS}">
+  <DetailLevel>ReturnSummary</DetailLevel>
+</GetUserRequest>"""
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            _endpoint(environment),
+            headers=_headers("GetUser", iaf_token, site_id),
+            content=body.encode("utf-8"),
+        )
+    resp.raise_for_status()
+    root = ET.fromstring(resp.text)
+    ack = root.find(f".//{{{NS}}}Ack")
+    if ack is None or ack.text not in ("Success", "Warning"):
+        logger.warning("GetUser failed: %s", _extract_errors(root))
+        return None
+    user_id = root.find(f".//{{{NS}}}User/{{{NS}}}UserID")
+    return user_id.text if user_id is not None and user_id.text else None
 
 
 async def get_item_status(
@@ -106,13 +207,12 @@ async def get_item_status(
     marketplace: str = "de",
     timeout: float = 10.0,
 ) -> ItemStatus:
-    """GetItemStatus — легкий виклик, щоб дізнатись час завершення й поточну ціну.
-    Не потребує прав продавця; працює і для чужих лотів."""
     site_id = resolve_site_id(marketplace)
     body = f"""<?xml version="1.0" encoding="utf-8"?>
 <GetItemRequest xmlns="{NS}">
   <ItemID>{item_id}</ItemID>
   <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeItemSpecifics>false</IncludeItemSpecifics>
 </GetItemRequest>"""
 
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -140,6 +240,8 @@ async def get_item_status(
     bid_count_el = item.find(f"{{{NS}}}SellingStatus/{{{NS}}}BidCount")
     status_el = item.find(f"{{{NS}}}SellingStatus/{{{NS}}}ListingStatus")
     title_el = item.find(f"{{{NS}}}Title")
+    high_el = item.find(f"{{{NS}}}SellingStatus/{{{NS}}}HighBidder/{{{NS}}}UserID")
+    min_bid_el = item.find(f"{{{NS}}}SellingStatus/{{{NS}}}MinimumToBid")
 
     if end_time_el is None or end_time_el.text is None:
         raise EbayTradingError("GetItem: EndTime missing — is this really an auction?")
@@ -152,6 +254,10 @@ async def get_item_status(
         currency=price_el.get("currencyID") if price_el is not None else None,
         bid_count=int(bid_count_el.text) if bid_count_el is not None and bid_count_el.text else 0,
         listing_status=status_el.text if status_el is not None else "Unknown",
+        high_bidder_user_id=high_el.text if high_el is not None else None,
+        minimum_to_bid=(
+            float(min_bid_el.text) if min_bid_el is not None and min_bid_el.text else None
+        ),
     )
 
 
@@ -164,9 +270,7 @@ async def place_bid(
     marketplace: str = "de",
     timeout: float = 8.0,
 ) -> PlaceOfferResult:
-    """PlaceOffer з Action=Bid — eBay сам виконує проксі-ставку до max_bid.
-    Короткий timeout навмисно: в момент пострілу довге очікування шкідливіше
-    за помилку, яку можна retry-нути ще раз до кінця аукціону."""
+    """PlaceOffer Action=Bid — eBay proxy-ставка до max_bid."""
     site_id = resolve_site_id(marketplace)
     body = f"""<?xml version="1.0" encoding="utf-8"?>
 <PlaceOfferRequest xmlns="{NS}">
@@ -190,18 +294,14 @@ async def place_bid(
     ack_el = root.find(f".//{{{NS}}}Ack")
     ack = ack_el.text if ack_el is not None else "Failure"
     errors = _extract_errors(root)
-
     if ack == "Failure":
         raise EbayTradingError("; ".join(errors) or "PlaceOffer: unknown failure")
 
-    return PlaceOfferResult(ack=ack, errors=errors)
-
-
-def _extract_errors(root: ET.Element) -> list[str]:
-    out = []
-    for err in root.findall(f".//{{{NS}}}Errors"):
-        msg = err.find(f"{{{NS}}}LongMessage")
-        code = err.find(f"{{{NS}}}ErrorCode")
-        if msg is not None and msg.text:
-            out.append(f"[{code.text if code is not None else '?'}] {msg.text}")
-    return out
+    high = root.find(f".//{{{NS}}}HighBidder/{{{NS}}}UserID")
+    price = root.find(f".//{{{NS}}}CurrentPrice")
+    return PlaceOfferResult(
+        ack=ack,
+        errors=errors,
+        high_bidder_user_id=high.text if high is not None else None,
+        current_price=float(price.text) if price is not None and price.text else None,
+    )

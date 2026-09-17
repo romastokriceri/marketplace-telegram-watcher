@@ -13,8 +13,14 @@ import logging
 import re
 from datetime import datetime
 
-from telegram import Update
-from telegram.ext import CommandHandler, ContextTypes
+from telegram import ForceReply, Update
+from telegram.ext import (
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 import accounts_db
 import snipes_db
@@ -31,6 +37,7 @@ logger = logging.getLogger(__name__)
 # eBay item ID: у /itm/<...>/<id> або /itm/<id>; іноді юзер просто кине число
 ITEM_ID_IN_URL_RE = re.compile(r"/itm/(?:[^/?]+/)?(\d+)")
 BARE_ITEM_ID_RE = re.compile(r"^\d{9,15}$")
+SNIPE_ASK_RE = re.compile(r"^snipe:ask:(\d{9,15}):([a-z]{2})$")
 
 # Домен посилання -> той самий короткий код маркетплейсу, що й
 # ebay_parser.MARKETPLACE_IDS / ebay_trading.SITE_IDS_BY_MARKETPLACE.
@@ -47,6 +54,7 @@ EBAY_DOMAIN_TO_MARKETPLACE = {
     "ebay.ch": "ch",
 }
 DEFAULT_MARKETPLACE = "de"
+AWAITING_SNIPE_KEY = "awaiting_snipe"
 
 
 def parse_ebay_item_id(text: str) -> str | None:
@@ -71,6 +79,71 @@ def parse_ebay_marketplace(text: str) -> str:
 
 def _fmt_end_time(dt: datetime) -> str:
     return dt.strftime("%d.%m %H:%M UTC")
+
+
+async def _schedule_snipe_for_user(
+    *,
+    chat_id: int,
+    config: Config,
+    item_id: str,
+    max_bid: float,
+    marketplace: str,
+    currency: str = "EUR",
+) -> str:
+    """Створює снайп або повертає текст помилки/успіху для reply."""
+    if not accounts_db.has_account(chat_id, "ebay", config.accounts_db_path):
+        return (
+            "Спершу підключи свій eBay-акаунт: меню «🔐 Мої акаунти → Підключити eBay». "
+            "Ставка робиться від твого імені."
+        )
+
+    token = await ensure_fresh_token(chat_id, config)
+    if token is None:
+        return "Не вдалось отримати дійсний токен eBay. Перепідключи акаунт у «🔐 Мої акаунти»."
+
+    try:
+        status = await get_item_status(
+            item_id, token, config.ebay_environment, marketplace=marketplace
+        )
+    except EbayTradingError as exc:
+        return f"Не вдалось отримати лот з eBay: {exc}"
+
+    if status.listing_status != "Active":
+        return (
+            f"Лот {item_id} має статус «{status.listing_status}» — "
+            "не активний, снайп не має сенсу."
+        )
+
+    warn = ""
+    if status.current_price is not None and max_bid <= status.current_price:
+        warn = (
+            f"⚠️ Поточна ціна вже {status.current_price} {status.currency} — "
+            f"ліміт {max_bid} {currency} її не перекриває.\n"
+        )
+
+    snipe_id = snipes_db.create_snipe(
+        owner_chat_id=chat_id,
+        item_id=item_id,
+        max_bid=max_bid,
+        item_end_time=status.end_time.isoformat(),
+        currency=currency,
+        title=status.title or "",
+        fire_offset_ms=config.snipe_default_fire_offset_ms,
+        marketplace=marketplace,
+        db_path=config.snipes_db_path,
+    )
+
+    return (
+        f"{warn}"
+        f"🎯 Снайп #{snipe_id} заплановано\n"
+        f"Лот: {status.title or item_id}\n"
+        f"Поточна ціна: {status.current_price} {status.currency} ({status.bid_count} ставок)\n"
+        f"Твій ліміт: {max_bid} {currency}\n"
+        f"Кінець: {_fmt_end_time(status.end_time)}\n"
+        f"Постріл за {config.snipe_default_fire_offset_ms / 1000:.0f}с до кінця "
+        f"(стеження за ціною вже активне).\n"
+        f"Скасувати: /cancel_snipe {snipe_id}"
+    )
 
 
 async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -99,65 +172,96 @@ async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     try:
         max_bid = float(context.args[1].replace(",", "."))
     except ValueError:
-        await update.effective_message.reply_text("Максимальна ставка має бути числом, напр. 145.50")
+        await update.effective_message.reply_text(
+            "Максимальна ставка має бути числом, напр. 145.50"
+        )
         return
 
     currency = context.args[2].upper() if len(context.args) > 2 else "EUR"
-
-    if not accounts_db.has_account(user.chat_id, "ebay", config.accounts_db_path):
-        await update.effective_message.reply_text(
-            "Спершу підключи свій eBay-акаунт: меню «🔐 Мої акаунти → Підключити eBay». "
-            "Ставка робиться від твого імені, тому потрібна саме твоя авторизація."
-        )
-        return
-
-    token = await ensure_fresh_token(user.chat_id, config)
-    if token is None:
-        await update.effective_message.reply_text(
-            "Не вдалось отримати дійсний токен eBay. Перепідключи акаунт у «🔐 Мої акаунти»."
-        )
-        return
-
-    try:
-        status = await get_item_status(item_id, token, config.ebay_environment, marketplace=marketplace)
-    except EbayTradingError as exc:
-        await update.effective_message.reply_text(f"Не вдалось отримати лот з eBay: {exc}")
-        return
-
-    if status.listing_status != "Active":
-        await update.effective_message.reply_text(
-            f"Лот {item_id} має статус «{status.listing_status}» — не активний, снайп не має сенсу."
-        )
-        return
-
-    if status.current_price is not None and max_bid <= status.current_price:
-        await update.effective_message.reply_text(
-            f"⚠️ Поточна ціна вже {status.current_price} {status.currency} — "
-            f"твій ліміт {max_bid} {currency} її не перекриває. Все одно збережу завдання, "
-            "але або підніми ліміт, або скасуй: /cancel_snipe <id> (id прийде наступним повідомленням)."
-        )
-
-    snipe_id = snipes_db.create_snipe(
-        owner_chat_id=user.chat_id,
+    text = await _schedule_snipe_for_user(
+        chat_id=user.chat_id,
+        config=config,
         item_id=item_id,
         max_bid=max_bid,
-        item_end_time=status.end_time.isoformat(),
-        currency=currency,
-        title=status.title or "",
-        fire_offset_ms=config.snipe_default_fire_offset_ms,
         marketplace=marketplace,
-        db_path=config.snipes_db_path,
+        currency=currency,
+    )
+    await update.effective_message.reply_text(text, parse_mode="HTML")
+
+
+async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Кнопка «Снайп» під аукціоном → питає макс. ставку."""
+    query = update.callback_query
+    await query.answer()
+    user = await _require_access(update, context)
+    if user is None:
+        return
+
+    data = query.data or ""
+    match = SNIPE_ASK_RE.match(data)
+    if not match:
+        await query.message.reply_text("Невідома кнопка снайпу.")
+        return
+
+    item_id, marketplace = match.group(1), match.group(2)
+    config: Config = context.application.bot_data["config"]
+    if not accounts_db.has_account(user.chat_id, "ebay", config.accounts_db_path):
+        await query.message.reply_text(
+            "Спочатку підключи eBay у «🔐 Мої акаунти». "
+            "Кнопка в Telegram сама ставку в додатку eBay не ставить."
+        )
+        return
+
+    context.user_data[AWAITING_SNIPE_KEY] = {
+        "item_id": item_id,
+        "marketplace": marketplace,
+        "currency": "EUR" if marketplace != "uk" else "GBP",
+    }
+    cur = context.user_data[AWAITING_SNIPE_KEY]["currency"]
+    await query.message.reply_text(
+        f"Яку <b>максимальну</b> суму готова поставити на лот "
+        f"<code>{item_id}</code> ({marketplace.upper()}, {cur})?\n\n"
+        f"Бот стежитиме за ставками інших. Якщо ціна перевищить ліміт — "
+        f"зупинить снайп. Інакше в останні ~2 хв поставить ставку "
+        f"(eBay не спише більше, ніж потрібно для перемоги, у межах ліміту).\n\n"
+        f"Напиши лише число, напр. <code>45.50</code>",
+        parse_mode="HTML",
+        reply_markup=ForceReply(selective=True, input_field_placeholder="45.50"),
     )
 
-    await update.effective_message.reply_text(
-        f"🎯 Снайп #{snipe_id} заплановано\n"
-        f"Лот: {status.title or item_id}\n"
-        f"Поточна ціна: {status.current_price} {status.currency} ({status.bid_count} ставок)\n"
-        f"Твій ліміт: {max_bid} {currency}\n"
-        f"Кінець: {_fmt_end_time(status.end_time)}\n"
-        f"Постріл за {config.snipe_default_fire_offset_ms / 1000:.1f}с до кінця.\n"
-        f"Скасувати: /cancel_snipe {snipe_id}"
+
+async def snipe_amount_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    pending = context.user_data.get(AWAITING_SNIPE_KEY)
+    if not pending:
+        return
+
+    # Щоб group=0 handle_text не з’їв число як «лінк»
+    context.user_data["_snipe_text_consumed"] = True
+
+    user = await _require_access(update, context)
+    if user is None:
+        return
+
+    raw = (update.effective_message.text or "").strip().replace(",", ".")
+    try:
+        max_bid = float(raw)
+    except ValueError:
+        await update.effective_message.reply_text(
+            "Потрібне число, напр. 45.50 — або скасуй командою /start."
+        )
+        return
+
+    context.user_data.pop(AWAITING_SNIPE_KEY, None)
+    config: Config = context.application.bot_data["config"]
+    text = await _schedule_snipe_for_user(
+        chat_id=user.chat_id,
+        config=config,
+        item_id=pending["item_id"],
+        max_bid=max_bid,
+        marketplace=pending.get("marketplace") or DEFAULT_MARKETPLACE,
+        currency=pending.get("currency") or "EUR",
     )
+    await update.effective_message.reply_text(text, parse_mode="HTML")
 
 
 async def snipes_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -211,3 +315,11 @@ def register(application) -> None:
     application.add_handler(CommandHandler("snipe", snipe_command))
     application.add_handler(CommandHandler("snipes", snipes_list_command))
     application.add_handler(CommandHandler("cancel_snipe", cancel_snipe_command))
+    application.add_handler(
+        CallbackQueryHandler(snipe_ask_callback, pattern=r"^snipe:ask:")
+    )
+    # group=-1 раніше за звичайний handle_text: якщо чекаємо суму снайпу — з’їдаємо
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, snipe_amount_reply),
+        group=-1,
+    )

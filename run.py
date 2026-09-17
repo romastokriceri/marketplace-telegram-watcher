@@ -31,6 +31,7 @@ logger = logging.getLogger("run")
 
 from db import init_db
 from dedupe import Dedupe
+from ebay_sniper import run as run_ebay_sniper
 from nightly_extractors import start_nightly_extractor_scheduler
 from scheduler import Scheduler
 from telegram_bot import run_bot
@@ -47,16 +48,15 @@ async def main() -> None:
     await dedupe.init_db()
     logger.info("Dedupe DB готова: %s", config.dedupe_db_path)
 
-    # Scheduler освіжає список watches з цим інтервалом (не плутати з EBAY/VINTED_POLL_SECONDS -
-    # ті стосуються самих запитів до API всередині парсерів, якщо парсер це підтримує).
     scheduler = Scheduler(config)
     extractor_scheduler = start_nightly_extractor_scheduler(config)
 
-    logger.info("Запуск бота + scheduler паралельно...")
+    logger.info("Запуск бота + scheduler + ebay_sniper паралельно...")
     try:
         await asyncio.gather(
             run_bot(),
             scheduler.run(),
+            run_ebay_sniper(),
         )
     except asyncio.CancelledError:
         logger.info("Зупинка...")

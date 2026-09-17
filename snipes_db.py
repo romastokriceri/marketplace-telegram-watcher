@@ -146,6 +146,24 @@ def _get_due_snipes_sync(within_seconds: float, db_path: str) -> list[Snipe]:
     return [_from_row(r) for r in rows]
 
 
+def get_all_pending(db_path: str = DEFAULT_SNIPES_DB_PATH) -> list[Snipe]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM snipes
+            WHERE status = ?
+            ORDER BY item_end_time
+            """,
+            (STATUS_PENDING,),
+        ).fetchall()
+    return [_from_row(r) for r in rows]
+
+
+async def get_all_pending_async(db_path: str = DEFAULT_SNIPES_DB_PATH) -> list[Snipe]:
+    return await asyncio.to_thread(get_all_pending, db_path)
+
+
 def set_status(
     snipe_id: int,
     status: str,

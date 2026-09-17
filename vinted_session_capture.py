@@ -1,13 +1,19 @@
 """Playwright: отримати storage_state після логіну клієнта (для Connect-порталу).
 
 Пароль лише в RAM на час логіну — у БД не пишеться (лише cookies blob).
+
+UI Vinted (2025+): спочатку модалка Log in → «Continue with email» →
+email → Continue → password. Без кліку по email-кнопці поле username
+часто ще не в DOM → «Не знайдено поле email».
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +24,20 @@ DOMAIN_HOSTS = {
     "us": "vinted.com",
 }
 
-LOGGED_IN_SELECTOR = "[data-testid='header--user-menu']"
+DOMAIN_LOCALES = {
+    "de": "de-DE",
+    "fr": "fr-FR",
+    "uk": "en-GB",
+    "us": "en-US",
+}
+
+LOGGED_IN_SELECTORS = (
+    "[data-testid='header--user-menu']",
+    "[data-testid='user-menu']",
+    "a[href*='/member/'][data-testid]",
+    "[data-testid='header-user-menu']",
+)
+
 LOGIN_TIMEOUT_MS = int(os.getenv("VINTED_CONNECT_LOGIN_TIMEOUT_MS", str(3 * 60 * 1000)))
 
 
@@ -34,6 +53,84 @@ def _truthy(name: str, default: str = "0") -> bool:
     return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
 
 
+async def _click_first(page, selectors: tuple[str, ...] | list[str], *, timeout: int = 4000) -> bool:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() == 0:
+                continue
+            if not await loc.is_visible():
+                continue
+            await loc.click(timeout=timeout)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def _fill_first(page, selectors: tuple[str, ...] | list[str], value: str, *, timeout: int = 8000) -> bool:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            await loc.wait_for(state="visible", timeout=timeout)
+            await loc.fill(value, timeout=timeout)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def _dismiss_cookies(page) -> None:
+    await _click_first(
+        page,
+        (
+            "#onetrust-accept-btn-handler",
+            "[id*='onetrust-accept']",
+            "button:has-text('Accept all')",
+            "button:has-text('Accept All')",
+            "button:has-text('Accept')",
+            "button:has-text('Akzeptieren')",
+            "button:has-text('Alles akzeptieren')",
+            "button:has-text('Tout accepter')",
+            "button:has-text('Accepter')",
+            "button:has-text('Allow all')",
+            "button:has-text('Agree')",
+        ),
+        timeout=2500,
+    )
+
+
+async def _page_looks_like_captcha(page) -> bool:
+    try:
+        html = (await page.content()).lower()
+    except Exception:
+        return False
+    needles = (
+        "datadome",
+        "captcha",
+        "cf-challenge",
+        "challenge-platform",
+        "geo.captcha",
+        "please verify you are a human",
+        "unusual traffic",
+    )
+    return any(n in html for n in needles)
+
+
+async def _dump_debug(page, domain: str, tag: str) -> str | None:
+    dump_dir = Path(os.getenv("DEBUG_DUMP_DIR", "debug_dumps"))
+    try:
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path = dump_dir / f"vinted_connect_{domain}_{tag}_{stamp}.png"
+        await page.screenshot(path=str(path), full_page=True)
+        logger.warning("Vinted connect debug screenshot: %s", path)
+        return str(path)
+    except Exception:
+        logger.exception("Could not save connect screenshot")
+        return None
+
+
 async def capture_with_credentials(
     *,
     domain: str,
@@ -41,7 +138,7 @@ async def capture_with_credentials(
     password: str,
     headless: bool | None = None,
 ) -> CaptureResult:
-    """Логін email/password у headless (або headed) Chromium → storage_state."""
+    """Логін email/password у Chromium → storage_state."""
     domain = (domain or "de").strip().lower()
     host = DOMAIN_HOSTS.get(domain)
     if host is None:
@@ -65,154 +162,219 @@ async def capture_with_credentials(
         )
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=headless)
+        browser = await p.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         context = await browser.new_context(
-            locale="de-DE" if domain == "de" else "en-US",
+            locale=DOMAIN_LOCALES.get(domain, "en-US"),
+            viewport={"width": 1280, "height": 900},
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
         )
+        # Менш «ботоподібний» navigator.webdriver
+        await context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        )
         page = await context.new_page()
         try:
-            # Прямий sign-in; UI Vinted міняється — кілька стратегій.
-            await page.goto(
+            # Прямий sign-in URL надійніший за кліки по хедері
+            signin_urls = (
+                f"https://www.{host}/member/signup/signin",
+                f"https://www.{host}/member/signup/select_type?ref_url=%2F",
                 f"https://www.{host}/",
-                wait_until="domcontentloaded",
-                timeout=60_000,
             )
-            # Cookie banner (ігноруємо помилки)
-            for sel in (
-                "button:has-text('Accept')",
-                "button:has-text('Akzeptieren')",
-                "button:has-text('Tout accepter')",
-                "[id*='onetrust-accept']",
-            ):
+            for url in signin_urls:
                 try:
-                    btn = page.locator(sel).first
-                    if await btn.count() and await btn.is_visible():
-                        await btn.click(timeout=2000)
-                        break
-                except Exception:
-                    pass
-
-            # Відкрити форму логіну
-            opened = False
-            for sel in (
-                "[data-testid='header--login-button']",
-                "a[href*='signup']",
-                "a[href*='signin']",
-                "button:has-text('Log in')",
-                "button:has-text('Anmelden')",
-                "button:has-text('Se connecter')",
-            ):
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.count() and await loc.is_visible():
-                        await loc.click(timeout=5000)
-                        opened = True
-                        break
+                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                    break
                 except Exception:
                     continue
-            if not opened:
-                await page.goto(
-                    f"https://www.{host}/member/signup/signin",
-                    wait_until="domcontentloaded",
-                    timeout=60_000,
-                )
 
-            # Email step (іноді окремий)
-            email_filled = False
-            for sel in (
-                "input[name='username']",
-                "input[name='email']",
-                "input[type='email']",
-                "input[autocomplete='username']",
-            ):
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.count() and await loc.is_visible():
-                        await loc.fill(email, timeout=5000)
-                        email_filled = True
-                        break
-                except Exception:
-                    continue
-            if not email_filled:
+            await page.wait_for_timeout(1200)
+            await _dismiss_cookies(page)
+            await page.wait_for_timeout(500)
+
+            if await _page_looks_like_captcha(page):
+                await _dump_debug(page, domain, "captcha_early")
                 await browser.close()
                 return CaptureResult(
                     False,
                     None,
                     domain,
-                    "Не знайдено поле email (змінився UI Vinted або капча).",
+                    "Vinted показав капчу/антибот (Datadome). "
+                    "З DC IP сервера Connect часто не проходить — "
+                    "спробуй VINTED_CONNECT_HEADED=1 на сервері з UI "
+                    "або імпорт сесії (оператор) / residential proxy.",
                 )
 
-            # Continue / next
-            for sel in (
-                "button[type='submit']",
-                "button:has-text('Continue')",
-                "button:has-text('Weiter')",
-                "button:has-text('Continuer')",
-            ):
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.count() and await loc.is_visible():
-                        await loc.click(timeout=3000)
-                        break
-                except Exception:
-                    continue
-
+            # Відкрити логін, якщо ще на головній
+            await _click_first(
+                page,
+                (
+                    "[data-testid='header--login-button']",
+                    "[data-testid='auth-select-type--login-email']",
+                    "a[href*='/member/signup/signin']",
+                    "a[href*='signin']",
+                    "button:has-text('Log in')",
+                    "button:has-text('Anmelden')",
+                    "button:has-text('Se connecter')",
+                    "a:has-text('Log in')",
+                    "a:has-text('Anmelden')",
+                ),
+            )
             await page.wait_for_timeout(800)
 
-            pwd_filled = False
-            for sel in (
-                "input[name='password']",
-                "input[type='password']",
-                "input[autocomplete='current-password']",
-            ):
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.count() and await loc.is_visible():
-                        await loc.fill(password, timeout=5000)
-                        pwd_filled = True
-                        break
-                except Exception:
-                    continue
+            # Крок «Continue with email» (без нього input email немає в DOM)
+            await _click_first(
+                page,
+                (
+                    "[data-testid='auth-select-type--login-email']",
+                    "[data-testid='auth-select-type--register-email']",
+                    "button:has-text('Continue with email')",
+                    "button:has-text('Log in with email')",
+                    "button:has-text('Sign up with email')",
+                    "a:has-text('Continue with email')",
+                    "button:has-text('Mit E-Mail fortfahren')",
+                    "button:has-text('Mit E-Mail anmelden')",
+                    "button:has-text('E-Mail')",
+                    "button:has-text('Continuer avec une adresse e-mail')",
+                    "button:has-text('e-mail')",
+                    "button:has-text('email')",
+                    "[data-testid*='email']",
+                ),
+            )
+            await page.wait_for_timeout(1000)
+
+            email_filled = await _fill_first(
+                page,
+                (
+                    "input[name='username']",
+                    "input[name='email']",
+                    "input[type='email']",
+                    "input[autocomplete='username']",
+                    "input[autocomplete='email']",
+                    "[data-testid='auth--email']",
+                    "[data-testid='email']",
+                    "input[id*='email' i]",
+                    "input[id*='username' i]",
+                    "input[placeholder*='mail' i]",
+                    "input[placeholder*='E-Mail' i]",
+                ),
+                email,
+                timeout=10_000,
+            )
+            if not email_filled:
+                dump = await _dump_debug(page, domain, "no_email")
+                captcha = await _page_looks_like_captcha(page)
+                await browser.close()
+                extra = f" Screenshot: {dump}." if dump else ""
+                if captcha:
+                    return CaptureResult(
+                        False,
+                        None,
+                        domain,
+                        "Капча/блок замість форми логіну." + extra,
+                    )
+                return CaptureResult(
+                    False,
+                    None,
+                    domain,
+                    "Не знайдено поле email. Часто треба спочатку "
+                    "«Continue with email», або Vinted змінив UI / показав капчу."
+                    + extra,
+                )
+
+            await _click_first(
+                page,
+                (
+                    "button[type='submit']",
+                    "[data-testid='auth--submit-button']",
+                    "button:has-text('Continue')",
+                    "button:has-text('Weiter')",
+                    "button:has-text('Continuer')",
+                    "button:has-text('Next')",
+                ),
+            )
+            await page.wait_for_timeout(1200)
+
+            pwd_filled = await _fill_first(
+                page,
+                (
+                    "input[name='password']",
+                    "input[type='password']",
+                    "input[autocomplete='current-password']",
+                    "[data-testid='auth--password']",
+                    "[data-testid='password']",
+                ),
+                password,
+                timeout=12_000,
+            )
             if not pwd_filled:
+                dump = await _dump_debug(page, domain, "no_password")
                 await browser.close()
                 return CaptureResult(
                     False,
                     None,
                     domain,
-                    "Не знайдено поле пароля (2FA/капча/інший крок).",
+                    "Не знайдено поле пароля (2FA/капча/інший крок)."
+                    + (f" Screenshot: {dump}." if dump else ""),
                 )
 
-            for sel in (
-                "button[type='submit']",
-                "button:has-text('Log in')",
-                "button:has-text('Anmelden')",
-                "button:has-text('Se connecter')",
-            ):
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.count() and await loc.is_visible():
-                        await loc.click(timeout=3000)
-                        break
-                except Exception:
-                    continue
+            await _click_first(
+                page,
+                (
+                    "button[type='submit']",
+                    "[data-testid='auth--submit-button']",
+                    "button:has-text('Log in')",
+                    "button:has-text('Anmelden')",
+                    "button:has-text('Se connecter')",
+                    "button:has-text('Continue')",
+                ),
+            )
 
-            try:
-                await page.wait_for_selector(
-                    LOGGED_IN_SELECTOR, timeout=LOGIN_TIMEOUT_MS
-                )
-            except PwTimeout:
+            logged_in = False
+            deadline = time.monotonic() + LOGIN_TIMEOUT_MS / 1000.0
+            while time.monotonic() < deadline:
+                for sel in LOGGED_IN_SELECTORS:
+                    try:
+                        loc = page.locator(sel).first
+                        if await loc.count() and await loc.is_visible():
+                            logged_in = True
+                            break
+                    except Exception:
+                        continue
+                if logged_in:
+                    break
+                # cookie після логіну без видимого меню
+                cookies = await context.cookies()
+                names = {c.get("name", "") for c in cookies}
+                if "access_token_web" in names or "refresh_token_web" in names:
+                    logged_in = True
+                    break
+                if await _page_looks_like_captcha(page):
+                    await _dump_debug(page, domain, "captcha_after_login")
+                    await browser.close()
+                    return CaptureResult(
+                        False,
+                        None,
+                        domain,
+                        "Після логіну з’явилась капча. Спробуй ще раз або імпорт сесії.",
+                    )
+                await page.wait_for_timeout(1000)
+
+            if not logged_in:
+                await _dump_debug(page, domain, "login_timeout")
                 await browser.close()
                 return CaptureResult(
                     False,
                     None,
                     domain,
-                    "Логін не підтверджено (капча/2FA/невірний пароль). "
-                    "Спробуйте ще раз або зверніться до оператора.",
+                    "Логін не підтверджено (капча/2FA/невірний пароль/регіон). "
+                    "Перевір email+пароль для обраного домену (uk/fr/us).",
                 )
 
             state = await context.storage_state()
@@ -220,6 +382,10 @@ async def capture_with_credentials(
             return CaptureResult(True, state, domain, "ok")
         except Exception as exc:
             logger.exception("Vinted connect capture failed")
+            try:
+                await _dump_debug(page, domain, "exception")
+            except Exception:
+                pass
             try:
                 await browser.close()
             except Exception:

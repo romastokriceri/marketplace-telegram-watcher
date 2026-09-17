@@ -1,6 +1,7 @@
 from vinted_proxy_pool import (
     VintedProxyPool,
     ensure_fresh_proxy_list,
+    load_proxy_urls,
     parse_proxy_line,
     save_proxy_list_text,
 )
@@ -31,7 +32,15 @@ def test_save_and_pool(tmp_path, monkeypatch):
     assert a != b or n == 1
 
 
-def test_ensure_fresh_downloads(tmp_path, monkeypatch):
+def test_dead_loopback_proxy_skipped(tmp_path, monkeypatch):
+    path = tmp_path / "proxies.txt"
+    path.write_text("1.1.1.1:1000:u:p\n", encoding="utf-8")
+    monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
+    monkeypatch.setenv("VINTED_HTTP_PROXY", "http://127.0.0.1:18080")
+    monkeypatch.delenv("VINTED_PROXY_LIST_URL", raising=False)
+    urls = load_proxy_urls(path)
+    assert urls == ["http://u:p@1.1.1.1:1000"]
+    assert all("127.0.0.1" not in u for u in urls)
     path = tmp_path / "proxies.txt"
     monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
     monkeypatch.setenv("VINTED_PROXY_LIST_MAX_AGE_HOURS", "24")

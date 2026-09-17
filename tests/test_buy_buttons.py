@@ -46,8 +46,9 @@ def test_ebay_buy_url_hidden_for_auction():
     assert build_ebay_buy_url(item) is None
     btn = build_action_button(item, enabled=True)
     assert btn is not None
-    assert "ставку" in btn.text.lower() or "Ставка" in btn.text or "🔨" in btn.text
-    assert btn.url == item.url
+    assert "Снайп" in btn.text or "ставку" in btn.text.lower()
+    assert btn.callback_data == "snipe:ask:123456789012:de"
+    assert btn.url is None
 
 
 def test_kleinanzeigen_contact_not_buy():
@@ -124,5 +125,5 @@ def test_ebay_auction_keyboard_and_caption(monkeypatch):
     assert kb is not None
     texts = [btn.text for row in kb.inline_keyboard for btn in row]
     assert "Open auction" in texts
-    assert "🔨 Зробити ставку" in texts
+    assert any("ставку" in t.lower() or "Снайп" in t for t in texts)
     assert all("Придбати" not in t for t in texts)

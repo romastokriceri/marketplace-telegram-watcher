@@ -384,6 +384,9 @@ class Scheduler:
                                 max_age_s,
                             )
                             await self.dedupe.mark_posted(item)
+                            await stats.record_item_filtered_async(
+                                item.platform, "age", self.config.stats_db_path
+                            )
                             continue
                     await stats.record_item_found_async(
                         item.platform, self.config.stats_db_path
@@ -405,22 +408,28 @@ class Scheduler:
                             item.item_id,
                             getattr(item, "seller_meta", None),
                         )
-                        await self.dedupe.mark_posted(item)
-                        continue
-                    posted = await self._post_to_group_owners(item, group)
-                    if posted:
-                        detail = ""
-                        if (
-                            item.platform == "ebay"
-                            and getattr(item, "listing_type", "") == "AUCTION"
-                        ):
-                            detail = "AUCTION"
-                        await stats.record_item_posted_async(
-                            item.platform,
-                            self.config.stats_db_path,
-                            detail=detail,
+                        await stats.record_item_filtered_async(
+                            item.platform, "seller", self.config.stats_db_path
                         )
                         await self.dedupe.mark_posted(item)
+                        continue
+                    posted, relevant = await self._post_to_group_owners(item, group)
+                    if posted or not relevant:
+                        # Відфільтровані теж mark_posted — інакше кожен цикл
+                        # знову рахує filtered і спамить ai_rejected.
+                        await self.dedupe.mark_posted(item)
+                        if posted and relevant:
+                            detail = ""
+                            if (
+                                item.platform == "ebay"
+                                and getattr(item, "listing_type", "") == "AUCTION"
+                            ):
+                                detail = "AUCTION"
+                            await stats.record_item_posted_async(
+                                item.platform,
+                                self.config.stats_db_path,
+                                detail=detail,
+                            )
         except Exception as exc:
             # Мережеві збої (httpx ConnectTimeout тощо) — не повний CRITICAL traceback
             # у Better Stack кожні N секунд.
@@ -435,7 +444,13 @@ class Scheduler:
                 "NetworkError",
                 "TimeoutException",
                 "ProxyError",
-            } or "ConnectError" in msg or "All connection attempts failed" in msg
+                "CurlError",
+                "RequestsError",
+            } or "ConnectError" in msg or "All connection attempts failed" in msg or (
+                "curl: (7)" in msg.lower()
+                or "connect tunnel failed" in msg.lower()
+                or "response 402" in msg.lower()
+            )
             # httpx обгортає в httpx.ConnectError / RequestError
             mod = type(exc).__module__ or ""
             if "httpx" in mod or "httpcore" in mod:
@@ -453,7 +468,7 @@ class Scheduler:
                     [watch.id for watch in group.watches],
                 )
 
-    async def _post_to_group_owners(self, item: Item, group: WatchGroup) -> bool:
+    async def _post_to_group_owners(self, item: Item, group: WatchGroup) -> tuple[bool, bool]:
         # 09.09.2026: групи наразі завжди мають рівно 1 watch (_run_watch
         # завжди огортає одиночний watch у WatchGroup; _group_watches, що
         # міг би об'єднати кількох власників в одну групу, ніде не
@@ -464,12 +479,14 @@ class Scheduler:
         # припущення стане неправильним і relevant/prefs треба буде рахувати
         # окремо на кожного watch у циклі нижче.
         owner_chat_id = group.watches[0].owner_chat_id if group.watches else None
-        # 11.09.2026: тег теж беремо з watches[0] за тим самим припущенням
-        # "рівно 1 watch на групу" з коментаря вище — потрібен, щоб
-        # _is_relevant міг перевірити персональний виняток AI-фільтра саме
-        # для цього тегу (/ai_filter_tags), а не тільки глобальний /ai_filter.
         tag_for_relevance = group.watches[0].tag if group.watches else None
-        relevant = await self._is_relevant(item, group.params, owner_chat_id, tag_for_relevance)
+        relevant, filter_reason = await self._is_relevant(
+            item, group.params, owner_chat_id, tag_for_relevance
+        )
+        if not relevant and filter_reason:
+            await stats.record_item_filtered_async(
+                item.platform, filter_reason, self.config.stats_db_path
+            )
         posted_any = False
 
         for watch in group.watches:
@@ -488,7 +505,7 @@ class Scheduler:
             )
             posted_any = posted_any or posted
 
-        return posted_any
+        return posted_any, relevant
 
     def _post_destination(
         self, watch: Watch, platform: str, relevant: bool, item: Item | None = None
@@ -680,9 +697,10 @@ class Scheduler:
         params: dict,
         owner_chat_id: int | None,
         tag: str | None = None,
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
+        """(relevant, filter_reason). reason: text|photo|ai|None."""
         if not self.ai_filter.enabled:
-            return True
+            return True, None
 
         # 09.09.2026: раніше цей перемикач ніде не перевірявся — юзер міг
         # вимкнути собі AI-фільтр через /ai_filter off, і це не мало жодного
@@ -704,7 +722,7 @@ class Scheduler:
                 )
             )
             if not filter_enabled_for_target:
-                return True
+                return True, None
 
         keywords = params.get("keywords", [])
 
@@ -718,14 +736,14 @@ class Scheduler:
                 item.item_id,
                 item.title,
             )
-            return text_result
+            return (True, None) if text_result else (False, "text")
 
         # Шар 2 — CLIP. True/False = фінал без AI; None = спір → AI.
         photo_verdict = await self._photo_prefilter_verdict(item, keywords)
         if photo_verdict is False:
-            return False
+            return False, "photo"
         if photo_verdict is True:
-            return True
+            return True, None
 
         # Шар 3 — vision LLM лише для спірних (text None + CLIP None/off).
         try:
@@ -735,12 +753,13 @@ class Scheduler:
                 item.item_id,
                 item.title,
             )
-            return await self.ai_filter.is_relevant(
+            ok = await self.ai_filter.is_relevant(
                 keywords, item.title, image_url=getattr(item, "image_url", None)
             )
+            return (True, None) if ok else (False, "ai")
         except Exception:
             logger.exception("AI filter crashed unexpectedly; treating as relevant")
-            return True
+            return True, None
 
     async def close(self) -> None:
         for task in self._tasks.values():

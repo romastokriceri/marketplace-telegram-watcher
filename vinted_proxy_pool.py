@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import threading
 import time
 import urllib.request
@@ -74,8 +75,33 @@ def load_proxy_urls(path: Path | None = None) -> list[str]:
                 urls.append(url)
     single = os.getenv("VINTED_HTTP_PROXY", "").strip()
     if single and single not in seen:
-        urls.insert(0, single)
+        # Mac→UA tunnel часто мертвий: якщо 127.0.0.1 не слухає —
+        # НЕ ставити першим (інакше весь Vinted падає curl error 7).
+        if _is_dead_loopback_proxy(single):
+            logger.warning(
+                "VINTED_HTTP_PROXY %s not listening — skip; using pool only",
+                _redact(single),
+            )
+        else:
+            # fallback в кінці, не ahead of Webshare pool
+            urls.append(single)
+            seen.add(single)
     return urls
+
+
+def _is_dead_loopback_proxy(proxy_url: str) -> bool:
+    from urllib.parse import urlparse
+
+    parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+    host = (parsed.hostname or "").lower()
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    port = parsed.port or 80
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return False
+    except OSError:
+        return True
 
 
 def save_proxy_list_text(text: str, path: Path | None = None) -> int:

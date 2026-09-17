@@ -636,6 +636,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 # ---------- текстові повідомлення ----------
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data.pop("_snipe_text_consumed", None):
+        return
+    # Якщо снайп чекає суму (кнопка під аукціоном) — не чіпаємо.
+    if context.user_data.get("awaiting_snipe"):
+        return
+
     user = await _require_access(update, context)
     if user is None:
         return
@@ -1177,21 +1183,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         import stats as stats_module
 
         summary = stats_module.daily_summary(db_path=config.stats_db_path)
-        avg = summary["avg_rpm_hour"]
-        req_h = summary["requests_last_hour"]
-        posted_h = summary["items_posted_hour"]
-        auctions_h = summary.get("ebay_auctions_hour", 0)
-        window = int(summary.get("rate_window_minutes", 60))
-        await query.edit_message_text(
-            f"📊 Середня швидкість (останні {window} хв):\n"
-            f"eBay: {avg.get('ebay', 0):.2f}/хв ({req_h.get('ebay', 0)} запитів)\n"
-            f"Vinted: {avg.get('vinted', 0):.2f}/хв ({req_h.get('vinted', 0)} запитів)\n"
-            f"Kleinanzeigen: {avg.get('kleinanzeigen', 0):.2f}/хв "
-            f"({req_h.get('kleinanzeigen', 0)} запитів)\n\n"
-            f"Пости за {window} хв: eBay {posted_h.get('ebay', 0)} · "
-            f"Vinted {posted_h.get('vinted', 0)} · KA {posted_h.get('kleinanzeigen', 0)}\n"
-            f"eBay аукціони за {window} хв: {auctions_h}"
-        )
+        await query.edit_message_text(_format_stats_html(summary), parse_mode="HTML")
         return
 
     if action.startswith("deact:"):
@@ -1674,38 +1666,30 @@ async def remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.effective_message.reply_text(f"Watch #{watch_id} видалено")
 
 
-async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = await _require_access(update, context)
-    if user is None:
-        return
-    config: Config = context.application.bot_data["config"]
-    import stats as stats_module
-
-    summary = stats_module.daily_summary(db_path=config.stats_db_path)
+def _format_stats_html(summary: dict) -> str:
     avg = summary["avg_rpm_hour"]
     req_h = summary["requests_last_hour"]
     found = summary["items_found"]
     posted = summary["items_posted"]
     posted_h = summary["items_posted_hour"]
+    posted_today = summary.get("items_posted_today") or {}
+    filtered_today = summary.get("items_filtered_today") or {}
     ai_filtered = summary["items_ai_filtered"]
     snipes = summary["snipe_outcomes"]
     auctions = summary.get("ebay_auctions_posted", 0)
     auctions_h = summary.get("ebay_auctions_hour", 0)
+    auctions_today = summary.get("ebay_auctions_today", 0)
     window = int(summary.get("rate_window_minutes", 60))
-
-    dedupe_path = config.dedupe_db_path
-    today = total = None
-    try:
-        with sqlite3.connect(dedupe_path) as conn:
-            total = conn.execute("SELECT COUNT(*) FROM posted_items").fetchone()[0]
-            today = conn.execute(
-                "SELECT COUNT(*) FROM posted_items WHERE date(posted_at) = date('now')"
-            ).fetchone()[0]
-    except sqlite3.OperationalError:
-        pass
+    day_tz = summary.get("stats_day_tz") or "Europe/Berlin"
 
     def _rpm(p: str) -> str:
         return f"{avg.get(p, 0.0):.2f}/хв ({req_h.get(p, 0)} за {window}хв)"
+
+    def _plat(d: dict) -> str:
+        return (
+            f"eBay {d.get('ebay', 0)} · Vinted {d.get('vinted', 0)} · "
+            f"KA {d.get('kleinanzeigen', 0)}"
+        )
 
     lines = [
         f"📊 <b>Середня швидкість (останні {window} хв)</b>",
@@ -1714,21 +1698,47 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"Kleinanzeigen: {_rpm('kleinanzeigen')}",
         "",
         f"<b>Пости за {window} хв</b>",
-        f"eBay {posted_h.get('ebay', 0)} · Vinted {posted_h.get('vinted', 0)} · "
-        f"KA {posted_h.get('kleinanzeigen', 0)}",
+        _plat(posted_h),
         f"з них eBay аукціони: {auctions_h}",
         "",
+        f"<b>Сьогодні ({day_tz})</b>",
+        f"Опубліковано: {_plat(posted_today)}",
+        f"Відфільтровано: {_plat(filtered_today)}",
+        f"eBay аукціони сьогодні: {auctions_today}",
+        "",
         "<b>За 24 год</b>",
-        f"Знайдено: eBay {found.get('ebay', 0)} · Vinted {found.get('vinted', 0)} · KA {found.get('kleinanzeigen', 0)}",
-        f"Опубліковано: eBay {posted.get('ebay', 0)} · Vinted {posted.get('vinted', 0)} · KA {posted.get('kleinanzeigen', 0)}",
+        f"Знайдено: {_plat(found)}",
+        f"Опубліковано: {_plat(posted)}",
         f"з них eBay аукціони: {auctions}",
-        f"AI відсіяло: eBay {ai_filtered.get('ebay', 0)} · Vinted {ai_filtered.get('vinted', 0)} · KA {ai_filtered.get('kleinanzeigen', 0)}",
-        f"Снайпи: fired {snipes.get('fired', 0)} · failed {snipes.get('failed', 0)} · cancelled {snipes.get('cancelled', 0)}",
+        f"AI відсіяло: {_plat(ai_filtered)}",
+        f"Снайпи: fired {snipes.get('fired', 0)} · failed {snipes.get('failed', 0)} · "
+        f"cancelled {snipes.get('cancelled', 0)}",
     ]
-    if today is not None and total is not None:
-        lines.extend(["", f"Dedupe сьогодні: {today} · всього: {total}"])
+    return "\n".join(lines)
 
-    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = await _require_access(update, context)
+    if user is None:
+        return
+    config: Config = context.application.bot_data["config"]
+    import stats as stats_module
+
+    summary = stats_module.daily_summary(db_path=config.stats_db_path)
+    text = _format_stats_html(summary)
+
+    dedupe_path = config.dedupe_db_path
+    try:
+        with sqlite3.connect(dedupe_path) as conn:
+            total = conn.execute("SELECT COUNT(*) FROM posted_items").fetchone()[0]
+            today = conn.execute(
+                "SELECT COUNT(*) FROM posted_items WHERE date(posted_at) = date('now')"
+            ).fetchone()[0]
+        text = f"{text}\n\nDedupe сьогодні: {today} · всього: {total}"
+    except sqlite3.OperationalError:
+        pass
+
+    await update.effective_message.reply_text(text, parse_mode="HTML")
 
 
 async def whoami_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

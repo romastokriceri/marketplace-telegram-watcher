@@ -172,7 +172,12 @@ def build_caption(item: Item, tag: str | None = None) -> str:
                 "🔨 eBay AUCTION",
                 item.title,
                 f"Current bid / price: {price}",
-                f"Снайп: /snipe {item.item_id} <макс_ставка>",
+                "«Зробити ставку» → вкажи макс. суму → бот стежить за ціною,",
+                "у останні ~2 хв поставить (не вище твого ліміту).",
+                "Якщо інші переб'ють ліміт — бот зупинить снайп і напише.",
+                "Або вручну: /snipe "
+                + (item.item_id or "ITEM_ID")
+                + " <макс_ставка>",
             ]
         )
     else:
@@ -276,10 +281,31 @@ def build_ebay_auction_url(item: Item) -> str | None:
     return None
 
 
+def _ebay_marketplace_from_item(item: Item) -> str:
+    host = ""
+    if item.url:
+        host = urlparse(item.url).netloc.lower()
+    mapping = {
+        "www.ebay.de": "de",
+        "ebay.de": "de",
+        "www.ebay.co.uk": "uk",
+        "ebay.co.uk": "uk",
+        "www.ebay.com": "us",
+        "ebay.com": "us",
+        "www.ebay.fr": "fr",
+        "ebay.fr": "fr",
+        "www.ebay.it": "it",
+        "ebay.it": "it",
+        "www.ebay.es": "es",
+        "ebay.es": "es",
+    }
+    return mapping.get(host, "de")
+
+
 def build_action_button(
     item: Item, *, enabled: bool | None = None
 ) -> InlineKeyboardButton | None:
-    """Per-platform fastest action URL button (Buy Now / Bid / contact)."""
+    """Per-platform fastest action URL/callback button (Buy Now / Snipe / contact)."""
     if not buy_buttons_enabled(enabled):
         return None
 
@@ -292,10 +318,15 @@ def build_action_button(
 
     if platform == "ebay":
         if (item.listing_type or "FIXED_PRICE").upper() == "AUCTION":
-            url = build_ebay_auction_url(item)
-            if url:
-                return InlineKeyboardButton(text="🔨 Зробити ставку", url=url)
-            return None
+            # Не URL: eBay app лише відкриває лот без форми ставки.
+            # Снайп у боті — реальний шлях (потрібен ebay_sniper + OAuth).
+            if not item.item_id:
+                return None
+            market = _ebay_marketplace_from_item(item)
+            return InlineKeyboardButton(
+                text="🔨 Зробити ставку",
+                callback_data=f"snipe:ask:{item.item_id}:{market}",
+            )
         url = build_ebay_buy_url(item)
         if url:
             return InlineKeyboardButton(text="🛒 Придбати зараз", url=url)

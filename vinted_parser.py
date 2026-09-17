@@ -350,6 +350,77 @@ class VintedParser(Parser):
             kwargs.pop("impersonate", None)
             return session.get(url, **kwargs)
 
+    @staticmethod
+    def _is_proxy_connect_error(exc: BaseException) -> bool:
+        text = f"{type(exc).__name__}: {exc}".lower()
+        needles = (
+            "failed to connect",
+            "could not connect to server",
+            "connection refused",
+            "proxyerror",
+            "tunnel connection failed",
+            "connect tunnel failed",
+            "curl: (7)",
+            "curl: (56)",
+            "curl: (97)",
+            "connecterror",
+            "response 402",
+            "response 407",
+            "payment required",
+            "proxy authentication",
+        )
+        return any(n in text for n in needles)
+
+    def _rotate_proxy_after_connect_fail(self, domain: str, exc: BaseException) -> bool:
+        """Позначити поточний проксі bad і скинути сесію. True якщо є наступний."""
+        text = str(exc).lower()
+        # 402 від Webshare = план/ліміт — довгий cooldown, не крутити той самий кожні 5с
+        bad_s = 3600.0 if ("402" in text or "payment required" in text) else 300.0
+        logger.warning(
+            "Vinted %s proxy connect failed (%s) — rotate (cooldown %.0fs)",
+            domain,
+            exc,
+            bad_s,
+        )
+        self._mark_proxy_bad(domain, seconds=bad_s)
+        self._drop_session(domain)
+        nxt = self._current_proxy_url()
+        return bool(nxt)
+
+    def _fetch_with_proxy_retries(
+        self, domain: str, do_get
+    ):
+        """Кілька спроб з ротацією проксі; ніколи не кидає CurlError назовні."""
+        last_exc: BaseException | None = None
+        for attempt in range(1, 6):
+            try:
+                return do_get()
+            except Exception as exc:
+                last_exc = exc
+                soft = self._is_proxy_connect_error(exc) or (
+                    "bootstrap failed" in str(exc).lower()
+                )
+                if not soft:
+                    raise
+                if not self._rotate_proxy_after_connect_fail(domain, exc):
+                    logger.warning(
+                        "Vinted %s: no more proxies after connect fail: %s",
+                        domain,
+                        exc,
+                    )
+                    return None
+                logger.info(
+                    "Vinted %s: proxy retry %s/5 after %s",
+                    domain,
+                    attempt,
+                    type(exc).__name__,
+                )
+        logger.warning(
+            "Vinted %s: all proxy retries failed: %s", domain, last_exc
+        )
+        return None
+
+
     def _apply_csrf_headers(self, session, domain: str) -> None:
         """Підтягнути CSRF / anon cookies після HTML bootstrap."""
         cookies = getattr(session, "cookies", None)
@@ -431,30 +502,68 @@ class VintedParser(Parser):
                 headers=self.BOOTSTRAP_HEADERS,
                 timeout=20,
             )
-        except RequestException as exc:
-            status = 0
-            resp = getattr(exc, "response", None)
-            if resp is not None:
-                status = self._http_status(resp)
-            if status not in self.BLOCK_HTTP_STATUSES and status == 0:
-                # типичний текст: "403 Client Error: Forbidden for url: ..."
-                text = str(exc)
-                for code in (403, 401, 404, 407, 451, 503):
-                    if str(code) in text:
-                        status = code
-                        break
-            self._apply_block_cooldown(
-                domain,
-                status or 403,
-                base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS,
-            )
-            self._log_block_error(
-                domain,
-                "Vinted session bootstrap failed for %s: %s",
-                host,
-                exc,
-            )
-            return False
+        except Exception as exc:
+            if self._is_proxy_connect_error(exc):
+                if self._rotate_proxy_after_connect_fail(domain, exc):
+                    try:
+                        session = self._get_session(domain)
+                        response = self._session_get(
+                            session,
+                            url,
+                            headers=self.BOOTSTRAP_HEADERS,
+                            timeout=20,
+                        )
+                    except Exception as exc2:
+                        self._apply_block_cooldown(
+                            domain,
+                            0,
+                            base_seconds=min(120.0, self.DEFAULT_403_COOLDOWN_SECONDS),
+                        )
+                        self._log_block_error(
+                            domain,
+                            "Vinted session bootstrap still failing after proxy rotate (%s): %s",
+                            host,
+                            exc2,
+                        )
+                        return False
+                else:
+                    self._apply_block_cooldown(
+                        domain,
+                        0,
+                        base_seconds=min(120.0, self.DEFAULT_403_COOLDOWN_SECONDS),
+                    )
+                    self._log_block_error(
+                        domain,
+                        "Vinted session bootstrap failed for %s (no proxy left): %s",
+                        host,
+                        exc,
+                    )
+                    return False
+            elif isinstance(exc, RequestException):
+                status = 0
+                resp = getattr(exc, "response", None)
+                if resp is not None:
+                    status = self._http_status(resp)
+                if status not in self.BLOCK_HTTP_STATUSES and status == 0:
+                    text = str(exc)
+                    for code in (403, 401, 404, 407, 451, 503):
+                        if str(code) in text:
+                            status = code
+                            break
+                self._apply_block_cooldown(
+                    domain,
+                    status or 403,
+                    base_seconds=self.DEFAULT_403_COOLDOWN_SECONDS,
+                )
+                self._log_block_error(
+                    domain,
+                    "Vinted session bootstrap failed for %s: %s",
+                    host,
+                    exc,
+                )
+                return False
+            else:
+                raise
 
         status = self._http_status(response)
         if status in self.BLOCK_HTTP_STATUSES:
@@ -564,9 +673,29 @@ class VintedParser(Parser):
         api_url = f"https://www.{host}/api/v2/catalog/items"
         auth_headers = self._bearer_headers(session)
 
-        response = self._session_get(
-            session, api_url, params=params, headers=auth_headers, timeout=20
-        )
+        def _do_api():
+            if not self._bootstrap_session(domain):
+                raise RuntimeError("bootstrap failed")
+            sess = self._get_session(domain)
+            hdrs = self._bearer_headers(sess)
+            return self._session_get(
+                sess, api_url, params=params, headers=hdrs, timeout=20
+            )
+
+        try:
+            response = self._fetch_with_proxy_retries(domain, _do_api)
+        except Exception as exc:
+            if self._is_proxy_connect_error(exc):
+                logger.warning("Vinted API proxy exhausted (%s): %s", domain, exc)
+                return []
+            raise
+        if response is None:
+            logger.warning(
+                "Vinted %s: усі проксі відмовили (часто Webshare 402 = кінець "
+                "ліміту/плану). Оновіть VINTED_PROXY_LIST_URL або план.",
+                domain,
+            )
+            return []
         status = self._http_status(response)
 
         if status == 429:

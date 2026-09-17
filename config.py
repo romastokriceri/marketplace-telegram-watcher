@@ -122,7 +122,7 @@ def load_config() -> Config:
         accounts_db_path=os.getenv("ACCOUNTS_DB_PATH", "data/accounts.db"),
         accounts_encryption_key=os.getenv("ACCOUNTS_ENCRYPTION_KEY", ""),
         snipes_db_path=os.getenv("SNIPES_DB_PATH", "data/snipes.db"),
-        snipe_default_fire_offset_ms=int(os.getenv("SNIPE_DEFAULT_FIRE_OFFSET_MS", "3000")),
+        snipe_default_fire_offset_ms=int(os.getenv("SNIPE_DEFAULT_FIRE_OFFSET_MS", "120000")),
         purchase_intents_db_path=os.getenv(
             "PURCHASE_INTENTS_DB_PATH", "data/purchase_intents.db"
         ),
