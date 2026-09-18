@@ -62,3 +62,39 @@ def test_import_storage_state_dict(tmp_path):
 
 def test_token_ttl_constant():
     assert TOKEN_TTL_SECONDS >= 60
+
+
+def test_playwright_proxy_parse():
+    from vinted_session_capture import _playwright_proxy
+
+    conf = _playwright_proxy("http://user:pass@1.2.3.4:8080")
+    assert conf["server"] == "http://1.2.3.4:8080"
+    assert conf["username"] == "user"
+    assert conf["password"] == "pass"
+
+    loop = _playwright_proxy("http://127.0.0.1:18080")
+    assert loop["server"] == "http://127.0.0.1:18080"
+    assert "username" not in loop
+
+
+def test_resolve_connect_proxy_prefers_mac(monkeypatch):
+    from vinted_session_capture import _resolve_connect_proxy
+
+    monkeypatch.delenv("VINTED_CONNECT_PROXY", raising=False)
+    monkeypatch.setenv("VINTED_CONNECT_USE_PROXY", "1")
+    monkeypatch.setenv("VINTED_HTTP_PROXY", "http://127.0.0.1:18080")
+
+    class FakePool:
+        def current(self):
+            return "http://u:p@9.9.9.9:1"
+
+    monkeypatch.setattr(
+        "vinted_proxy_pool.preferred_proxy_url",
+        lambda: "http://127.0.0.1:18080",
+    )
+    monkeypatch.setattr(
+        "vinted_proxy_pool.probe_proxy",
+        lambda url, timeout=2.0: "127.0.0.1" in url,
+    )
+    monkeypatch.setattr("vinted_proxy_pool.get_pool", lambda: FakePool())
+    assert _resolve_connect_proxy() == "http://127.0.0.1:18080"

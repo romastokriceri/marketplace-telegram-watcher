@@ -136,3 +136,17 @@ def test_vinted_published_at_and_seller_meta():
     assert item is not None
     assert item.published_at_ts == 1700000000.0
     assert item.seller_meta.get("feedback_count") == 0
+
+
+def test_vinted_published_at_from_iso_created_at():
+    raw = {
+        "id": 100,
+        "title": "t",
+        "url": "https://www.vinted.de/items/100",
+        "price": {"amount": "5", "currency_code": "EUR"},
+        "photo": {"url": "u"},
+        "created_at": "2024-06-01T12:00:00Z",
+    }
+    item = VintedParser._parse_item(VintedParser.__new__(VintedParser), raw)
+    assert item is not None
+    assert item.published_at_ts == 1717243200.0

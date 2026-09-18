@@ -157,6 +157,35 @@ def _is_valid_item_url(url: str) -> bool:
     return True
 
 
+def format_listed_ago(published_at_ts: float | None, *, now: float | None = None) -> str | None:
+    """Людський вік лоту з unix-ts. None якщо timestamp немає/кривий."""
+    if published_at_ts is None:
+        return None
+    try:
+        ts = float(published_at_ts)
+    except (TypeError, ValueError):
+        return None
+    if ts <= 0:
+        return None
+    age = (time.time() if now is None else now) - ts
+    if age < 0:
+        age = 0.0
+    seconds = int(age)
+    if seconds < 60:
+        return f"Виставлено: {seconds} с тому"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"Виставлено: {minutes} хв тому"
+    hours = minutes // 60
+    mins = minutes % 60
+    if hours < 48:
+        if mins:
+            return f"Виставлено: {hours} год {mins} хв тому"
+        return f"Виставлено: {hours} год тому"
+    days = hours // 24
+    return f"Виставлено: {days} дн тому"
+
+
 def build_caption(item: Item, tag: str | None = None) -> str:
     price = f"{item.price:.2f} {item.currency}".strip()
     lines = []
@@ -188,6 +217,9 @@ def build_caption(item: Item, tag: str | None = None) -> str:
                 f"Price: {price}",
             ]
         )
+    listed = format_listed_ago(getattr(item, "published_at_ts", None))
+    if listed:
+        lines.append(listed)
     if tag:
         lines.append(f"Tag: {tag}")
     if not _is_valid_item_url(item.url):

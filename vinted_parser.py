@@ -1266,22 +1266,65 @@ class VintedParser(Parser):
         return photo.get("full_size_url") or photo.get("url", "")
 
     @staticmethod
-    def _published_at_ts(raw: dict) -> float | None:
+    def _coerce_ts(value) -> float | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, (int, float)):
+            ts = float(value)
+            # ms → s
+            if ts > 1e12:
+                ts /= 1000.0
+            return ts if ts > 0 else None
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                num = float(text)
+                if num > 1e12:
+                    num /= 1000.0
+                if num > 1e9:
+                    return num
+            except ValueError:
+                pass
+            # ISO-8601: 2024-01-15T12:34:56+00:00 / …Z
+            try:
+                from datetime import datetime, timezone
+
+                normalized = text.replace("Z", "+00:00")
+                dt = datetime.fromisoformat(normalized)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _published_at_ts(cls, raw: dict) -> float | None:
+        """Час виставлення лоту з catalog JSON (не HTML «X хв тому»).
+
+        Надійні поля з /api/v2/catalog/items:
+          - photo.high_resolution.timestamp  (unix, часто найточніше)
+          - created_at_ts / created_at_ts на item
+          - created_at (ISO рядок, якщо є)
+        На сторінці товару UI показує відносний час з цих самих даних;
+        парсити видимий текст («vor 3 Min.») не потрібно.
+        """
         candidates: list = []
         photo = raw.get("photo")
         if isinstance(photo, dict):
             hr = photo.get("high_resolution")
             if isinstance(hr, dict):
                 candidates.append(hr.get("timestamp"))
-        candidates.append(raw.get("created_at_ts"))
+            candidates.append(photo.get("timestamp"))
+        for key in ("created_at_ts", "created_at"):
+            candidates.append(raw.get(key))
         candidates.append(get_path(raw, "photo.high_resolution.timestamp"))
         for value in candidates:
-            if value is None or value == "":
-                continue
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                continue
+            ts = cls._coerce_ts(value)
+            if ts is not None:
+                return ts
         return None
 
     @staticmethod

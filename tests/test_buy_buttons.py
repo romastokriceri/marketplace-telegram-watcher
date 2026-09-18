@@ -127,3 +127,24 @@ def test_ebay_auction_keyboard_and_caption(monkeypatch):
     assert "Open auction" in texts
     assert any("ставку" in t.lower() or "Снайп" in t for t in texts)
     assert all("Придбати" not in t for t in texts)
+
+
+def test_caption_includes_listed_ago():
+    import time
+
+    from telegram_poster import build_caption, format_listed_ago
+
+    assert format_listed_ago(None) is None
+    assert format_listed_ago(time.time() - 45, now=time.time()) == "Виставлено: 45 с тому"
+    assert format_listed_ago(time.time() - 180, now=time.time()) == "Виставлено: 3 хв тому"
+    assert "год" in (format_listed_ago(time.time() - 3700, now=time.time()) or "")
+
+    item = _item(
+        platform="vinted",
+        item_id="99",
+        url="https://www.vinted.de/items/99",
+        published_at_ts=time.time() - 120,
+    )
+    caption = build_caption(item)
+    assert "Виставлено:" in caption
+    assert "хв тому" in caption

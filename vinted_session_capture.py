@@ -5,6 +5,10 @@
 UI Vinted (2025+): спочатку модалка Log in → «Continue with email» →
 email → Continue → password. Без кліку по email-кнопці поле username
 часто ще не в DOM → «Не знайдено поле email».
+
+Datadome: Connect з «голого» DC IP сервера майже завжди капча.
+Трафік іде через той самий residential/Mac проксі що й парсер
+(VINTED_HTTP_PROXY / пул), інакше логін не пройде.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +45,14 @@ LOGGED_IN_SELECTORS = (
 
 LOGIN_TIMEOUT_MS = int(os.getenv("VINTED_CONNECT_LOGIN_TIMEOUT_MS", str(3 * 60 * 1000)))
 
+_CAPTCHA_HINT = (
+    "Vinted показав капчу/антибот (Datadome). "
+    "Connect має йти через residential IP (Mac-тунель 🟢 або Webshare), "
+    "не з голого DC сервера. Перевір /vinted_proxies → Mac/preferred 🟢, "
+    "потім нове посилання Connect. "
+    "Або: залогінься в звичайному браузері → експорт cookies → імпорт сесії в боті."
+)
+
 
 @dataclass(frozen=True)
 class CaptureResult:
@@ -51,6 +64,41 @@ class CaptureResult:
 
 def _truthy(name: str, default: str = "0") -> bool:
     return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _playwright_proxy(proxy_url: str) -> dict:
+    parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    conf: dict = {"server": f"{scheme}://{host}:{port}"}
+    if parsed.username:
+        conf["username"] = parsed.username
+        conf["password"] = parsed.password or ""
+    return conf
+
+
+def _resolve_connect_proxy() -> str | None:
+    """Проксі для Connect: явный env → пул (Mac preferred) → VINTED_HTTP_PROXY."""
+    explicit = os.getenv("VINTED_CONNECT_PROXY", "").strip()
+    if explicit:
+        return explicit
+    # За замовчуванням ON — без проксі Datadome на DC майже гарантований.
+    if not _truthy("VINTED_CONNECT_USE_PROXY", "1"):
+        return None
+    try:
+        from vinted_proxy_pool import get_pool, preferred_proxy_url, probe_proxy
+
+        pool = get_pool()
+        pref = preferred_proxy_url()
+        if pref and probe_proxy(pref, timeout=2.0):
+            return pref
+        url = pool.current()
+        if url:
+            return url
+    except Exception:
+        logger.debug("Connect proxy pool unavailable", exc_info=True)
+    return os.getenv("VINTED_HTTP_PROXY", "").strip() or None
 
 
 async def _click_first(page, selectors: tuple[str, ...] | list[str], *, timeout: int = 4000) -> bool:
@@ -137,8 +185,12 @@ async def capture_with_credentials(
     email: str,
     password: str,
     headless: bool | None = None,
+    proxy_url: str | None = None,
 ) -> CaptureResult:
-    """Логін email/password у Chromium → storage_state."""
+    """Логін email/password у Chromium → storage_state.
+
+    proxy_url: якщо None — береться з пулу/Mac (див. _resolve_connect_proxy).
+    """
     domain = (domain or "de").strip().lower()
     host = DOMAIN_HOSTS.get(domain)
     if host is None:
@@ -151,8 +203,11 @@ async def capture_with_credentials(
     if headless is None:
         headless = not _truthy("VINTED_CONNECT_HEADED", "0")
 
+    if proxy_url is None:
+        proxy_url = _resolve_connect_proxy()
+
     try:
-        from playwright.async_api import async_playwright, TimeoutError as PwTimeout
+        from playwright.async_api import async_playwright
     except ImportError:
         return CaptureResult(
             False,
@@ -161,11 +216,25 @@ async def capture_with_credentials(
             "playwright не встановлений на сервері oauth_server.",
         )
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=headless,
-            args=["--disable-blink-features=AutomationControlled"],
+    launch_kwargs: dict = {
+        "headless": headless,
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
+    if proxy_url:
+        launch_kwargs["proxy"] = _playwright_proxy(proxy_url)
+        logger.info(
+            "Vinted Connect via proxy %s (domain=%s)",
+            proxy_url.split("@")[-1] if "@" in proxy_url else proxy_url,
+            domain,
         )
+    else:
+        logger.warning(
+            "Vinted Connect WITHOUT proxy — DC IP майже завжди Datadome. "
+            "Підніми Mac-тунель або VINTED_PROXY_LIST_URL."
+        )
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(**launch_kwargs)
         context = await browser.new_context(
             locale=DOMAIN_LOCALES.get(domain, "en-US"),
             viewport={"width": 1280, "height": 900},
@@ -175,13 +244,11 @@ async def capture_with_credentials(
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
         )
-        # Менш «ботоподібний» navigator.webdriver
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
         page = await context.new_page()
         try:
-            # Прямий sign-in URL надійніший за кліки по хедері
             signin_urls = (
                 f"https://www.{host}/member/signup/signin",
                 f"https://www.{host}/member/signup/select_type?ref_url=%2F",
@@ -200,18 +267,16 @@ async def capture_with_credentials(
 
             if await _page_looks_like_captcha(page):
                 await _dump_debug(page, domain, "captcha_early")
-                await browser.close()
-                return CaptureResult(
-                    False,
-                    None,
-                    domain,
-                    "Vinted показав капчу/антибот (Datadome). "
-                    "З DC IP сервера Connect часто не проходить — "
-                    "спробуй VINTED_CONNECT_HEADED=1 на сервері з UI "
-                    "або імпорт сесії (оператор) / residential proxy.",
-                )
+                if proxy_url:
+                    try:
+                        from vinted_proxy_pool import get_pool
 
-            # Відкрити логін, якщо ще на головній
+                        get_pool().mark_bad(proxy_url, seconds=600.0)
+                    except Exception:
+                        pass
+                await browser.close()
+                return CaptureResult(False, None, domain, _CAPTCHA_HINT)
+
             await _click_first(
                 page,
                 (
@@ -228,7 +293,6 @@ async def capture_with_credentials(
             )
             await page.wait_for_timeout(800)
 
-            # Крок «Continue with email» (без нього input email немає в DOM)
             await _click_first(
                 page,
                 (
@@ -273,12 +337,7 @@ async def capture_with_credentials(
                 await browser.close()
                 extra = f" Screenshot: {dump}." if dump else ""
                 if captcha:
-                    return CaptureResult(
-                        False,
-                        None,
-                        domain,
-                        "Капча/блок замість форми логіну." + extra,
-                    )
+                    return CaptureResult(False, None, domain, _CAPTCHA_HINT + extra)
                 return CaptureResult(
                     False,
                     None,
@@ -349,7 +408,6 @@ async def capture_with_credentials(
                         continue
                 if logged_in:
                     break
-                # cookie після логіну без видимого меню
                 cookies = await context.cookies()
                 names = {c.get("name", "") for c in cookies}
                 if "access_token_web" in names or "refresh_token_web" in names:
@@ -357,13 +415,15 @@ async def capture_with_credentials(
                     break
                 if await _page_looks_like_captcha(page):
                     await _dump_debug(page, domain, "captcha_after_login")
+                    if proxy_url:
+                        try:
+                            from vinted_proxy_pool import get_pool
+
+                            get_pool().mark_bad(proxy_url, seconds=600.0)
+                        except Exception:
+                            pass
                     await browser.close()
-                    return CaptureResult(
-                        False,
-                        None,
-                        domain,
-                        "Після логіну з’явилась капча. Спробуй ще раз або імпорт сесії.",
-                    )
+                    return CaptureResult(False, None, domain, _CAPTCHA_HINT)
                 await page.wait_for_timeout(1000)
 
             if not logged_in:
@@ -374,7 +434,8 @@ async def capture_with_credentials(
                     None,
                     domain,
                     "Логін не підтверджено (капча/2FA/невірний пароль/регіон). "
-                    "Перевір email+пароль для обраного домену (uk/fr/us).",
+                    "Перевір email+пароль для обраного домену (uk/fr/us). "
+                    "Якщо знову Datadome — Mac 🟢 у /vinted_proxies і нове Connect.",
                 )
 
             state = await context.storage_state()
