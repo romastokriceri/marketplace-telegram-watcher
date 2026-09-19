@@ -15,6 +15,23 @@ logger = logging.getLogger(__name__)
 # без зайвого HTTP-запиту.
 _EBAY_SIZE_RE = re.compile(r"/s-l\d+\.")
 _EBAY_LARGE_SIZE = "/s-l1600."
+# Browse API itemId часто "v1|267790049515|0" — Trading/PlaceOffer і Telegram
+# callback потребують legacy numeric id.
+
+
+def normalize_ebay_item_id(raw: str | None) -> str | None:
+    """v1|123456789012|0 → 123456789012; вже цифри — як є; URL /itm/… — теж."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if text.isdigit() and 9 <= len(text) <= 15:
+        return text
+    if "|" in text:
+        for part in text.split("|"):
+            if part.isdigit() and 9 <= len(part) <= 15:
+                return part
+    m = re.search(r"/itm/(?:[^/?]+/)?(\d{9,15})", text)
+    return m.group(1) if m else None
 
 
 def _upsize_ebay_image(url: str) -> str:
@@ -129,9 +146,9 @@ class EbayParser(Parser):
             return None
 
         # item_id з Browse API часто у форматі "v1|123456789|0" — для URL
-        # достатньо legacy numeric id (частина до першого "|").
-        legacy_id = item_id.split("|")[1] if "|" in item_id else item_id
-        if not legacy_id.isdigit():
+        # достатньо legacy numeric id.
+        legacy_id = normalize_ebay_item_id(item_id)
+        if not legacy_id:
             return None
 
         domain = self.MARKETPLACE_WEB_DOMAINS.get(marketplace_id, "www.ebay.com")
@@ -225,7 +242,8 @@ class EbayParser(Parser):
             except (TypeError, ValueError):
                 price = 0.0
 
-            item_id = raw.get("itemId", "")
+            raw_id = raw.get("legacyItemId") or raw.get("itemId", "")
+            item_id = normalize_ebay_item_id(raw_id) or ""
             title = raw.get("title", "")
             image = raw.get("image") or {}
             image_url = _upsize_ebay_image(image.get("imageUrl", ""))
@@ -237,7 +255,11 @@ class EbayParser(Parser):
             if not item_id:
                 continue
 
-            url = self._resolve_item_url(item_id, raw.get("itemWebUrl", ""), marketplace_id)
+            url = self._resolve_item_url(
+                str(raw.get("itemId") or item_id),
+                raw.get("itemWebUrl", ""),
+                marketplace_id,
+            )
             if not url:
                 skipped_bad_url += 1
                 continue
@@ -245,7 +267,7 @@ class EbayParser(Parser):
             items.append(
                 Item(
                     platform="ebay",
-                    item_id=str(item_id),
+                    item_id=item_id,
                     title=title,
                     price=price,
                     currency=currency,

@@ -1,0 +1,62 @@
+"""eBay Browse itemId v1|…|0 must not break snipe callback."""
+
+from __future__ import annotations
+
+from ebay_parser import normalize_ebay_item_id
+from snipe_handlers import SNIPE_ASK_RE, parse_ebay_item_id
+from telegram_poster import build_action_button, build_caption
+from base import Item
+
+
+def test_normalize_browse_item_id():
+    assert normalize_ebay_item_id("v1|267790049515|0") == "267790049515"
+    assert normalize_ebay_item_id("267790049515") == "267790049515"
+    assert normalize_ebay_item_id("https://www.ebay.com/itm/267790049515") == "267790049515"
+    assert normalize_ebay_item_id("") is None
+    assert normalize_ebay_item_id("v1|bad|0") is None
+
+
+def test_parse_ebay_item_id_accepts_browse_format():
+    assert parse_ebay_item_id("v1|267790049515|0") == "267790049515"
+    assert parse_ebay_item_id("https://www.ebay.de/itm/123456789012") == "123456789012"
+
+
+def test_snipe_ask_regex_accepts_legacy_and_browse():
+    m = SNIPE_ASK_RE.match("snipe:ask:267790049515:us")
+    assert m and m.group(1) == "267790049515" and m.group(2) == "us"
+    m2 = SNIPE_ASK_RE.match("snipe:ask:v1|267790049515|0:us")
+    assert m2 and m2.group(1) == "v1|267790049515|0"
+    assert SNIPE_ASK_RE.match("snipe:ask:v1|267790049515|0:us")  # not «Невідома»
+
+
+def test_auction_button_uses_legacy_id_not_browse():
+    item = Item(
+        platform="ebay",
+        item_id="v1|267790049515|0",
+        title="MLP",
+        price=165.0,
+        currency="USD",
+        url="https://www.ebay.com/itm/267790049515",
+        image_url="",
+        listing_type="AUCTION",
+    )
+    btn = build_action_button(item, enabled=True)
+    assert btn is not None
+    assert btn.callback_data == "snipe:ask:267790049515:us"
+    assert SNIPE_ASK_RE.match(btn.callback_data)
+
+
+def test_auction_caption_manual_snipe_uses_digits():
+    item = Item(
+        platform="ebay",
+        item_id="v1|267790049515|0",
+        title="MLP",
+        price=165.0,
+        currency="USD",
+        url="https://www.ebay.com/itm/267790049515",
+        image_url="",
+        listing_type="AUCTION",
+    )
+    cap = build_caption(item, tag="млп")
+    assert "/snipe 267790049515" in cap
+    assert "v1|" not in cap

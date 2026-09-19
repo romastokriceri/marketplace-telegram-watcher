@@ -541,6 +541,44 @@ def _redact(url: str) -> str:
         return "***"
 
 
+def playwright_proxy_config(proxy_url: str) -> dict:
+    """Конфіг proxy для Playwright browser.new_context(proxy=...)."""
+    parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    conf: dict = {"server": f"{scheme}://{host}:{port}"}
+    if parsed.username:
+        conf["username"] = parsed.username
+        conf["password"] = parsed.password or ""
+    return conf
+
+
+def resolve_browser_proxy(*, explicit_env: str = "VINTED_CONNECT_PROXY") -> str | None:
+    """Проксі для Playwright (Connect / checkout): explicit → Mac → пул → VINTED_HTTP_PROXY.
+
+    Без residential Datadome на DC майже гарантований — той самий шлях, що й парсер.
+    """
+    explicit = os.getenv(explicit_env, "").strip()
+    if explicit:
+        return explicit
+    # VINTED_CONNECT_USE_PROXY також керує checkout (спільний browser path).
+    use = os.getenv("VINTED_CONNECT_USE_PROXY", "1").strip().lower()
+    if use not in {"1", "true", "yes", "on"}:
+        return None
+    try:
+        pool = get_pool()
+        pref = preferred_proxy_url()
+        if pref and probe_proxy(pref, timeout=2.0):
+            return pref
+        url = pool.current()
+        if url:
+            return url
+    except Exception:
+        logger.debug("Browser proxy pool unavailable", exc_info=True)
+    return preferred_proxy_url() or None
+
+
 _POOL: VintedProxyPool | None = None
 _POOL_LOCK = threading.Lock()
 

@@ -24,8 +24,8 @@
 | `/stats` | живі RPM за останню хвилину + summary за 24 год (`stats.daily_summary`) |
 | eBay OAuth | per-user токени в `accounts.db` (Fernet); RuName ≠ URL; `buy.order` за замовчуванням **не** в consent |
 | eBay sniping | `/snipe` / `/snipes` / `/cancel_snipe` зареєстровані; окремий `ebay_sniper.py`; SiteID з домену |
-| Vinted session store | `sessions_db` + **Vinted Connect** (`/vinted/connect`) + ops file-import; check у `vinted_actor.py` |
-| Confirm-to-pay | `purchase_intents` + кнопка **Buy (confirm)** — фіксує намір, **оплату не виконує** |
+| Vinted session store | `sessions_db` + **Vinted Connect** (`/vinted/connect`); check/checkout у `vinted_actor.py` |
+| Confirm-to-pay | `purchase_intents` + **Придбати** → Playwright Buy/Pay (custodial + Mac proxy) |
 | Buy deep-link | **Придбати зараз** (Vinted / eBay BIN) і **Написати продавцю** (Kleinanzeigen); `ENABLE_BUY_BUTTON` |
 | Діагностика | `debug_dumps/` (WARNING/ERROR + JSONL); `vinted_latency.jsonl` (published_at vs seen_at) |
 | Тести | OAuth scope/RuName, sessions, night pause, Trading mock/sandbox URL, buy buttons, intents |
@@ -34,9 +34,8 @@
 
 | Область | Чому |
 |--------|------|
-| Реальна оплата Vinted (Playwright checkout після Confirm) | Немає публічного buy API; наступний крок — actor, не реверс приватних ендпоінтів |
-| Реальна оплата eBay через API | Потрібен Limited Release `buy.order`; без нього — лише deep-link / UI |
-| Мовчазна автооплата | Заборонена в v1 (лише human Confirm) |
+| Реальна оплата Vinted без сесії клієнта | Немає публічного buy API; шлях — Connect + `vinted_actor` (не reverse private HTTP) |
+| Мовчазна автооплата без Confirm у Telegram | Заборонена; Pay лише після «Придбати» / Confirm |
 | Фільтр віку акаунта (Vinted/KA) | **ON**: `< SELLER_MIN_ACCOUNT_AGE_DAYS` (365) → скіп; немає дати → пост |
 | `VINTED_SKIP_ZERO_FEEDBACK` | **ON**: 0 відгуків → скіп; немає поля → пост |
 | Живий eBay sandbox end-to-end | Потрібні sandbox buyer + тестовий лот; unit/mocks уже є |
@@ -208,29 +207,21 @@ Watch також створюється вставкою URL пошуку (Vinte
 1. `sessions_db` — Fernet(`storage_state`), згода, статус, unlink.
 2. **Vinted Connect** — `oauth_server.py` → `/vinted/connect`: клієнт
    відкриває лінк з бота, вводить email/пароль; Playwright знімає
-   `storage_state`, бот шифрує в БД. Пароль на диск не пишеться.
-3. Ops-fallback: імпорт `vinted_session.json` / `vinted_login_experiment.py`.
-4. `vinted_actor.check_session` — headless перевірка logged-in.
-5. `purchase_intents` + Telegram Confirm / Cancel (оплати ще немає).
-
-**RuName** — лише в `.env` оператора для eBay-додатку; клієнт його не бачить.
-Купувати краще з **buyer-акаунта клієнта**, не з dev-ака.
-
-### Чого немає
-
-- Playwright **checkout** і натискання Pay після Confirm.
-- eBay Order API оплата без гранту `buy.order`.
+   `storage_state` **через Mac/residential проксі**, бот шифрує в БД.
+3. `vinted_actor.check_session` / `prepare_checkout` — той самий проксі;
+   після «Придбати» Buy → Pay (`VINTED_CHECKOUT_CLICK_PAY=1`).
+4. `purchase_intents` + Telegram Confirm / Cancel.
 
 ### Як підключити Vinted (для клієнта)
 
 ```text
-1. Окремий процес: python oauth_server.py  (+ публічний HTTPS → OAUTH_CALLBACK_BASE_URL)
-2. Telegram: Мої акаунти → Підключити Vinted → згода → «Відкрити Vinted Connect»
-3. На сторінці: регіон + email + пароль → сесія зберігається зашифровано
-4. У боті: «Перевірити Vinted-сесію»
+1. Оператор: Mac-тунель 🟢 (/vinted_proxies) + oauth_server.py
+2. Telegram: Мої акаунти → Підключити Vinted → згода → Connect
+3. Email + пароль на сторінці → сесія в БД
+4. На лоті: «Придбати» → бот оплачує сесією клієнта (Pay у Playwright)
 ```
 
-Покупок бот ще не робить (лише Confirm-scaffold).
+Імпорт cookies вручну — лише ops-fallback, не для звичайних юзерів.
 
 ---
 
@@ -303,6 +294,5 @@ pytest tests/ -v
 
 1. Деплой + перевірка OAuth (RuName) і нічних логів Vinted.
 2. Читати `debug_dumps/vinted_latency.jsonl` кілька днів.
-3. `vinted_actor.prepare_checkout` → чекає Confirm → (опційно) Pay.
-4. eBay: заявка на `buy.order`, потім серверна оплата після Confirm.
-5. Не вмикати silent auto-pay без окремого явного рішення.
+3. `vinted_actor.prepare_checkout` (+ Pay після Confirm) · eBay: заявка на `buy.order`.
+4. Не вмикати silent auto-pay без Confirm у Telegram.

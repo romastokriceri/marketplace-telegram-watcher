@@ -77,7 +77,7 @@ def purchase_confirm_enabled() -> bool:
 
 
 def vinted_checkout_prep_enabled() -> bool:
-    """Vinted: кнопка «Придбати» → Playwright до екрана Pay (людина клікає Pay)."""
+    """Vinted: кнопка «Придбати» → Playwright Buy (+ Pay якщо VINTED_CHECKOUT_CLICK_PAY)."""
     return os.getenv("VINTED_CHECKOUT_PREP", "1").strip().lower() in {
         "1",
         "true",
@@ -196,6 +196,9 @@ def build_caption(item: Item, tag: str | None = None) -> str:
     is_auction = (item.platform or "").lower() == "ebay" and listing == "AUCTION"
 
     if is_auction:
+        from ebay_parser import normalize_ebay_item_id
+
+        snipe_id = normalize_ebay_item_id(item.item_id) or item.item_id or "ITEM_ID"
         lines.extend(
             [
                 "🔨 eBay AUCTION",
@@ -205,7 +208,7 @@ def build_caption(item: Item, tag: str | None = None) -> str:
                 "у останні ~2 хв поставить (не вище твого ліміту).",
                 "Якщо інші переб'ють ліміт — бот зупинить снайп і напише.",
                 "Або вручну: /snipe "
-                + (item.item_id or "ITEM_ID")
+                + snipe_id
                 + " <макс_ставка>",
             ]
         )
@@ -272,7 +275,10 @@ def build_ebay_buy_url(item: Item) -> str | None:
         return None
     if (item.listing_type or "FIXED_PRICE").upper() == "AUCTION":
         return None
-    if not item.item_id:
+    from ebay_parser import normalize_ebay_item_id
+
+    legacy_id = normalize_ebay_item_id(item.item_id) or item.item_id
+    if not legacy_id:
         return None
 
     if _is_valid_item_url(item.url):
@@ -280,11 +286,11 @@ def build_ebay_buy_url(item: Item) -> str | None:
         pay_host = _EBAY_PAY_HOST_BY_SITE.get(host)
         if pay_host:
             return (
-                f"https://{pay_host}/xo?action=create&item={item.item_id}&quantity=1"
+                f"https://{pay_host}/xo?action=create&item={legacy_id}&quantity=1"
             )
         return _with_query(item.url, rt="nc")
 
-    return f"https://www.ebay.de/itm/{item.item_id}?rt=nc"
+    return f"https://www.ebay.de/itm/{legacy_id}?rt=nc"
 
 
 # measured: 2 taps — (1) open listing (2) «Nachricht schreiben» compose.
@@ -352,12 +358,15 @@ def build_action_button(
         if (item.listing_type or "FIXED_PRICE").upper() == "AUCTION":
             # Не URL: eBay app лише відкриває лот без форми ставки.
             # Снайп у боті — реальний шлях (потрібен ebay_sniper + OAuth).
-            if not item.item_id:
+            from ebay_parser import normalize_ebay_item_id
+
+            legacy_id = normalize_ebay_item_id(item.item_id)
+            if not legacy_id:
                 return None
             market = _ebay_marketplace_from_item(item)
             return InlineKeyboardButton(
                 text="🔨 Зробити ставку",
-                callback_data=f"snipe:ask:{item.item_id}:{market}",
+                callback_data=f"snipe:ask:{legacy_id}:{market}",
             )
         url = build_ebay_buy_url(item)
         if url:

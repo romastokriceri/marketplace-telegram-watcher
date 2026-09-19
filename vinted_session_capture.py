@@ -18,7 +18,6 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +48,7 @@ _CAPTCHA_HINT = (
     "Vinted показав капчу/антибот (Datadome). "
     "Connect має йти через residential IP (Mac-тунель 🟢 або Webshare), "
     "не з голого DC сервера. Перевір /vinted_proxies → Mac/preferred 🟢, "
-    "потім нове посилання Connect. "
-    "Або: залогінься в звичайному браузері → експорт cookies → імпорт сесії в боті."
+    "потім нове посилання Connect у Telegram (Мої акаунти → Підключити Vinted)."
 )
 
 
@@ -67,38 +65,16 @@ def _truthy(name: str, default: str = "0") -> bool:
 
 
 def _playwright_proxy(proxy_url: str) -> dict:
-    parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
-    scheme = parsed.scheme or "http"
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 80
-    conf: dict = {"server": f"{scheme}://{host}:{port}"}
-    if parsed.username:
-        conf["username"] = parsed.username
-        conf["password"] = parsed.password or ""
-    return conf
+    from vinted_proxy_pool import playwright_proxy_config
+
+    return playwright_proxy_config(proxy_url)
 
 
 def _resolve_connect_proxy() -> str | None:
     """Проксі для Connect: явный env → пул (Mac preferred) → VINTED_HTTP_PROXY."""
-    explicit = os.getenv("VINTED_CONNECT_PROXY", "").strip()
-    if explicit:
-        return explicit
-    # За замовчуванням ON — без проксі Datadome на DC майже гарантований.
-    if not _truthy("VINTED_CONNECT_USE_PROXY", "1"):
-        return None
-    try:
-        from vinted_proxy_pool import get_pool, preferred_proxy_url, probe_proxy
+    from vinted_proxy_pool import resolve_browser_proxy
 
-        pool = get_pool()
-        pref = preferred_proxy_url()
-        if pref and probe_proxy(pref, timeout=2.0):
-            return pref
-        url = pool.current()
-        if url:
-            return url
-    except Exception:
-        logger.debug("Connect proxy pool unavailable", exc_info=True)
-    return os.getenv("VINTED_HTTP_PROXY", "").strip() or None
+    return resolve_browser_proxy()
 
 
 async def _click_first(page, selectors: tuple[str, ...] | list[str], *, timeout: int = 4000) -> bool:

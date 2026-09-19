@@ -35,9 +35,13 @@ from telegram_bot import _require_access
 logger = logging.getLogger(__name__)
 
 # eBay item ID: у /itm/<...>/<id> або /itm/<id>; іноді юзер просто кине число
+# Browse API раніше писав у кнопку v1|123|0 — теж приймаємо.
 ITEM_ID_IN_URL_RE = re.compile(r"/itm/(?:[^/?]+/)?(\d+)")
 BARE_ITEM_ID_RE = re.compile(r"^\d{9,15}$")
-SNIPE_ASK_RE = re.compile(r"^snipe:ask:(\d{9,15}):([a-z]{2})$")
+# callback: snipe:ask:<id>:<market> — id цифри АБО v1|digits|0
+SNIPE_ASK_RE = re.compile(
+    r"^snipe:ask:((?:v1\|)?\d{9,15}(?:\|\d+)?):([a-z]{2})$"
+)
 
 # Домен посилання -> той самий короткий код маркетплейсу, що й
 # ebay_parser.MARKETPLACE_IDS / ebay_trading.SITE_IDS_BY_MARKETPLACE.
@@ -56,11 +60,31 @@ EBAY_DOMAIN_TO_MARKETPLACE = {
 DEFAULT_MARKETPLACE = "de"
 AWAITING_SNIPE_KEY = "awaiting_snipe"
 
+_MARKET_CURRENCY = {
+    "de": "EUR",
+    "at": "EUR",
+    "fr": "EUR",
+    "it": "EUR",
+    "es": "EUR",
+    "uk": "GBP",
+    "us": "USD",
+    "ch": "CHF",
+}
+
+
+def _currency_for_marketplace(marketplace: str) -> str:
+    return _MARKET_CURRENCY.get((marketplace or "").lower(), "EUR")
+
 
 def parse_ebay_item_id(text: str) -> str | None:
+    from ebay_parser import normalize_ebay_item_id
+
     text = text.strip()
     if BARE_ITEM_ID_RE.match(text):
         return text
+    normalized = normalize_ebay_item_id(text)
+    if normalized:
+        return normalized
     match = ITEM_ID_IN_URL_RE.search(text)
     return match.group(1) if match else None
 
@@ -177,7 +201,7 @@ async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    currency = context.args[2].upper() if len(context.args) > 2 else "EUR"
+    currency = context.args[2].upper() if len(context.args) > 2 else _currency_for_marketplace(marketplace)
     text = await _schedule_snipe_for_user(
         chat_id=user.chat_id,
         config=config,
@@ -204,6 +228,10 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     item_id, marketplace = match.group(1), match.group(2)
+    # Старі пости: callback ще з v1|…|0 — нормалізуємо для Trading API
+    from ebay_parser import normalize_ebay_item_id
+
+    item_id = normalize_ebay_item_id(item_id) or item_id
     config: Config = context.application.bot_data["config"]
     if not accounts_db.has_account(user.chat_id, "ebay", config.accounts_db_path):
         await query.message.reply_text(
@@ -215,7 +243,7 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     context.user_data[AWAITING_SNIPE_KEY] = {
         "item_id": item_id,
         "marketplace": marketplace,
-        "currency": "EUR" if marketplace != "uk" else "GBP",
+        "currency": _currency_for_marketplace(marketplace),
     }
     cur = context.user_data[AWAITING_SNIPE_KEY]["currency"]
     await query.message.reply_text(

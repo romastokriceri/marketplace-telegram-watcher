@@ -1,7 +1,7 @@
-"""Confirm-to-pay Telegram UX + Vinted prepare_checkout до кнопки Pay.
+"""Confirm-to-pay Telegram UX + Vinted prepare_checkout (+ Pay після Confirm).
 
-Vinted: buy:prep → Playwright (custodial session) → URL екрана оплати.
-Останній клік «Оплатити» на сайті робить людина (той самий Vinted-акаунт).
+Vinted: buy:prep → Playwright (custodial session + residential proxy) →
+Buy → Pay (VINTED_CHECKOUT_CLICK_PAY=1 за замовчуванням).
 eBay confirm лишається scaffold без buy.order.
 """
 
@@ -97,14 +97,26 @@ async def _run_vinted_prep(
 
     if result.ok and result.checkout_url:
         purchase_intents.mark_confirmed(intent.id, config.purchase_intents_db_path)
-        text = (
-            f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}\n"
-            f"{intent.price:g} {html.escape(intent.currency)}\n\n"
-            f"{html.escape(result.message)}\n\n"
-            "Відкрийте кнопку нижче <b>в браузері/додатку з тим самим Vinted-акаунтом</b> "
-            "і натисніть «Оплатити» самостійно. Бот Pay не тисне."
-        )
-        markup = _pay_keyboard(result.checkout_url, intent.url)
+        if result.paid:
+            text = (
+                f"✅ Оплату запущено · {html.escape(intent.title or intent.item_id)}\n"
+                f"{intent.price:g} {html.escape(intent.currency)}\n\n"
+                f"{html.escape(result.message)}\n\n"
+                "Перевірте Vinted / банк (3DS). Бот уже натиснув Pay вашою сесією."
+            )
+            markup = None
+            if intent.url:
+                markup = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("Open item", url=intent.url)]]
+                )
+        else:
+            text = (
+                f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}\n"
+                f"{intent.price:g} {html.escape(intent.currency)}\n\n"
+                f"{html.escape(result.message)}\n\n"
+                "Відкрийте лот у <b>тому ж Vinted-акаунті</b> і натисніть «Оплатити»."
+            )
+            markup = _pay_keyboard(result.checkout_url, intent.url)
         if status_message_id:
             try:
                 await context.bot.edit_message_text(
@@ -131,7 +143,7 @@ async def _run_vinted_prep(
     fail = (
         f"❌ Не вдалось підготувати оплату #{intent.id}\n"
         f"{html.escape(result.message)}\n\n"
-        "Перевірте /account → Vinted session; для Datadome — proxy."
+        "Мої акаунти → Підключити Vinted · /vinted_proxies → Mac 🟢 · нове Connect."
     )
     markup = None
     if intent.url:
@@ -205,7 +217,7 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 text=(
                     f"⏳ Готую оплату на Vinted…\n"
                     f"{intent.title or intent.item_id}\n"
-                    "Бот відкриє лот вашою сесією і доведе до кнопки «Оплатити»."
+                    "Бот відкриє лот вашою сесією (через Mac/residential) і натисне Pay."
                 ),
             )
             status_msg_id = status.message_id
