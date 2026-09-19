@@ -152,7 +152,8 @@ async def test_max_age_after_enrich_catches_html_stale(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_vinted_no_ts_after_enrich_fail_closed(monkeypatch, tmp_path):
+async def test_vinted_no_ts_after_enrich_still_posts_by_default(monkeypatch, tmp_path):
+    """Без VINTED_MAX_AGE_REQUIRE_TS=1 html без ts не блокуємо (API 404 шлях)."""
     config = make_config(tmp_path)
     config = type(config)(
         **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 5}
@@ -161,6 +162,40 @@ async def test_vinted_no_ts_after_enrich_fail_closed(monkeypatch, tmp_path):
 
     async def enrich(item):
         return item  # still no ts
+
+    scheduler.parsers["vinted"] = SimpleNamespace(
+        fetch=AsyncMock(return_value=[_item("nots")]),
+        fetch_detail=enrich,
+    )
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_found_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_posted_async", AsyncMock())
+    monkeypatch.delenv("VINTED_MAX_AGE_REQUIRE_TS", raising=False)
+
+    await scheduler._run_watch(_watch())
+    post.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_vinted_no_ts_require_ts_skips(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 5}
+    )
+    scheduler = Scheduler(config)
+    monkeypatch.setenv("VINTED_MAX_AGE_REQUIRE_TS", "1")
+
+    async def enrich(item):
+        return item
 
     scheduler.parsers["vinted"] = SimpleNamespace(
         fetch=AsyncMock(return_value=[_item("nots")]),

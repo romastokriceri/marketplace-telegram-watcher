@@ -391,9 +391,14 @@ class Scheduler:
 
             max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
             now_ts = time.time()
-            # Vinted HTML часто без ts до enrich — без timestamp не постимо
-            # (fail-closed), інакше «старі» лоти пролітають у TG.
-            require_ts = group.platform == "vinted" and max_age_s > 0
+            # Vinted: якщо є published_at — ріжемо по віку. Без ts після enrich
+            # раніше fail-closed душив УСІ html_itembox пости (API 404).
+            # Backlog ловить startup/morning/reseed; без ts — постимо (newest_first).
+            require_ts = False
+            if group.platform == "vinted" and max_age_s > 0:
+                require_ts = os.getenv(
+                    "VINTED_MAX_AGE_REQUIRE_TS", "0"
+                ).strip().lower() in {"1", "true", "yes", "on"}
 
             for item in items:
                 if await self.dedupe.is_new(item):
