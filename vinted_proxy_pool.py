@@ -350,11 +350,23 @@ class VintedProxyPool:
             return None
         now = time.monotonic()
         if self._is_cooling(pref, now):
+            # Mac reverse tunnel: TCP знову слухає — не чекати 90s bad_until
+            if is_loopback_proxy(pref) and _tcp_listening(pref, timeout=0.5):
+                with self._lock:
+                    self._bad_until.pop(pref, None)
+                    self._cache_set(pref, True, ttl_ok=60.0)
+                logger.info(
+                    "Vinted preferred proxy revived (TCP up): %s",
+                    _redact(pref),
+                )
+                return pref
             return None
         cached = self._cache_get(pref)
         if cached is True:
             return pref
-        if cached is False:
+        if cached is False and not (
+            is_loopback_proxy(pref) and _tcp_listening(pref, timeout=0.5)
+        ):
             return None
         # Живий? (Mac: порт слухає; remote: probe)
         ok = probe_proxy(pref, timeout=3.0 if is_loopback_proxy(pref) else 6.0)
@@ -367,6 +379,10 @@ class VintedProxyPool:
             _redact(pref),
         )
         return None
+
+    def revive_preferred(self) -> bool:
+        """True якщо Mac/preferred знову придатний (і знято bad_until)."""
+        return self._preferred_ready() is not None
 
     def _pick_from_pool_locked(self) -> str | None:
         if not self._urls:
@@ -479,13 +495,21 @@ class VintedProxyPool:
         self._maybe_reload_file()
         now = time.monotonic()
         pref = preferred_proxy_url()
+        pref_tcp = False
         pref_alive = False
         if pref:
-            pref_alive = (not self._is_cooling(pref, now)) and (
-                self._cache_get(pref) is not False
-            ) and (
-                _tcp_listening(pref) if is_loopback_proxy(pref) else True
+            pref_tcp = (
+                _tcp_listening(pref, timeout=0.5)
+                if is_loopback_proxy(pref)
+                else True
             )
+            # TCP знову up — знімаємо stale bad_until, інакше /vinted_proxies
+            # довго показує 🔴 при живому порту
+            if pref_tcp and self._is_cooling(pref, now):
+                with self._lock:
+                    self._bad_until.pop(pref, None)
+                    self._cache_set(pref, True, ttl_ok=60.0)
+            pref_alive = self._preferred_ready() is not None
         with self._lock:
             ready = sum(1 for u in self._urls if self._bad_until.get(u, 0.0) <= now)
             current = self._pick_from_pool_locked()
@@ -496,6 +520,7 @@ class VintedProxyPool:
             "ready": ready,
             "preferred": _redact(pref) if pref else "",
             "preferred_alive": pref_alive,
+            "preferred_tcp": pref_tcp,
             "path": str(_list_path()),
             "url_configured": bool(_list_url()),
             "file_age_hours": file_age_hours(),

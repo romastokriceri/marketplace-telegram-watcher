@@ -74,6 +74,29 @@ def test_preferred_mac_used_when_alive(tmp_path, monkeypatch):
     assert pool.status()["preferred_alive"] is True
 
 
+def test_preferred_revives_after_mark_bad_when_tcp_up(tmp_path, monkeypatch):
+    path = tmp_path / "proxies.txt"
+    path.write_text("1.1.1.1:1000:u:p\n", encoding="utf-8")
+    monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
+    monkeypatch.setenv("VINTED_HTTP_PROXY", "http://127.0.0.1:18080")
+    monkeypatch.delenv("VINTED_PROXY_LIST_URL", raising=False)
+    monkeypatch.setattr(
+        "vinted_proxy_pool._tcp_listening",
+        lambda url, timeout=0.5: "127.0.0.1" in url,
+    )
+    monkeypatch.setattr(
+        "vinted_proxy_pool.probe_proxy",
+        lambda url, timeout=6.0: "127.0.0.1" in url,
+    )
+    pool = VintedProxyPool()
+    pool.mark_bad("http://127.0.0.1:18080", seconds=600)
+    assert pool.revive_preferred() is True
+    assert pool.current() == "http://127.0.0.1:18080"
+    st = pool.status()
+    assert st["preferred_alive"] is True
+    assert st["preferred_tcp"] is True
+
+
 def test_skips_dead_pool_proxies(tmp_path, monkeypatch):
     path = tmp_path / "proxies.txt"
     path.write_text(

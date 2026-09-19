@@ -366,10 +366,9 @@ class VintedParser(Parser):
     def _try_clear_cooldown_for_preferred(self, domain: str) -> bool:
         """Якщо preferred (Mac) знову живий — зняти domain cooldown."""
         try:
-            from vinted_proxy_pool import preferred_proxy_url, probe_proxy
+            from vinted_proxy_pool import get_pool
 
-            pref = preferred_proxy_url()
-            if not pref or not probe_proxy(pref, timeout=1.5):
+            if not get_pool().revive_preferred():
                 return False
         except Exception:
             return False
@@ -383,6 +382,8 @@ class VintedParser(Parser):
         self._blocked_until.pop(domain, None)
         self._clear_block_streak(domain)
         self._cooldown_cleared_at[domain] = now
+        # сесія могла бути на мертвому pool-IP — наступний poll візьме Mac
+        self._drop_session(domain)
         logger.info(
             "Vinted %s cooldown cleared early (preferred proxy alive, "
             "was %.0fs left)",
@@ -628,6 +629,14 @@ class VintedParser(Parser):
             base * (2 ** (streak - 1)),
             self.MAX_SOFT_BLOCK_COOLDOWN_SECONDS,
         )
+        # Mac у .env — не тримати fr/uk хвилинами: tunnel часто вже ок
+        try:
+            from vinted_proxy_pool import preferred_proxy_url
+
+            if preferred_proxy_url():
+                wait = min(wait, 45.0)
+        except Exception:
+            pass
         self._blocked_until[domain] = time.monotonic() + wait
         self._drop_session(domain)
         if wait >= getattr(self, "reseed_after_cooldown_seconds", 120.0):
