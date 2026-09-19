@@ -21,6 +21,7 @@ def _bare_parser() -> VintedParser:
     p._domain_locks = {}
     p._session_proxy = {}
     p._last_catalog_html = {}
+    p._cooldown_cleared_at = {}
     return p
 
 
@@ -187,3 +188,38 @@ def test_bootstrap_failed_message_uses_long_cooldown(monkeypatch):
     assert p._bootstrap_session("uk", force=True) is False
     remaining = p._blocked_until["uk"] - time.monotonic()
     assert remaining >= 250  # ~300s base, not the old 60s storm
+
+
+def test_soft_block_cooldown_capped(monkeypatch):
+    p = _bare_parser()
+    for _ in range(8):
+        p._apply_soft_block_cooldown("fr", 200)
+    remaining = p._blocked_until["fr"] - time.monotonic()
+    assert remaining <= VintedParser.MAX_SOFT_BLOCK_COOLDOWN_SECONDS + 1
+    assert remaining >= 50
+
+
+def test_preferred_alive_clears_cooldown(monkeypatch):
+    p = _bare_parser()
+    p._blocked_until["uk"] = time.monotonic() + 900
+    p._block_streak["uk"] = 4
+
+    monkeypatch.setattr(
+        "vinted_proxy_pool.preferred_proxy_url", lambda: "http://mac:1"
+    )
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", lambda *a, **k: True)
+
+    assert p._is_cooling("uk") is False
+    assert "uk" not in p._blocked_until
+    assert p._block_streak.get("uk") is None
+
+
+def test_preferred_caps_hard_cooldown(monkeypatch):
+    p = _bare_parser()
+    monkeypatch.setattr(
+        "vinted_proxy_pool.preferred_proxy_url", lambda: "http://mac:1"
+    )
+    for _ in range(6):
+        p._apply_block_cooldown("fr", 403)
+    remaining = p._blocked_until["fr"] - time.monotonic()
+    assert remaining <= VintedParser.MAX_SOFT_BLOCK_COOLDOWN_SECONDS + 1

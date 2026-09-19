@@ -247,6 +247,10 @@ class VintedParser(Parser):
     # Datadome/IP ban: короткий cooldown лише множить 403 у Better Stack.
     DEFAULT_403_COOLDOWN_SECONDS = 300.0
     MAX_403_COOLDOWN_SECONDS = 1800.0
+    # Soft-block HTML (0 ItemBox) — коротший стеля: інакше Mac уже 🟢,
+    # а fr/uk ще «сплять» 15–30 хв і пости не йдуть.
+    MAX_SOFT_BLOCK_COOLDOWN_SECONDS = 300.0
+    DEFAULT_SOFT_BLOCK_COOLDOWN_SECONDS = 60.0
     # Anti-bot / session dead: не «справжній» missing route.
     BLOCK_HTTP_STATUSES = frozenset({401, 403, 404, 407, 451, 503})
     # 09.2026: /api/v2/catalog/items часто віддає 404 HTML, тоді як
@@ -309,6 +313,7 @@ class VintedParser(Parser):
         self._session_proxy: dict[str, str | None] = {}
         self._domain_locks: dict[str, threading.Lock] = {}
         self._last_catalog_html: dict[str, str] = {}
+        self._cooldown_cleared_at: dict[str, float] = {}
         # Мінімальна довжина cooldown, після якої потрібен reseed (сек).
         self.reseed_after_cooldown_seconds = float(
             os.getenv("VINTED_RESEED_AFTER_COOLDOWN_SECONDS", "120")
@@ -349,7 +354,42 @@ class VintedParser(Parser):
             return 0
 
     def _is_cooling(self, domain: str) -> bool:
-        return time.monotonic() < self._blocked_until.get(domain, 0.0)
+        until = self._blocked_until.get(domain, 0.0)
+        now = time.monotonic()
+        if now >= until:
+            return False
+        # Mac/preferred ожив — не тримати домен у 15–30 хв карантин
+        if self._try_clear_cooldown_for_preferred(domain):
+            return False
+        return True
+
+    def _try_clear_cooldown_for_preferred(self, domain: str) -> bool:
+        """Якщо preferred (Mac) знову живий — зняти domain cooldown."""
+        try:
+            from vinted_proxy_pool import preferred_proxy_url, probe_proxy
+
+            pref = preferred_proxy_url()
+            if not pref or not probe_proxy(pref, timeout=1.5):
+                return False
+        except Exception:
+            return False
+        if not hasattr(self, "_cooldown_cleared_at"):
+            self._cooldown_cleared_at = {}
+        last = self._cooldown_cleared_at.get(domain, 0.0)
+        now = time.monotonic()
+        if now - last < 45.0:
+            return False
+        remaining = self._blocked_until.get(domain, 0.0) - now
+        self._blocked_until.pop(domain, None)
+        self._clear_block_streak(domain)
+        self._cooldown_cleared_at[domain] = now
+        logger.info(
+            "Vinted %s cooldown cleared early (preferred proxy alive, "
+            "was %.0fs left)",
+            domain,
+            max(0.0, remaining),
+        )
+        return True
 
     def _drop_session(self, domain: str) -> None:
         session = self._sessions.pop(domain, None)
@@ -540,6 +580,18 @@ class VintedParser(Parser):
         session.headers["Referer"] = f"https://www.{host}/catalog"
         session.headers["Origin"] = f"https://www.{host}"
 
+    def _cooldown_cap_seconds(self) -> float:
+        """З Mac/preferred не тримати домен 15–30 хв — інакше пости «замирають»."""
+        hard = self.MAX_403_COOLDOWN_SECONDS
+        try:
+            from vinted_proxy_pool import preferred_proxy_url
+
+            if preferred_proxy_url():
+                return min(hard, self.MAX_SOFT_BLOCK_COOLDOWN_SECONDS)
+        except Exception:
+            pass
+        return hard
+
     def _apply_block_cooldown(
         self, domain: str, status: int, *, base_seconds: float | None = None
     ) -> None:
@@ -550,7 +602,7 @@ class VintedParser(Parser):
             if base_seconds is not None
             else self.DEFAULT_403_COOLDOWN_SECONDS
         )
-        wait = min(base * (2 ** (streak - 1)), self.MAX_403_COOLDOWN_SECONDS)
+        wait = min(base * (2 ** (streak - 1)), self._cooldown_cap_seconds())
         until = time.monotonic() + wait
         self._blocked_until[domain] = until
         self._mark_proxy_bad(domain, seconds=min(wait, 1800.0))
@@ -565,6 +617,29 @@ class VintedParser(Parser):
             status,
             wait,
             streak,
+        )
+
+    def _apply_soft_block_cooldown(self, domain: str, status: int = 0) -> None:
+        """Порожній HTML / soft Datadome — коротший cooldown ніж 403-storm."""
+        streak = self._block_streak.get(domain, 0) + 1
+        self._block_streak[domain] = streak
+        base = self.DEFAULT_SOFT_BLOCK_COOLDOWN_SECONDS
+        wait = min(
+            base * (2 ** (streak - 1)),
+            self.MAX_SOFT_BLOCK_COOLDOWN_SECONDS,
+        )
+        self._blocked_until[domain] = time.monotonic() + wait
+        self._drop_session(domain)
+        if wait >= getattr(self, "reseed_after_cooldown_seconds", 120.0):
+            if not hasattr(self, "_reseed_pending"):
+                self._reseed_pending = {}
+            self._reseed_pending[domain] = True
+        logger.warning(
+            "Vinted %s soft-block cooldown %.0fs (streak=%s, status=%s)",
+            domain,
+            wait,
+            streak,
+            status or "?",
         )
 
     def _log_block_error(self, domain: str, msg: str, *args) -> None:
@@ -1116,7 +1191,7 @@ class VintedParser(Parser):
             catalog_url,
         )
         if soft_block:
-            self._apply_block_cooldown(domain, status or 0)
+            self._apply_soft_block_cooldown(domain, status or 0)
             self._log_block_error(
                 domain,
                 "Vinted HTML catalog soft-block for %s (markers=0, len=%s); cooling down",
