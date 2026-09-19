@@ -19,6 +19,8 @@ def _bare_parser() -> VintedParser:
     p._reseed_pending = {}
     p.reseed_after_cooldown_seconds = 120.0
     p._domain_locks = {}
+    p._session_proxy = {}
+    p._last_catalog_html = {}
     return p
 
 
@@ -116,9 +118,12 @@ def test_404_catalog_cools_without_bootstrap_storm(monkeypatch):
     )
     assert out == []
     assert p._blocked_until.get("de", 0) > time.monotonic()
-    # API 404 → HTML catalog fallback → теж 404 → cool down (без storm)
-    assert sum(1 for u in hits if "/api/" in u) == 1
-    assert sum(1 for u in hits if "/catalog?" in u or u.endswith("/catalog")) == 1
+    # API 404 (кілька URL) → HTML catalog fallback → теж 404 → cool down
+    api_hits = sum(1 for u in hits if "/api/" in u)
+    catalog_hits = sum(1 for u in hits if "/catalog" in u)
+    assert 1 <= api_hits <= 3
+    assert catalog_hits >= 1
+    assert len(hits) <= 8  # без bootstrap-storm
 
 
 def test_bootstrap_respects_cooldown(monkeypatch):

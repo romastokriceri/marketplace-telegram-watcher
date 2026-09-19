@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -27,6 +28,74 @@ from vinted_extractors import extract_field, get_path
 
 
 logger = logging.getLogger(__name__)
+
+# Збагачення HTML-шляху (коли /api/v2/catalog/items → 404):
+# 1) Embedded JSON у SSR (/catalog) — __NEXT_DATA__ / "items":[…] з user/created_at
+# 2) ItemBox DOM — id/title/price/photo (+ relative time, якщо є в розмітці)
+# 3) Деталка лоту (VINTED_HTML_ENRICH=1) — /api/v2/items/{id}/details або
+#    HTML /items/{id} (JSON-LD / script created_at_ts) лише для нових лотів
+# 4) Playwright catalog — той самий HTML, інколи бачить ItemBox на DC IP
+#
+# FIELD_STRATEGIES AI чинить лише JSON-шляхи; на html_itembox-псевдо-items
+# нічна діагностика їх скіпає (див. is_api_shaped_raw).
+
+
+def _env_truthy(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_api_shaped_raw(raw: dict) -> bool:
+    """True якщо raw схожий на catalog API (не голий ItemBox stub)."""
+    if not isinstance(raw, dict):
+        return False
+    src = str(raw.get("_source") or "")
+    if src.startswith("html_itembox"):
+        return False
+    if src in {"api", "html_embedded"}:
+        return True
+    if isinstance(raw.get("user"), dict):
+        return True
+    if raw.get("created_at_ts") is not None or raw.get("created_at"):
+        return True
+    photo = raw.get("photo")
+    if isinstance(photo, dict) and isinstance(photo.get("high_resolution"), dict):
+        return True
+    return False
+
+
+def parse_relative_listed_age(text: str, *, now: float | None = None) -> float | None:
+    """«vor 3 Min» / «il y a 2 h» / «5 minutes ago» → unix ts публікації."""
+    if not text:
+        return None
+    raw = " ".join(str(text).split())
+    patterns = (
+        # DE: vor 3 Min / vor 2 Std / vor 1 Tag
+        (r"vor\s+(\d+)\s*(minuten?|mins?|min\.?|stunden?|std\.?|tage?n?)\b", "de"),
+        # FR: il y a 3 min / 2 h / 1 jour
+        (r"il\s+y\s+a\s+(\d+)\s*(minutes?|mins?|min\.?|heures?|h|jours?|j)\b", "fr"),
+        # EN: 3 minutes ago / 2 hours ago
+        (r"(\d+)\s*(minutes?|mins?|hours?|hrs?|h|days?)\s+ago\b", "en"),
+        # UK short: 3m ago / 2h ago
+        (r"(\d+)\s*([mhd])\s*ago\b", "en_short"),
+    )
+    low = raw.lower()
+    for pat, _kind in patterns:
+        m = re.search(pat, low, re.I)
+        if not m:
+            continue
+        n = int(m.group(1))
+        unit = m.group(2).lower().rstrip(".")
+        if unit in {"m", "min", "mins", "minute", "minutes", "minuten"}:
+            delta = n * 60
+        elif unit in {"h", "std", "stunde", "stunden", "hour", "hours", "hrs", "heure", "heures"}:
+            delta = n * 3600
+        elif unit in {"d", "j", "tag", "tage", "tagen", "day", "days", "jour", "jours"}:
+            delta = n * 86400
+        else:
+            continue
+        base = time.time() if now is None else now
+        return base - delta
+    return None
 
 
 @dataclass(frozen=True)
@@ -239,6 +308,7 @@ class VintedParser(Parser):
         self._reseed_pending: dict[str, bool] = {}
         self._session_proxy: dict[str, str | None] = {}
         self._domain_locks: dict[str, threading.Lock] = {}
+        self._last_catalog_html: dict[str, str] = {}
         # Мінімальна довжина cooldown, після якої потрібен reseed (сек).
         self.reseed_after_cooldown_seconds = float(
             os.getenv("VINTED_RESEED_AFTER_COOLDOWN_SECONDS", "120")
@@ -284,7 +354,8 @@ class VintedParser(Parser):
     def _drop_session(self, domain: str) -> None:
         session = self._sessions.pop(domain, None)
         self._bootstrapped_at.pop(domain, None)
-        self._session_proxy.pop(domain, None)
+        if hasattr(self, "_session_proxy"):
+            self._session_proxy.pop(domain, None)
         if session is not None:
             try:
                 session.close()
@@ -300,7 +371,7 @@ class VintedParser(Parser):
             return os.getenv("VINTED_HTTP_PROXY", "").strip() or None
 
     def _mark_proxy_bad(self, domain: str, seconds: float = 600.0) -> None:
-        proxy = self._session_proxy.get(domain)
+        proxy = (getattr(self, "_session_proxy", None) or {}).get(domain)
         try:
             from vinted_proxy_pool import get_pool
 
@@ -710,99 +781,171 @@ class VintedParser(Parser):
         if not self._bootstrap_session(domain):
             return []
 
-        session = self._get_session(domain)
-        host = self._host_for(domain)
-        api_url = f"https://www.{host}/api/v2/catalog/items"
-        auth_headers = self._bearer_headers(session)
+        # Як у браузері: спочатку document /catalog (cookies), потім XHR API.
+        self._warm_catalog_page(domain, params)
 
-        def _do_api():
+        items = self._try_catalog_apis(domain, params)
+        if items is not None:
+            return items
+
+        return self._fetch_catalog_html_locked(params, domain)
+
+    def _api_catalog_paths(self, host: str) -> list[str]:
+        """Кілька URL — Vinted інколи 404 на одному, JSON на іншому варіанті."""
+        base = f"https://www.{host}"
+        return [
+            f"{base}/api/v2/catalog/items",
+            f"{base}/api/v2/catalog/items.json",
+            f"{base}/api/v2/catalog/items/",
+        ]
+
+    def _warm_catalog_page(
+        self, domain: str, params: dict[str, str | int | float]
+    ) -> str | None:
+        """GET /catalog як document — підтягує anon/CSRF перед API XHR."""
+        try:
+            session = self._get_session(domain)
+            host = self._host_for(domain)
+            query = self._catalog_query(params)
+            catalog_url = f"https://www.{host}/catalog?{urlencode(query)}"
+            headers = {
+                **self.BOOTSTRAP_HEADERS,
+                "Referer": f"https://www.{host}/",
+                "Sec-Fetch-Site": "same-origin",
+                "Accept-Language": self.ACCEPT_LANGUAGE.get(
+                    domain, self.DEFAULT_HEADERS["Accept-Language"]
+                ),
+            }
+            resp = self._session_get(
+                session, catalog_url, headers=headers, timeout=45, allow_redirects=True
+            )
+            self._apply_csrf_headers(session, domain)
+            body = getattr(resp, "text", None) or ""
+            # Збережемо для HTML-fallback без другого важкого GET, якщо API впаде.
+            self._last_catalog_html = getattr(self, "_last_catalog_html", {})
+            if self._http_status(resp) == 200 and len(body) > 1000:
+                self._last_catalog_html[domain] = body
+                return body
+        except Exception:
+            logger.debug("Vinted catalog warm-up failed (%s)", domain, exc_info=True)
+        return None
+
+    def _try_catalog_apis(
+        self, domain: str, params: dict[str, str | int | float]
+    ) -> list[dict] | None:
+        """Пробує кілька catalog API URL. None → потрібен HTML fallback."""
+        host = self._host_for(domain)
+        catalog_referer = f"https://www.{host}/catalog?{urlencode(self._catalog_query(params))}"
+
+        def _do_one(api_url: str):
             if not self._bootstrap_session(domain):
                 raise RuntimeError("bootstrap failed")
             sess = self._get_session(domain)
-            hdrs = self._bearer_headers(sess)
+            hdrs = {
+                **self._bearer_headers(sess),
+                "Accept": "application/json, text/plain, */*",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": catalog_referer,
+                "Origin": f"https://www.{host}",
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
+            }
             return self._session_get(
                 sess, api_url, params=params, headers=hdrs, timeout=20
             )
 
-        try:
-            response = self._fetch_with_proxy_retries(domain, _do_api)
-        except Exception as exc:
-            if self._is_proxy_connect_error(exc):
-                logger.warning("Vinted API proxy exhausted (%s): %s", domain, exc)
+        last_status = 0
+        for api_url in self._api_catalog_paths(host):
+            try:
+                response = self._fetch_with_proxy_retries(
+                    domain, lambda u=api_url: _do_one(u)
+                )
+            except Exception as exc:
+                if self._is_proxy_connect_error(exc):
+                    logger.warning("Vinted API proxy exhausted (%s): %s", domain, exc)
+                    return []
+                raise
+            if response is None:
+                logger.warning(
+                    "Vinted %s: усі проксі відмовили (часто Webshare 402). "
+                    "Оновіть VINTED_PROXY_LIST_URL або план.",
+                    domain,
+                )
                 return []
-            raise
-        if response is None:
-            logger.warning(
-                "Vinted %s: усі проксі відмовили (часто Webshare 402 = кінець "
-                "ліміту/плану). Оновіть VINTED_PROXY_LIST_URL або план.",
-                domain,
-            )
-            return []
-        status = self._http_status(response)
 
-        if status == 429:
-            self._apply_429_cooldown(domain, response)
-            return []
+            status = self._http_status(response)
+            last_status = status
+            if status == 429:
+                self._apply_429_cooldown(domain, response)
+                return []
 
-        if status in self.BLOCK_HTTP_STATUSES:
-            # Один soft-retry лише для 401/403 (протухла сесія), не для 404/ban.
             if status in (401, 403) and not self._is_cooling(domain):
                 logger.warning(
-                    "Vinted API returned %s; refreshing session once",
+                    "Vinted API returned %s on %s; refreshing session once",
                     status,
+                    api_url,
                 )
                 if self._bootstrap_session(domain, force=True):
-                    session = self._get_session(domain)
-                    auth_headers = self._bearer_headers(session)
-                    response = self._session_get(
-                        session,
-                        api_url,
-                        params=params,
-                        headers=auth_headers,
-                        timeout=20,
-                    )
-                    status = self._http_status(response)
+                    self._warm_catalog_page(domain, params)
+                    try:
+                        response = _do_one(api_url)
+                        status = self._http_status(response)
+                        last_status = status
+                    except Exception:
+                        continue
                     if status == 429:
                         self._apply_429_cooldown(domain, response)
                         return []
-                    if status not in self.BLOCK_HTTP_STATUSES:
-                        items = self._items_from_api_response(response, domain)
-                        if items is not None:
-                            return items
-                # fall through to HTML catalog fallback
-            elif status not in self.API_FALLBACK_STATUSES:
-                self._apply_block_cooldown(domain, status)
-                self._log_block_error(
-                    domain,
-                    "Vinted API blocked with HTTP %s for %s; cooling down",
+
+            if status in self.BLOCK_HTTP_STATUSES:
+                if status not in self.API_FALLBACK_STATUSES:
+                    self._apply_block_cooldown(domain, status)
+                    self._log_block_error(
+                        domain,
+                        "Vinted API blocked with HTTP %s for %s; cooling down",
+                        status,
+                        domain,
+                    )
+                    return []
+                logger.info(
+                    "Vinted API HTTP %s for %s (%s) — next URL / HTML fallback",
                     status,
                     domain,
+                    api_url,
                 )
-                return []
-            else:
-                logger.warning(
-                    "Vinted API HTTP %s for %s — trying HTML catalog fallback",
-                    status,
-                    domain,
-                )
-        else:
+                continue
+
             try:
                 response.raise_for_status()
             except RequestException as exc:
-                logger.warning(
-                    "Vinted API request failed (%s); trying HTML catalog fallback",
-                    exc,
-                )
-            else:
-                items = self._items_from_api_response(response, domain)
-                if items is not None:
-                    return items
-                logger.warning(
-                    "Vinted API body unusable for %s — trying HTML catalog fallback",
-                    domain,
-                )
+                logger.warning("Vinted API request failed (%s)", exc)
+                continue
 
-        return self._fetch_catalog_html_locked(params, domain)
+            items = self._items_from_api_response(response, domain)
+            if items is not None:
+                for it in items:
+                    if isinstance(it, dict):
+                        it.setdefault("_source", "api")
+                logger.info(
+                    "Vinted API OK for %s via %s (%d items)",
+                    domain,
+                    api_url,
+                    len(items),
+                )
+                return items
+            logger.info(
+                "Vinted API body unusable for %s via %s — try next",
+                domain,
+                api_url,
+            )
+
+        logger.warning(
+            "Vinted API all URLs failed for %s (last_status=%s) — HTML fallback",
+            domain,
+            last_status or "?",
+        )
+        return None
 
     @staticmethod
     def _bearer_headers(session) -> dict[str, str]:
@@ -877,10 +1020,21 @@ class VintedParser(Parser):
     def _fetch_catalog_html_locked(
         self, params: dict[str, str | int | float], domain: str
     ) -> list[dict]:
-        session = self._get_session(domain)
         host = self._host_for(domain)
         query = self._catalog_query(params)
         catalog_url = f"https://www.{host}/catalog?{urlencode(query)}"
+
+        # Повторно використати warm-up HTML, якщо вже тягнули перед API.
+        cached = (getattr(self, "_last_catalog_html", {}) or {}).get(domain)
+        if cached:
+            items = self._parse_catalog_body(
+                cached, host=host, domain=domain, catalog_url=catalog_url, source="warm"
+            )
+            if items:
+                self._clear_block_streak(domain)
+                return items
+
+        session = self._get_session(domain)
         headers = {
             **self.BOOTSTRAP_HEADERS,
             "Referer": f"https://www.{host}/",
@@ -982,6 +1136,22 @@ class VintedParser(Parser):
     ) -> list[dict]:
         if not (body or "").strip():
             return []
+
+        # 1) Embedded JSON (найближче до API: user / created_at_ts)
+        embedded = self.extract_embedded_catalog_items(body)
+        if embedded:
+            for it in embedded:
+                it["_source"] = "html_embedded"
+                self._normalize_html_item_urls(it, host=host)
+            logger.info(
+                "Vinted HTML embedded JSON for %s: %d item(s) via %s",
+                domain,
+                len(embedded),
+                source,
+            )
+            return embedded
+
+        # 2) ItemBox DOM / regex
         items = self.parse_catalog_html(body, host=host, domain=domain)
         if not items and "product-item-id-" in body:
             items = self.parse_catalog_html_regex(body, host=host, domain=domain)
@@ -991,6 +1161,8 @@ class VintedParser(Parser):
                     len(items),
                     source,
                 )
+        for it in items:
+            it["_source"] = "html_itembox"
         if items:
             logger.info(
                 "Vinted HTML catalog fallback for %s: %d item(s) via %s",
@@ -999,6 +1171,98 @@ class VintedParser(Parser):
                 source,
             )
         return items
+
+    @staticmethod
+    def _normalize_html_item_urls(item: dict, *, host: str) -> None:
+        url = item.get("url") or ""
+        item_id = str(item.get("id") or "")
+        if url.startswith("/"):
+            item["url"] = f"https://www.{host}{url.split('?', 1)[0]}"
+        elif not url and item_id:
+            item["url"] = f"https://www.{host}/items/{item_id}"
+
+    @classmethod
+    def extract_embedded_catalog_items(cls, html: str) -> list[dict]:
+        """Шукає масиви items у SSR (Next/JSON blobs) — багатші за ItemBox."""
+        if not html or '"items"' not in html:
+            return []
+        candidates: list[dict] = []
+        seen: set[str] = set()
+
+        def _take(arr: list) -> None:
+            for obj in arr:
+                if not isinstance(obj, dict):
+                    continue
+                item_id = obj.get("id")
+                if item_id is None:
+                    continue
+                sid = str(item_id)
+                if sid in seen:
+                    continue
+                # мінімальна схожість на catalog item
+                if not (obj.get("title") or obj.get("url") or obj.get("photo") or obj.get("price")):
+                    continue
+                seen.add(sid)
+                candidates.append(obj)
+
+        def _walk(node, depth: int = 0) -> None:
+            if depth > 12 or node is None:
+                return
+            if isinstance(node, dict):
+                items = node.get("items")
+                if isinstance(items, list) and items and isinstance(items[0], dict):
+                    if "id" in items[0]:
+                        _take(items)
+                for v in node.values():
+                    _walk(v, depth + 1)
+            elif isinstance(node, list) and depth < 4:
+                for v in node[:50]:
+                    _walk(v, depth + 1)
+
+        # __NEXT_DATA__
+        m = re.search(
+            r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+            html,
+            re.I | re.S,
+        )
+        if m:
+            try:
+                _walk(json.loads(m.group(1)))
+            except (ValueError, TypeError):
+                pass
+        if candidates:
+            return candidates
+
+        # type="application/json" scripts
+        for sm in re.finditer(
+            r'<script[^>]+type=["\']application/json["\'][^>]*>(.*?)</script>',
+            html,
+            re.I | re.S,
+        ):
+            raw = (sm.group(1) or "").strip()
+            if '"items"' not in raw or len(raw) < 50:
+                continue
+            try:
+                _walk(json.loads(raw))
+            except (ValueError, TypeError):
+                continue
+            if candidates:
+                return candidates
+
+        # Sliding raw_decode на "items":[
+        dec = json.JSONDecoder()
+        for m in re.finditer(r'"items"\s*:\s*\[', html):
+            start = m.end() - 1
+            chunk = html[start : start + 2_000_000]
+            try:
+                arr, _ = dec.raw_decode(chunk)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(arr, list) and arr and isinstance(arr[0], dict) and "id" in arr[0]:
+                _take(arr)
+                if len(candidates) >= 5:
+                    break
+        return candidates
 
     def _catalog_html_via_playwright(self, catalog_url: str, domain: str) -> str:
         try:
@@ -1104,15 +1368,27 @@ class VintedParser(Parser):
             ) or title_raw
             amount = cls._parse_price_amount(price_text)
 
-            items.append(
-                {
-                    "id": item_id,
-                    "title": title,
-                    "url": url,
-                    "price": {"amount": f"{amount:.2f}", "currency_code": currency},
-                    "photo": {"url": image_url, "full_size_url": image_url},
-                }
-            )
+            # Relative time у ItemBox (не завжди є в SSR)
+            created_ts = None
+            for time_el in box.find_all(
+                attrs={"data-testid": re.compile(rf"product-item-id-{item_id}.*(?:time|created|date)", re.I)}
+            ):
+                created_ts = parse_relative_listed_age(time_el.get_text(" ", strip=True))
+                if created_ts:
+                    break
+            if created_ts is None:
+                created_ts = parse_relative_listed_age(box.get_text(" ", strip=True)[:200])
+
+            item: dict = {
+                "id": item_id,
+                "title": title,
+                "url": url,
+                "price": {"amount": f"{amount:.2f}", "currency_code": currency},
+                "photo": {"url": image_url, "full_size_url": image_url},
+            }
+            if created_ts is not None:
+                item["created_at_ts"] = created_ts
+            items.append(item)
         return items
 
     @classmethod
@@ -1415,6 +1691,162 @@ class VintedParser(Parser):
             seller_meta={k: v for k, v in seller_meta.items() if k != "_user_keys"},
         )
 
+    async def fetch_detail(self, item: Item) -> Item:
+        """Збагачує HTML-лоти (published_at / seller_meta) з деталки.
+
+        Увімкнено за замовчуванням (VINTED_HTML_ENRICH=1). Не чіпає лоти,
+        у яких метадані вже є (API / embedded JSON).
+        """
+        if item.platform != "vinted":
+            return item
+        if not _env_truthy("VINTED_HTML_ENRICH", "1"):
+            return item
+        has_pub = item.published_at_ts is not None
+        has_seller = bool(item.seller_meta)
+        if has_pub and has_seller:
+            return item
+        try:
+            return await asyncio.to_thread(self._enrich_item_sync, item)
+        except Exception:
+            logger.debug(
+                "Vinted fetch_detail enrich failed for %s", item.item_id, exc_info=True
+            )
+            return item
+
+    def _enrich_item_sync(self, item: Item) -> Item:
+        domain = self.DEFAULT_DOMAIN
+        for code, host in self.DOMAIN_HOSTS.items():
+            if host in (item.url or ""):
+                domain = code
+                break
+        if not self._bootstrap_session(domain):
+            return item
+
+        session = self._get_session(domain)
+        host = self._host_for(domain)
+        item_id = item.item_id
+
+        # 1) details API
+        details_url = f"https://www.{host}/api/v2/items/{item_id}/details"
+        try:
+            resp = self._session_get(
+                session,
+                details_url,
+                headers={
+                    **self._bearer_headers(session),
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": item.url or f"https://www.{host}/items/{item_id}",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=20,
+            )
+            if self._http_status(resp) == 200:
+                data = resp.json()
+                node = data.get("item") if isinstance(data, dict) else None
+                if isinstance(node, dict):
+                    return self._merge_enrichment(item, node)
+        except Exception:
+            logger.debug("Vinted details API enrich miss %s", item_id, exc_info=True)
+
+        # 2) HTML item page — JSON-LD / embedded created_at_ts
+        page_url = item.url or f"https://www.{host}/items/{item_id}"
+        try:
+            resp = self._session_get(
+                session,
+                page_url,
+                headers={
+                    **self.BOOTSTRAP_HEADERS,
+                    "Referer": f"https://www.{host}/",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+                timeout=30,
+                allow_redirects=True,
+            )
+            if self._http_status(resp) != 200:
+                return item
+            body = getattr(resp, "text", None) or ""
+            patch = self._enrichment_from_item_html(body)
+            if patch:
+                return self._merge_enrichment(item, patch)
+        except Exception:
+            logger.debug("Vinted item HTML enrich miss %s", item_id, exc_info=True)
+        return item
+
+    @staticmethod
+    def _merge_enrichment(item: Item, node: dict) -> Item:
+        pub = VintedParser._published_at_ts(node)
+        if pub is not None and item.published_at_ts is None:
+            item.published_at_ts = pub
+        meta = VintedParser._seller_meta(node)
+        if meta:
+            merged = dict(item.seller_meta or {})
+            for k, v in meta.items():
+                if k == "_user_keys":
+                    continue
+                if v is not None and k not in merged:
+                    merged[k] = v
+            item.seller_meta = merged
+        return item
+
+    @classmethod
+    def _enrichment_from_item_html(cls, html: str) -> dict:
+        """Витягує created_at / user з HTML сторінки товару."""
+        patch: dict = {}
+        if not html:
+            return patch
+
+        # created_at_ts у script blobs
+        m = re.search(r'"created_at_ts"\s*:\s*(\d{9,13})', html)
+        if m:
+            patch["created_at_ts"] = float(m.group(1))
+            if patch["created_at_ts"] > 1e12:
+                patch["created_at_ts"] /= 1000.0
+        if "created_at_ts" not in patch:
+            m = re.search(
+                r'"created_at"\s*:\s*"([^"]+)"',
+                html,
+            )
+            if m:
+                ts = cls._coerce_ts(m.group(1))
+                if ts:
+                    patch["created_at_ts"] = ts
+
+        # user fragment
+        um = re.search(
+            r'"user"\s*:\s*(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})',
+            html,
+        )
+        if um:
+            try:
+                user = json.loads(um.group(1))
+                if isinstance(user, dict):
+                    patch["user"] = user
+            except (ValueError, TypeError):
+                pass
+
+        # JSON-LD Product datePublished (рідко)
+        for lm in re.finditer(
+            r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+            html,
+            re.I | re.S,
+        ):
+            try:
+                data = json.loads(lm.group(1))
+            except (ValueError, TypeError):
+                continue
+            nodes = data if isinstance(data, list) else [data]
+            if isinstance(data, dict) and "@graph" in data:
+                nodes = data["@graph"]
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                for key in ("datePublished", "dateCreated", "uploadDate"):
+                    if key in node and "created_at_ts" not in patch:
+                        ts = cls._coerce_ts(node[key])
+                        if ts:
+                            patch["created_at_ts"] = ts
+        return patch
+
     def probe_transport_sync(
         self,
         domain: str = DEFAULT_DOMAIN,
@@ -1459,49 +1891,66 @@ class VintedParser(Parser):
 
         session = self._get_session(domain)
         host = self._host_for(domain)
-        api_url = f"https://www.{host}/api/v2/catalog/items"
-        try:
-            api_resp = self._session_get(
-                session,
-                api_url,
-                params=params,
-                headers=self._bearer_headers(session),
-                timeout=20,
-            )
-            api_status = self._http_status(api_resp)
-            parsed = self._items_from_api_response(api_resp, domain)
-            if parsed is not None:
-                api_json_ok = True
-                api_item_count = len(parsed)
-        except RequestException:
-            api_status = 0
+        self._warm_catalog_page(domain, params)
+        for api_url in self._api_catalog_paths(host):
+            try:
+                api_resp = self._session_get(
+                    session,
+                    api_url,
+                    params=params,
+                    headers={
+                        **self._bearer_headers(session),
+                        "Accept": "application/json, text/plain, */*",
+                        "Referer": f"https://www.{host}/catalog",
+                        "X-Requested-With": "XMLHttpRequest",
+                    },
+                    timeout=20,
+                )
+                api_status = self._http_status(api_resp)
+                parsed = self._items_from_api_response(api_resp, domain)
+                if parsed is not None:
+                    api_json_ok = True
+                    api_item_count = len(parsed)
+                    break
+            except RequestException:
+                api_status = 0
 
         query = self._catalog_query(params)
         catalog_url = f"https://www.{host}/catalog?{urlencode(query)}"
-        try:
-            html_resp = self._session_get(
-                session,
-                catalog_url,
-                headers={
-                    **self.BOOTSTRAP_HEADERS,
-                    "Referer": f"https://www.{host}/",
-                    "Sec-Fetch-Site": "same-origin",
-                },
-                timeout=45,
-                allow_redirects=True,
-            )
-            html_status = self._http_status(html_resp)
-            body = getattr(html_resp, "text", None) or ""
-            html_has_marker = "product-item-id-" in body
-            if html_status == 200 and body.strip():
-                html_item_count = len(
-                    self.parse_catalog_html(body, host=host, domain=domain)
+        body = self._last_catalog_html.get(domain) or ""
+        if body:
+            html_status = 200
+        else:
+            try:
+                html_resp = self._session_get(
+                    session,
+                    catalog_url,
+                    headers={
+                        **self.BOOTSTRAP_HEADERS,
+                        "Referer": f"https://www.{host}/",
+                        "Sec-Fetch-Site": "same-origin",
+                    },
+                    timeout=45,
+                    allow_redirects=True,
                 )
-                if html_item_count > 0:
-                    self._clear_block_streak(domain)
-        except RequestException:
-            html_status = 0
+                html_status = self._http_status(html_resp)
+                body = getattr(html_resp, "text", None) or ""
+            except RequestException:
+                html_status = 0
+                body = ""
 
+        html_has_marker = "product-item-id-" in body or '"items"' in body
+        if html_status == 200 and body.strip():
+            parsed_html = self._parse_catalog_body(
+                body,
+                host=host,
+                domain=domain,
+                catalog_url=catalog_url,
+                source="probe",
+            )
+            html_item_count = len(parsed_html)
+            if html_item_count > 0:
+                self._clear_block_streak(domain)
         mode, needs_human, summary = classify_vinted_transport(
             api_json_ok=api_json_ok,
             api_item_count=api_item_count,

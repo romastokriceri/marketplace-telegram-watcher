@@ -153,6 +153,8 @@ class Scheduler:
         self._watch_platform: dict[int, str] = {}
         # watch_id → вже зробили startup seed (не постимо backlog після простою)
         self._startup_seeded_watches: set[int] = set()
+        # перший фетч після night pause — seed без постів (як startup)
+        self._morning_seed_watches: set[int] = set()
         self.tz = self._resolve_timezone(config.timezone)
 
     def _resolve_timezone(self, tz_name: str):
@@ -209,6 +211,8 @@ class Scheduler:
                     sleep_s / 60,
                 )
                 await asyncio.sleep(sleep_s)
+                # Ранок: не викидати нічний backlog catalog у TG
+                self._morning_seed_watches.add(watch.id)
                 continue
 
             await self._run_watch(watch)
@@ -313,9 +317,9 @@ class Scheduler:
             logger.warning("No parser configured for platform %s", group.platform)
             return
 
-        # fetch_detail (наразі є тільки в KleinanzeigenParser) — для нових
-        # лотів: опис/pets + Aktiv seit (вік акаунта). Seller-фільтри
-        # після detail, бо дата реєстрації KA часто лише на деталці.
+        # fetch_detail: KA (опис/pets/Aktiv seit) і Vinted HTML-enrich
+        # (published_at / seller). Для Vinted MUST бути ДО max-age — інакше
+        # html_itembox без ts fail-open і власниця бачить «Виставлено: 2 год».
         fetch_detail = getattr(parser, "fetch_detail", None)
 
         try:
@@ -351,6 +355,24 @@ class Scheduler:
                     )
                     return
 
+            # Перший фетч після night pause — те саме, що startup seed.
+            morning_ids = [
+                w.id for w in group.watches if w.id in self._morning_seed_watches
+            ]
+            if morning_ids:
+                for item in items:
+                    await self.dedupe.mark_posted(item)
+                for wid in morning_ids:
+                    self._morning_seed_watches.discard(wid)
+                logger.info(
+                    "Morning seed after night pause: marked %d %s item(s) without "
+                    "posting (watches=%s).",
+                    len(items),
+                    group.platform,
+                    morning_ids,
+                )
+                return
+
             # Після довгого 403/Datadome cooldown — те саме: не тягнути backlog.
             domain = str(group.params.get("domain") or "de")
             consume_reseed = getattr(parser, "consume_reseed_pending", None)
@@ -369,38 +391,57 @@ class Scheduler:
 
             max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
             now_ts = time.time()
+            # Vinted HTML часто без ts до enrich — без timestamp не постимо
+            # (fail-closed), інакше «старі» лоти пролітають у TG.
+            require_ts = group.platform == "vinted" and max_age_s > 0
 
             for item in items:
                 if await self.dedupe.is_new(item):
-                    pub = getattr(item, "published_at_ts", None)
-                    if max_age_s > 0 and pub is not None:
-                        age = now_ts - float(pub)
-                        if age > max_age_s:
-                            logger.info(
-                                "Skip stale %s %s: age %.0fs > max %ss",
+                    # 1) enrich FIRST (Vinted published_at / KA detail)
+                    if fetch_detail is not None:
+                        try:
+                            item = await fetch_detail(item)
+                        except Exception:
+                            logger.exception(
+                                "fetch_detail failed for %s:%s; continuing",
                                 item.platform,
                                 item.item_id,
-                                age,
-                                max_age_s,
+                            )
+
+                    # 2) max-age AFTER enrich
+                    pub = getattr(item, "published_at_ts", None)
+                    if max_age_s > 0:
+                        if pub is not None:
+                            age = now_ts - float(pub)
+                            if age > max_age_s:
+                                logger.info(
+                                    "Skip stale %s %s: age %.0fs > max %ss",
+                                    item.platform,
+                                    item.item_id,
+                                    age,
+                                    max_age_s,
+                                )
+                                await self.dedupe.mark_posted(item)
+                                await stats.record_item_filtered_async(
+                                    item.platform, "age", self.config.stats_db_path
+                                )
+                                continue
+                        elif require_ts:
+                            logger.info(
+                                "Skip %s %s: no published_at_ts after enrich "
+                                "(fail-closed max-age)",
+                                item.platform,
+                                item.item_id,
                             )
                             await self.dedupe.mark_posted(item)
                             await stats.record_item_filtered_async(
                                 item.platform, "age", self.config.stats_db_path
                             )
                             continue
+
                     await stats.record_item_found_async(
                         item.platform, self.config.stats_db_path
                     )
-                    if fetch_detail is not None:
-                        try:
-                            item = await fetch_detail(item)
-                        except Exception:
-                            logger.exception(
-                                "fetch_detail failed for %s:%s; posting without "
-                                "detail enrichment",
-                                item.platform,
-                                item.item_id,
-                            )
                     if self._should_skip_seller(item):
                         logger.info(
                             "Skip %s %s: seller filter %s",

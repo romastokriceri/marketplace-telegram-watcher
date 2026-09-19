@@ -105,6 +105,8 @@ def test_html_fallback_after_api_404(monkeypatch):
     p._block_streak = {}
     p._block_logged_until = {}
     p._domain_locks = {}
+    p._last_catalog_html = {}
+    p._session_proxy = {}
     monkeypatch.setattr(
         VintedParser, "_bootstrap_session", lambda self, domain, force=False: True
     )
@@ -117,3 +119,41 @@ def test_html_fallback_after_api_404(monkeypatch):
     assert any("/api/v2/catalog/items" in u for u in hits)
     assert any("/catalog?" in u for u in hits)
     assert p._blocked_until.get("de", 0) == 0
+    assert out[0].get("_source") == "html_itembox"
+
+
+def test_extract_embedded_catalog_items():
+    html = """
+    <html><script id="__NEXT_DATA__" type="application/json">
+    {"props":{"pageProps":{"catalog":{"items":[
+      {"id": 1, "title": "A", "url": "/items/1", "price": {"amount": "1.00", "currency_code": "EUR"},
+       "user": {"id": 9, "feedback_count": 3}, "created_at_ts": 1700000000}
+    ]}}}}
+    </script></html>
+    """
+    items = VintedParser.extract_embedded_catalog_items(html)
+    assert len(items) == 1
+    assert items[0]["id"] == 1
+    assert items[0]["user"]["feedback_count"] == 3
+
+
+def test_parse_relative_listed_age():
+    from vinted_parser import parse_relative_listed_age
+    import time
+
+    now = 1_700_000_000.0
+    ts = parse_relative_listed_age("vor 3 Min.", now=now)
+    assert ts == now - 180
+    ts = parse_relative_listed_age("il y a 2 h", now=now)
+    assert ts == now - 7200
+    ts = parse_relative_listed_age("5 minutes ago", now=now)
+    assert ts == now - 300
+
+
+def test_is_api_shaped_raw():
+    from vinted_parser import is_api_shaped_raw
+
+    assert is_api_shaped_raw({"id": 1, "_source": "html_itembox", "title": "x"}) is False
+    assert is_api_shaped_raw({"id": 1, "_source": "api", "title": "x"}) is True
+    assert is_api_shaped_raw({"id": 1, "user": {"id": 2}, "title": "x"}) is True
+    assert is_api_shaped_raw({"id": 1, "created_at_ts": 1, "title": "x"}) is True

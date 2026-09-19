@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 from dataclasses import dataclass
@@ -171,11 +172,38 @@ async def probe_ebay_api() -> ProbeResult:
     return ProbeResult("eBay API", True, f"TCP {host}:443 OK")
 
 
-async def probe_vinted_http() -> ProbeResult:
+async def probe_vinted_http(domains: list[str] | None = None) -> list[ProbeResult]:
+    """HTTP-проба homepage для кожного домену (de/fr/uk/…)."""
     proxy = (os.getenv("VINTED_HTTP_PROXY") or "").strip() or None
     try:
-        import urllib.error
-        import urllib.request
+        import vinted_proxy_pool as vpp
+
+        st = vpp.get_pool().status()
+        if not proxy and st.get("preferred_alive") and st.get("preferred"):
+            # preferred уже redacted у status — беремо з env
+            proxy = (os.getenv("VINTED_HTTP_PROXY") or "").strip() or None
+        if not proxy:
+            cur = vpp.get_pool().current()
+            if cur:
+                proxy = cur
+    except Exception:
+        pass
+
+    hosts = {
+        "de": "www.vinted.de",
+        "fr": "www.vinted.fr",
+        "uk": "www.vinted.co.uk",
+        "us": "www.vinted.com",
+    }
+    codes = domains or ["de", "fr", "uk"]
+    results: list[ProbeResult] = []
+
+    import urllib.error
+    import urllib.request
+
+    def _one(code: str) -> ProbeResult:
+        host = hosts.get(code, f"www.vinted.{code}")
+        url = f"https://{host}/"
 
         def _do() -> tuple[bool, str]:
             handlers = []
@@ -189,28 +217,50 @@ async def probe_vinted_http() -> ProbeResult:
                 else urllib.request.build_opener()
             )
             req = urllib.request.Request(
-                "https://www.vinted.de/",
+                url,
                 headers={"User-Agent": "marketplace-watcher-silence-probe/1.0"},
             )
             try:
                 with opener.open(req, timeout=20) as resp:
                     return True, f"HTTP {resp.status}" + (" via proxy" if proxy else "")
             except urllib.error.HTTPError as exc:
-                # 403/429 = Datadome / rate-limit — для Vinted це FAIL
                 if exc.code in {401, 403, 429, 503}:
                     return False, f"HTTP {exc.code}"
                 if 300 <= exc.code < 500:
                     return True, f"HTTP {exc.code}"
                 return False, f"HTTP {exc.code}: {exc.reason}"
 
-        ok, detail = await asyncio.to_thread(_do)
-    except Exception as exc:
-        ok, detail = False, f"{type(exc).__name__}: {exc}"
+        try:
+            ok, detail = _do()
+        except Exception as exc:
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        hint = ""
+        if not ok:
+            hint = "Datadome/proxy/мережа — дивись VINTED_* і pool"
+        return ProbeResult(f"Vinted.{code}", ok, detail, hint)
 
-    hint = ""
-    if not ok:
-        hint = "Datadome/proxy/мережа — дивись VINTED_* і pool"
-    return ProbeResult("Vinted.de", ok, detail, hint)
+    for code in codes:
+        results.append(await asyncio.to_thread(_one, code))
+    return results
+
+
+async def _vinted_domains_from_watches(db_path: str) -> list[str]:
+    try:
+        from db import get_active_watches
+
+        watches = await get_active_watches(db_path)
+        domains: set[str] = set()
+        for w in watches:
+            if w.platform != "vinted":
+                continue
+            try:
+                params = json.loads(w.params_json or "{}")
+            except Exception:
+                params = {}
+            domains.add(str(params.get("domain") or "de").lower())
+        return sorted(domains) or ["de", "fr", "uk"]
+    except Exception:
+        return ["de", "fr", "uk"]
 
 
 async def probe_active_watches(db_path: str) -> ProbeResult:
@@ -236,29 +286,43 @@ async def probe_active_watches(db_path: str) -> ProbeResult:
 
 async def run_endpoint_probes(*, db_path: str, oauth_port: int, oauth_base_url: str) -> list[ProbeResult]:
     """Паралельні проби — тримаємо коротко для TG-алерту."""
+    vinted_domains = await _vinted_domains_from_watches(db_path)
+    vinted_probes_task = probe_vinted_http(vinted_domains)
     results = await asyncio.gather(
         probe_oauth_local(oauth_port),
         probe_oauth_public(oauth_base_url),
         probe_vinted_proxy(),
         probe_ebay_api(),
-        probe_vinted_http(),
+        vinted_probes_task,
         probe_active_watches(db_path),
         return_exceptions=True,
     )
     out: list[ProbeResult] = []
-    names = (
+    fixed_names = (
         "OAuth local",
         "OAuth public",
         "Vinted proxy",
         "eBay API",
-        "Vinted.de",
-        "Watches",
     )
-    for name, res in zip(names, results):
+    for name, res in zip(fixed_names, results[:4]):
         if isinstance(res, ProbeResult):
             out.append(res)
         else:
             out.append(ProbeResult(name, False, f"probe crash: {res}"))
+
+    vinted_res = results[4]
+    if isinstance(vinted_res, list):
+        out.extend(vinted_res)
+    elif isinstance(vinted_res, ProbeResult):
+        out.append(vinted_res)
+    else:
+        out.append(ProbeResult("Vinted", False, f"probe crash: {vinted_res}"))
+
+    watches_res = results[5]
+    if isinstance(watches_res, ProbeResult):
+        out.append(watches_res)
+    else:
+        out.append(ProbeResult("Watches", False, f"probe crash: {watches_res}"))
     return out
 
 

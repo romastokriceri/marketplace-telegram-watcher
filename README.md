@@ -249,23 +249,30 @@ Watch також створюється вставкою URL пошуку (Vinte
 - HTTP через `curl_cffi` (Chrome JA3); ставити в **venv**, не в system Python.
 - Анонімний session per-region — **не** змішувати з user `storage_state`.
 - 401/403: один bootstrap-retry; далі circuit-break ~5–30 хв. API 404/не-JSON
-  → HTML `/catalog` fallback (ItemBox `data-testid`). Якщо HTML теж 0 ItemBox
-  (типово DC IP) → Playwright (`VINTED_PLAYWRIGHT_CATALOG=1`) або
-  `VINTED_HTTP_PROXY` (residential). `force` bootstrap **не** обходить cooldown.
+  → warm `/catalog` → кілька API URL → HTML fallback:
+  1. **Embedded JSON** у SSR (`__NEXT_DATA__` / `"items":[…]`) — майже як API
+     (`user`, `created_at_ts`)
+  2. **ItemBox DOM** — id/title/price/photo (+ relative time, якщо є)
+  3. **`VINTED_HTML_ENRICH=1`** (дефолт) — для нових лотів легка деталка
+     (`/api/v2/items/{id}/details` або HTML `/items/{id}`) → `published_at` /
+     `seller_meta`
+  4. Playwright catalog (`VINTED_PLAYWRIGHT_CATALOG=1`) якщо SSR порожній
 - 429: per-domain cooldown (`Retry-After`). Опційно `VINTED_HTTP_PROXY`.
 - Нічна діагностика о **23:05** (або вручну `/diagnose_extractors` / `/nightly`):
   1. **Transport probe** (API vs HTML) → алерт адміну при `html_fallback` /
      `markup_drift` / `broken` або зміні mode. **Автоперепис ендпоінта немає** —
      для цього потрібен агент/людина.
   2. **FIELD_STRATEGIES** (JSON-шляхи `photo`/`price`/…) → pending →
-     `/approve_extractor`. Працює лише коли є raw JSON/HTML-псевдо-items.
+     `/approve_extractor`. Лише на API/embedded-shaped raw (html_itembox stubs
+     скіпаються, щоб не плодити шумні AI-пропозиції).
+- Silence/health probe стукає **усі домени** активних Vinted-watches (не лише de).
 - Після рестарту: `STARTUP_SEED_DEDUPE=1` (дефолт) — перший фетч watch лише
-  сідить dedupe, без спаму backlog. `ITEM_MAX_AGE_MINUTES=10` ріже лоти з
-  `published_at_ts` старші за N хв (якщо timestamp є).
+  сідить dedupe, без спаму backlog. Перший фетч після night pause — теж seed.
+  `ITEM_MAX_AGE_MINUTES=5`: після enrich ріже лоти старші за N хв; для Vinted
+  без `published_at_ts` після enrich — теж skip (fail-closed).
 - Опційно: `VINTED_LATENCY_LOG`. `VINTED_SKIP_ZERO_FEEDBACK=1` (дефолт):
-  0 відгуків → скіп; немає поля → пост. HTML-fallback без `user.*` —
-  seller-фільтри на таких лотах не спрацьовують.
-
+  0 відгуків → скіп; немає поля → пост. HTML-itembox без `user.*` після
+  enrich можуть отримати seller_meta з деталки.
 ## Надійність Telegram-постингу
 
 Per-chat throttle (~3.1 с), реальний `retry_after` при flood control,

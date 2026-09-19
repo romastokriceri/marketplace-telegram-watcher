@@ -20,7 +20,7 @@ from vinted_extractors import (
     purge_expired_pending,
     verify_proposed_path,
 )
-from vinted_parser import VintedParser
+from vinted_parser import VintedParser, is_api_shaped_raw
 
 import kleinanzeigen_extractors as ka_extractors
 from kleinanzeigen_parser import KleinanzeigenParser, _resolve_item_url
@@ -199,14 +199,29 @@ async def run_vinted_extractor_diagnostics(config: Config) -> None:
             raw_items = await parser.fetch_raw(**params)
             all_raw_items.extend(raw_items)
 
-        if not all_raw_items:
-            logger.info("Vinted extractor diagnostics: no items fetched, skipping")
+        # FIELD_STRATEGIES лише на API/embedded-shaped raw — html_itembox
+        # stubs завжди «ламають» description/location і плодять шумні AI proposals.
+        api_raw_items = [r for r in all_raw_items if is_api_shaped_raw(r)]
+        skipped_html = len(all_raw_items) - len(api_raw_items)
+        if skipped_html:
+            logger.info(
+                "Vinted extractor diagnostics: skip %d html_itembox stub(s); "
+                "%d api-shaped sample(s)",
+                skipped_html,
+                len(api_raw_items),
+            )
+
+        if not api_raw_items:
+            logger.info(
+                "Vinted extractor diagnostics: no API-shaped items "
+                "(only HTML stubs / empty) — skip FIELD_STRATEGIES"
+            )
             return
 
         for field in FIELD_STRATEGIES:
             ok_samples: list[dict] = []
             fail_samples: list[dict] = []
-            for raw in all_raw_items:
+            for raw in api_raw_items:
                 value = extract_field(raw, field)
                 if _is_valid_sample_value(field, value):
                     ok_samples.append(raw)

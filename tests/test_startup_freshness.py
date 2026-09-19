@@ -79,7 +79,7 @@ async def test_startup_seed_marks_without_posting(monkeypatch, tmp_path):
 async def test_max_age_skips_stale(monkeypatch, tmp_path):
     config = make_config(tmp_path)
     config = type(config)(
-        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 10}
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 5}
     )
     scheduler = Scheduler(config)
     old = _item("old", published_at_ts=time.time() - 3600)
@@ -106,10 +106,109 @@ async def test_max_age_skips_stale(monkeypatch, tmp_path):
         is_new=AsyncMock(return_value=True), mark_posted=mark
     )
     monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_found_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_filtered_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_posted_async", AsyncMock())
 
     await scheduler._run_watch(_watch())
     assert posted == ["new"]
     assert "old" in marked
+
+
+@pytest.mark.asyncio
+async def test_max_age_after_enrich_catches_html_stale(monkeypatch, tmp_path):
+    """Раніше age check був ДО fetch_detail → HTML без ts пролітав у пости."""
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 5}
+    )
+    scheduler = Scheduler(config)
+
+    bare = _item("late")  # no published_at_ts yet
+
+    async def enrich(item):
+        item.published_at_ts = time.time() - 3600  # 1h old — після enrich
+        return item
+
+    scheduler.parsers["vinted"] = SimpleNamespace(
+        fetch=AsyncMock(return_value=[bare]),
+        fetch_detail=enrich,
+    )
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_filtered_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    post.assert_not_awaited()
+    mark.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_vinted_no_ts_after_enrich_fail_closed(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 5}
+    )
+    scheduler = Scheduler(config)
+
+    async def enrich(item):
+        return item  # still no ts
+
+    scheduler.parsers["vinted"] = SimpleNamespace(
+        fetch=AsyncMock(return_value=[_item("nots")]),
+        fetch_detail=enrich,
+    )
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_filtered_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    post.assert_not_awaited()
+    mark.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_morning_seed_after_night(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 0}
+    )
+    scheduler = Scheduler(config)
+    scheduler._morning_seed_watches.add(1)
+    scheduler.parsers["vinted"] = SimpleNamespace(
+        fetch=AsyncMock(return_value=[_item("n1"), _item("n2")])
+    )
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    assert mark.await_count == 2
+    post.assert_not_awaited()
+    assert 1 not in scheduler._morning_seed_watches
 
 
 @pytest.mark.asyncio
