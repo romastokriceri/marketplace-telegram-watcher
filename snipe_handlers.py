@@ -115,15 +115,27 @@ async def _schedule_snipe_for_user(
     currency: str = "EUR",
 ) -> str:
     """Створює снайп або повертає текст помилки/успіху для reply."""
-    if not accounts_db.has_account(chat_id, "ebay", config.accounts_db_path):
+    if not accounts_db.account_usable(
+        chat_id, "ebay", config.accounts_encryption_key, config.accounts_db_path
+    ):
+        if accounts_db.has_account(chat_id, "ebay", config.accounts_db_path):
+            return (
+                "eBay-сесія пошкоджена (ключ/токен не читається). "
+                "У «🔐 Мої акаунти» → підключити eBay знову, інакше аукціон "
+                "перевірити не вийде."
+            )
         return (
             "Спершу підключи свій eBay-акаунт: меню «🔐 Мої акаунти → Підключити eBay». "
-            "Ставка робиться від твого імені."
+            "Ставка робиться від твого імені. Потрібні живі oauth_server + "
+            "Cloudflare Tunnel (той самий домен, що й для Vinted Connect)."
         )
 
     token = await ensure_fresh_token(chat_id, config)
     if token is None:
-        return "Не вдалось отримати дійсний токен eBay. Перепідключи акаунт у «🔐 Мої акаунти»."
+        return (
+            "Не вдалось отримати дійсний токен eBay (протух refresh або мережа "
+            "до api.ebay.com). Перепідключи акаунт у «🔐 Мої акаунти»."
+        )
 
     try:
         status = await get_item_status(

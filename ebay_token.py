@@ -54,9 +54,19 @@ async def _refresh_token(refresh_token: str, config: Config) -> dict:
 async def ensure_fresh_token(owner_chat_id: int, config: Config) -> str | None:
     """None означає: акаунт не підключений, або рефреш-токен відсутній/недійсний —
     викликач має попросити юзера перепідключити eBay в «🔐 Мої акаунти»."""
-    account = accounts_db.get_account(
-        owner_chat_id, "ebay", config.accounts_encryption_key, config.accounts_db_path
-    )
+    try:
+        account = accounts_db.get_account(
+            owner_chat_id,
+            "ebay",
+            config.accounts_encryption_key,
+            config.accounts_db_path,
+        )
+    except Exception:
+        # Аналог «сесія пошкоджена»: ключ ротували / blob битий — не падати в снайпі.
+        logger.exception(
+            "owner=%s: eBay token decrypt failed — need reauth", owner_chat_id
+        )
+        return None
     if account is None:
         return None
 
@@ -64,7 +74,9 @@ async def ensure_fresh_token(owner_chat_id: int, config: Config) -> str | None:
         return account.access_token
 
     if not account.refresh_token:
-        logger.warning("owner=%s: access token expired and no refresh_token stored", owner_chat_id)
+        logger.warning(
+            "owner=%s: access token expired and no refresh_token stored", owner_chat_id
+        )
         return None
 
     try:
@@ -72,14 +84,22 @@ async def ensure_fresh_token(owner_chat_id: int, config: Config) -> str | None:
     except TokenRefreshError:
         logger.exception("owner=%s: refresh failed", owner_chat_id)
         return None
+    except Exception:
+        logger.exception("owner=%s: refresh unexpected error", owner_chat_id)
+        return None
 
-    accounts_db.save_account(
-        chat_id=owner_chat_id,
-        platform="ebay",
-        access_token=token_data["access_token"],
-        refresh_token=token_data.get("refresh_token", account.refresh_token),
-        expires_at=time.time() + token_data.get("expires_in", 0),
-        encryption_key=config.accounts_encryption_key,
-        db_path=config.accounts_db_path,
-    )
+    try:
+        accounts_db.save_account(
+            chat_id=owner_chat_id,
+            platform="ebay",
+            access_token=token_data["access_token"],
+            refresh_token=token_data.get("refresh_token", account.refresh_token),
+            expires_at=time.time() + float(token_data.get("expires_in") or 0),
+            encryption_key=config.accounts_encryption_key,
+            db_path=config.accounts_db_path,
+        )
+    except Exception:
+        logger.exception("owner=%s: could not persist refreshed eBay token", owner_chat_id)
+        # Токен ще валідний для цього запиту, навіть якщо save впав.
+        return token_data.get("access_token")
     return token_data["access_token"]

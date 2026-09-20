@@ -75,6 +75,29 @@ def ru_name_problem(ru_name: str) -> str | None:
     return None
 
 
+def oauth_origin_problem(config: Config) -> str | None:
+    """oauth_server на localhost — без нього callback після eBay логіну мертвий.
+
+    Аналог Vinted proxy-gate: env може бути ок, а origin/тунель — ні.
+    Не плутати з oauth_config_problem (лише .env) — це runtime-чек.
+    """
+    import socket
+
+    port = int(getattr(config, "oauth_callback_port", 0) or 0)
+    if port <= 0:
+        return "Порт OAuth-сервера не заданий (OAUTH_CALLBACK_PORT)."
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+            return None
+    except OSError:
+        return (
+            f"OAuth-сервер не слухає 127.0.0.1:{port}. "
+            "Запустіть run.bat (oauth_server) і scripts\\oauth_tunnel_fix.bat — "
+            "інакше після логіну eBay браузер не повернеться в бота (522 / "
+            "«не бачить домен»)."
+        )
+
+
 def oauth_config_problem(config: Config) -> str | None:
     """Повне префлайт-перевіряння перед кнопкою «Підключити eBay»."""
     if not (config.ebay_client_id or "").strip():
@@ -107,6 +130,11 @@ def oauth_config_problem(config: Config) -> str | None:
             "Згенеруйте новий і оновіть .env на сервері."
         )
     return ru_name_problem(config.ebay_ru_name)
+
+
+def ebay_connect_problem(config: Config) -> str | None:
+    """Env + живий origin (для UI «Мої акаунти»)."""
+    return oauth_config_problem(config) or oauth_origin_problem(config)
 
 
 def user_facing_oauth_error(exc: BaseException) -> str:

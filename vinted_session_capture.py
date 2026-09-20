@@ -83,8 +83,17 @@ async def _click_first(page, selectors: tuple[str, ...] | list[str], *, timeout:
             loc = page.locator(sel).first
             if await loc.count() == 0:
                 continue
+            try:
+                await loc.scroll_into_view_if_needed(timeout=min(timeout, 2000))
+            except Exception:
+                pass
             if not await loc.is_visible():
-                continue
+                # інколи кнопка в DOM, але «невидима» через анімацію
+                try:
+                    await loc.click(timeout=timeout, force=True)
+                    return True
+                except Exception:
+                    continue
             await loc.click(timeout=timeout)
             return True
         except Exception:
@@ -97,11 +106,129 @@ async def _fill_first(page, selectors: tuple[str, ...] | list[str], value: str, 
         try:
             loc = page.locator(sel).first
             await loc.wait_for(state="visible", timeout=timeout)
+            await loc.click(timeout=min(timeout, 3000))
             await loc.fill(value, timeout=timeout)
             return True
         except Exception:
             continue
     return False
+
+
+async def _email_field_visible(page) -> bool:
+    selectors = (
+        "input[name='username']",
+        "input[name='email']",
+        "input[type='email']",
+        "input[autocomplete='username']",
+        "input[autocomplete='email']",
+        "[data-testid='auth--email']",
+        "[data-testid='email']",
+        "input[id*='email' i]",
+        "input[placeholder*='mail' i]",
+    )
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+_LOGIN_EMAIL_CLICKS = (
+    "[data-testid='auth-select-type--login-email']",
+    "[data-testid*='login-email']",
+    "[data-testid*='LoginEmail']",
+    "button:has-text('Log in with email')",
+    "button:has-text('Continue with email')",
+    "a:has-text('Continue with email')",
+    "a:has-text('Log in with email')",
+    "[role='button']:has-text('Continue with email')",
+    "[role='button']:has-text('Log in with email')",
+    "span:has-text('Continue with email')",
+    "div:has-text('Continue with email')",
+    "button:has-text('Mit E-Mail anmelden')",
+    "button:has-text('Mit E-Mail fortfahren')",
+    "a:has-text('Mit E-Mail anmelden')",
+    "button:has-text('Continuer avec une adresse e-mail')",
+    "button:has-text('Se connecter avec une adresse e-mail')",
+    "button:has-text('Continue with Email')",
+    "button:has-text('E-Mail')",
+    "button:has-text('e-mail')",
+    "button:has-text('email')",
+)
+
+_REGISTER_EMAIL_CLICKS = (
+    "[data-testid='auth-select-type--register-email']",
+    "[data-testid*='register-email']",
+    "button:has-text('Sign up with email')",
+    "button:has-text('Continue with email')",
+    "a:has-text('Sign up with email')",
+    "[role='button']:has-text('Sign up with email')",
+    # DE модалка після Cloudflare: «registriere dich mit E-Mail»
+    "a:has-text('registriere dich mit E-Mail')",
+    "button:has-text('registriere dich mit E-Mail')",
+    "span:has-text('registriere dich mit E-Mail')",
+    "a:has-text('mit E-Mail')",
+    "button:has-text('Mit E-Mail registrieren')",
+    "button:has-text('S’inscrire avec une adresse e-mail')",
+    "button:has-text('E-Mail')",
+    "button:has-text('email')",
+)
+
+
+async def _click_by_text_fuzzy(page, patterns: tuple[str, ...]) -> bool:
+    """Клік по видимому тексту (Vinted часто кладе label у span всередині button)."""
+    import re
+
+    for pat in patterns:
+        try:
+            loc = page.get_by_text(re.compile(pat, re.I)).first
+            if await loc.count() == 0:
+                continue
+            await loc.click(timeout=4000, force=True)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def _reveal_email_form(page, *, mode: str) -> bool:
+    """До 3 спроб відкрити крок з полем email (Continue with email)."""
+    clicks = _REGISTER_EMAIL_CLICKS if mode == "register" else _LOGIN_EMAIL_CLICKS
+    fuzzy = (
+        (
+            r"sign\s*up\s*with\s*e-?mail",
+            r"continue\s*with\s*e-?mail",
+            r"registriere dich mit E-Mail",
+            r"mit\s*E-Mail",
+            r"adresse\s*e-?mail",
+        )
+        if mode == "register"
+        else (
+            r"log\s*in\s*with\s*e-?mail",
+            r"continue\s*with\s*e-?mail",
+            r"mit\s*e-?mail\s*anmelden",
+            r"mit\s*e-?mail\s*fortfahren",
+            r"connecter.*e-?mail",
+            r"continue\s*with\s*email",
+        )
+    )
+    for attempt in range(1, 4):
+        if await _email_field_visible(page):
+            return True
+        clicked = await _click_first(page, clicks, timeout=5000)
+        if not clicked:
+            clicked = await _click_by_text_fuzzy(page, fuzzy)
+        await page.wait_for_timeout(900 + attempt * 400)
+        if await _email_field_visible(page):
+            return True
+        logger.info(
+            "Vinted connect: email form not visible after click attempt %s",
+            attempt,
+        )
+    return await _email_field_visible(page)
 
 
 async def _dismiss_cookies(page) -> None:
@@ -134,11 +261,56 @@ async def _page_looks_like_captcha(page) -> bool:
         "captcha",
         "cf-challenge",
         "challenge-platform",
+        "cf-browser-verification",
+        "just a moment",
+        "checking your browser",
         "geo.captcha",
         "please verify you are a human",
         "unusual traffic",
+        "verify you are human",
+        "attention required",
     )
     return any(n in html for n in needles)
+
+
+async def _wait_out_human_check(page, *, max_s: float = 25.0) -> bool:
+    """Cloudflare/Datadome interstitial (~5с) — чекаємо, поки зникне.
+
+    Повертає False, якщо перевірка так і не пройшла.
+    """
+    deadline = time.monotonic() + max_s
+    saw_challenge = False
+    while time.monotonic() < deadline:
+        challenged = await _page_looks_like_captcha(page)
+        if challenged:
+            saw_challenge = True
+            await page.wait_for_timeout(700)
+            continue
+        # Після challenge дати SPA догрузитись
+        if saw_challenge:
+            await page.wait_for_timeout(1200)
+        if await _email_field_visible(page):
+            return True
+        # Модалка auth / хедер Vinted = сторінка жива
+        for sel in (
+            "[data-testid='auth-select-type--login-email']",
+            "[data-testid='auth-select-type--register-email']",
+            "button:has-text('Weiter mit Google')",
+            "button:has-text('Continue with Google')",
+            "a:has-text('Einloggen')",
+            "a:has-text('registriere dich mit E-Mail')",
+            "[data-testid='header--login-button']",
+            "input[placeholder*='Suche']",
+            "input[placeholder*='Search']",
+        ):
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    return True
+            except Exception:
+                continue
+        await page.wait_for_timeout(500)
+    return not await _page_looks_like_captcha(page)
 
 
 async def _dump_debug(page, domain: str, tag: str) -> str | None:
@@ -245,26 +417,37 @@ async def capture_with_credentials(
                 start_urls = (
                     f"https://www.{host}/member/signup/select_type?ref_url=%2F",
                     f"https://www.{host}/member/signup/manual",
-                    f"https://www.{host}/member/signup/signin",
-                )
-            else:
-                start_urls = (
-                    f"https://www.{host}/member/signup/signin",
-                    f"https://www.{host}/member/signup/select_type?ref_url=%2F",
                     f"https://www.{host}/",
                 )
+            else:
+                # select_type часто показує Google/Apple + «Einloggen» (як на скріні DE)
+                start_urls = (
+                    f"https://www.{host}/member/signup/select_type?ref_url=%2F",
+                    f"https://www.{host}/member/signup/signin",
+                    f"https://www.{host}/",
+                )
+            navigated = False
             for url in start_urls:
                 try:
                     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                    navigated = True
                     break
-                except Exception:
-                    continue
+                except Exception as exc:
+                    logger.warning("Vinted connect goto failed %s: %s", url, exc)
+            if not navigated:
+                await browser.close()
+                return CaptureResult(
+                    False,
+                    None,
+                    domain,
+                    "Не вдалось відкрити сторінку Vinted (мережа/проксі).",
+                )
 
-            await page.wait_for_timeout(1200)
+            await page.wait_for_timeout(800)
             await _dismiss_cookies(page)
-            await page.wait_for_timeout(500)
 
-            if await _page_looks_like_captcha(page):
+            # Перевірка на людину (~5с Cloudflare) — як на твоєму скріні
+            if not await _wait_out_human_check(page, max_s=28.0):
                 await _dump_debug(page, domain, "captcha_early")
                 if proxy_url:
                     try:
@@ -276,53 +459,78 @@ async def capture_with_credentials(
                 await browser.close()
                 return CaptureResult(False, None, domain, _CAPTCHA_HINT)
 
-            if mode_norm == "register":
-                await _click_first(
-                    page,
-                    (
-                        "[data-testid='auth-select-type--register-email']",
-                        "button:has-text('Sign up with email')",
-                        "button:has-text('Continue with email')",
-                        "a:has-text('Sign up with email')",
-                        "button:has-text('Mit E-Mail registrieren')",
-                        "button:has-text('S’inscrire avec une adresse e-mail')",
-                        "button:has-text('E-Mail')",
-                        "button:has-text('email')",
-                    ),
-                )
-            else:
-                await _click_first(
-                    page,
-                    (
-                        "[data-testid='header--login-button']",
-                        "[data-testid='auth-select-type--login-email']",
-                        "a[href*='/member/signup/signin']",
-                        "a[href*='signin']",
-                        "button:has-text('Log in')",
-                        "button:has-text('Anmelden')",
-                        "button:has-text('Se connecter')",
-                        "a:has-text('Log in')",
-                        "a:has-text('Anmelden')",
-                    ),
-                )
-                await page.wait_for_timeout(800)
-                # Лише login-email — без register-email / Sign up (раніше плутало UI)
-                await _click_first(
-                    page,
-                    (
-                        "[data-testid='auth-select-type--login-email']",
-                        "button:has-text('Log in with email')",
-                        "button:has-text('Continue with email')",
-                        "a:has-text('Continue with email')",
-                        "button:has-text('Mit E-Mail anmelden')",
-                        "button:has-text('Mit E-Mail fortfahren')",
-                        "button:has-text('Continuer avec une adresse e-mail')",
-                        "button:has-text('E-Mail')",
-                        "button:has-text('e-mail')",
-                        "button:has-text('email')",
-                    ),
-                )
-            await page.wait_for_timeout(1000)
+            await _dismiss_cookies(page)
+
+            # DE модалка: реєстрація зверху, «Einloggen» знизу для існуючого акаунта
+            if not await _email_field_visible(page):
+                if mode_norm == "login":
+                    switched = await _click_by_text_fuzzy(
+                        page,
+                        (
+                            r"Du hast bereits ein Konto\?\s*Einloggen",
+                            r"Einloggen",
+                            r"Log in",
+                            r"Se connecter",
+                            r"Anmelden",
+                            r"Already have an account",
+                        ),
+                    )
+                    if not switched:
+                        await _click_first(
+                            page,
+                            (
+                                "[data-testid='header--login-button']",
+                                "a[href*='/member/signup/signin']",
+                                "button:has-text('Log in')",
+                                "button:has-text('Anmelden')",
+                                "button:has-text('Se connecter')",
+                                "button:has-text('Einloggen')",
+                                "a:has-text('Log in')",
+                                "a:has-text('Anmelden')",
+                                "a:has-text('Einloggen')",
+                            ),
+                        )
+                    await page.wait_for_timeout(1000)
+                    await _dismiss_cookies(page)
+                else:
+                    await _click_by_text_fuzzy(
+                        page,
+                        (
+                            r"registriere dich mit E-Mail",
+                            r"mit E-Mail",
+                            r"Sign up with email",
+                        ),
+                    )
+                    await page.wait_for_timeout(800)
+
+            if not await _reveal_email_form(page, mode=mode_norm):
+                if mode_norm == "register":
+                    await _click_by_text_fuzzy(
+                        page,
+                        (
+                            r"registriere dich mit E-Mail",
+                            r"mit E-Mail",
+                            r"Sign up with email",
+                        ),
+                    )
+                    await page.wait_for_timeout(1000)
+                if not await _reveal_email_form(page, mode=mode_norm):
+                    dump = await _dump_debug(page, domain, "no_email")
+                    captcha = await _page_looks_like_captcha(page)
+                    await browser.close()
+                    extra = f" Screenshot: {dump}." if dump else ""
+                    if captcha:
+                        return CaptureResult(False, None, domain, _CAPTCHA_HINT + extra)
+                    return CaptureResult(
+                        False,
+                        None,
+                        domain,
+                        "Не знайдено поле email після «Continue with email» / "
+                        "«registriere dich mit E-Mail». Часто: капча після "
+                        "5с-перевірки, зміна UI, або акаунт лише Google/Apple. "
+                        "Mac 🟢 → нове посилання; за потреби VINTED_CONNECT_HEADED=1."
+                        + extra,
+                    )
 
             email_filled = await _fill_first(
                 page,
@@ -340,25 +548,18 @@ async def capture_with_credentials(
                     "input[placeholder*='E-Mail' i]",
                 ),
                 email,
-                timeout=10_000,
+                timeout=12_000,
             )
             if not email_filled:
-                dump = await _dump_debug(page, domain, "no_email")
-                captcha = await _page_looks_like_captcha(page)
+                dump = await _dump_debug(page, domain, "no_email_fill")
                 await browser.close()
-                extra = f" Screenshot: {dump}." if dump else ""
-                if captcha:
-                    return CaptureResult(False, None, domain, _CAPTCHA_HINT + extra)
-                hint = (
-                    "Не знайдено поле email на екрані реєстрації."
-                    if mode_norm == "register"
-                    else (
-                        "Не знайдено поле email. Часто треба спочатку "
-                        "«Continue with email» / «Log in with email», "
-                        "або Vinted змінив UI / показав капчу."
-                    )
+                return CaptureResult(
+                    False,
+                    None,
+                    domain,
+                    "Поле email є, але не вдалось ввести адресу."
+                    + (f" Screenshot: {dump}." if dump else ""),
                 )
-                return CaptureResult(False, None, domain, hint + extra)
 
             await _click_first(
                 page,

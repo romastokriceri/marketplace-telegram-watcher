@@ -77,5 +77,23 @@ def test_user_facing_invalid_request():
     assert "EBAY_RU_NAME" not in msg
 
 
+def test_oauth_origin_problem_when_port_closed():
+    from ebay_oauth import oauth_origin_problem
+
+    cfg = _full_cfg(oauth_callback_port=59998)
+    msg = oauth_origin_problem(cfg)
+    assert msg is not None
+    assert "59998" in msg
+
+
+def test_ebay_connect_problem_includes_origin():
+    from ebay_oauth import ebay_connect_problem
+
+    cfg = _full_cfg(oauth_callback_port=59997)
+    msg = ebay_connect_problem(cfg)
+    assert msg is not None
+    assert "OAuth" in msg or "oauth" in msg.lower() or "8443" in msg or "59997" in msg
+
+
 def test_state_ttl_at_least_15_min():
     assert STATE_TTL_SECONDS >= 15 * 60
