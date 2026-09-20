@@ -83,14 +83,14 @@ VINTED_CONSENT_TEXT = (
     "Бот збереже cookies вашого логіну (зашифровано). Той, хто має "
     "<code>ACCOUNTS_ENCRYPTION_KEY</code> і БД, може діяти від вашого "
     "імені на Vinted. Це суперечить ToS Vinted.\n\n"
-    "Після згоди відкриється <b>Vinted Connect</b> — сторінка логіну "
-    "(email/пароль). Пароль на диск не пишеться. Краще акаунт "
-    "<b>покупця</b> клієнта, не dev-ак оператора.\n\n"
-    "⚠️ Connect з сервера йде через Mac/residential проксі. "
-    "Перед логіном: <code>/vinted_proxies</code> → Mac 🟢 "
-    "(інакше Datadome/капча).\n\n"
-    "RuName eBay клієнту не потрібен (він лише в .env оператора).\n\n"
-    "Відключити = стерти сесію з БД."
+    "Після згоди: <b>Увійти</b> (є акаунт) або <b>Створити акаунт</b>. "
+    "Пароль на диск не пишеться.\n\n"
+    "⚠️ Потрібен живий Mac/residential (рядок proxy у «Мої акаунти» 🟢). "
+    "Інакше Datadome/капча.\n\n"
+    "Якщо раніше були невдалі спроби — спочатку "
+    "<b>♻️ Почати Vinted з нуля</b> (або Відключити всі).\n\n"
+    "Важливо: Connect робіть з того Telegram-акаунта, чий id стоїть у "
+    "<code>OWNER_CHAT_ID</code> на сервері — інакше «Придбати» не знайде сесію."
 )
 
 ACCOUNTS_MENU_TEXT = (
@@ -532,6 +532,14 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
                     )
                 ]
             )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "♻️ Почати Vinted з нуля",
+                    callback_data="account:vinted:reset",
+                )
+            ]
+        )
     if awaiting and not active:
         connect_url = None
         try:
@@ -562,6 +570,14 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
             [
                 InlineKeyboardButton(
                     "🗑 Скасувати Vinted", callback_data="account:unlink:vinted"
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "♻️ Почати Vinted з нуля",
+                    callback_data="account:vinted:reset",
                 )
             ]
         )
@@ -1143,6 +1159,35 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             + "\n".join(html.escape(x) for x in lines)
             + "\n\n"
             + accounts_menu_text(),
+        )
+        return
+
+    if data == "account:vinted:reset":
+        sessions_db.delete_platform(
+            chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+        )
+        await _safe_edit_message_text(
+            query,
+            "♻️ Усі попередні Vinted-спроби (сесії / очікування імпорту) стерто.\n\n"
+            "Далі — нова згода і свіжий Connect. "
+            "У «Мої акаунти» Mac має бути 🟢.\n\n"
+            + VINTED_CONSENT_TEXT,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "Так, зберігайте сесію",
+                            callback_data="account:vinted:consent_yes",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "Ні", callback_data="account:vinted:consent_no"
+                        )
+                    ],
+                ]
+            ),
         )
         return
 
