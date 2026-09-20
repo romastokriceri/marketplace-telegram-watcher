@@ -34,17 +34,81 @@ NAV_TIMEOUT_MS = 45_000
 STEP_TIMEOUT_MS = 25_000
 
 _NO_SESSION_HINT = (
-    "Немає активної Vinted-сесії. У Telegram: Мої акаунти → Підключити Vinted "
-    "(Connect). Перед логіном /vinted_proxies → Mac 🟢."
+    "Немає активної Vinted-сесії покупця. Власниця: Мої акаунти → "
+    "Підключити Vinted (Connect) під своїм Telegram. "
+    "Перед логіном Mac/residential має бути живий."
 )
 _RELOGIN_HINT = (
     "Сесія невалідна або застаріла. Знову: Мої акаунти → Підключити Vinted "
-    "(нове Connect при Mac 🟢)."
+    "(нове Connect при живому Mac-тунелі)."
 )
 _CAPTCHA_HINT = (
-    "Datadome під час checkout. Потрібен residential: /vinted_proxies → Mac 🟢, "
+    "Datadome під час checkout. Потрібен residential (Mac-тунель), "
     "потім нове Connect і ще раз «Придбати»."
 )
+_NO_PROXY_HINT = (
+    "Немає живого Mac/residential проксі — checkout з DC IP майже завжди "
+    "падає на Datadome. Підніміть тунель і повторіть «Придбати»."
+)
+_DOMAIN_HINT = (
+    "Немає Vinted-сесії для регіону «{prefer}» (є: {have}). "
+    "Мої акаунти → Додати ще регіон → Connect саме для цього домену."
+)
+
+
+def resolve_buyer_chat_id(
+    requester_id: int,
+    *,
+    db_path: str,
+    owner_chat_id: int | None = None,
+    owner_client_chat_id: int | None = None,
+    domain: str | None = None,
+) -> tuple[int | None, str]:
+    """Чия custodial-сесія для «Придбати».
+
+    Порядок: VINTED_BUYER_CHAT_ID → OWNER_CHAT_ID → OWNER_CLIENT_CHAT_ID →
+    requester. Так власниця купує з групового чату своєю сесією з .env.
+    """
+    candidates: list[int] = []
+    env_buyer = (os.getenv("VINTED_BUYER_CHAT_ID") or "").strip()
+    if env_buyer.isdigit():
+        candidates.append(int(env_buyer))
+    if owner_chat_id:
+        candidates.append(int(owner_chat_id))
+    if owner_client_chat_id:
+        candidates.append(int(owner_client_chat_id))
+    if requester_id:
+        candidates.append(int(requester_id))
+
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for cid in candidates:
+        if cid and cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+
+    prefer = (domain or "").strip().lower() or None
+    for cid in ordered:
+        sessions = [
+            s
+            for s in sessions_db.list_sessions(
+                cid, sessions_db.PLATFORM_VINTED, db_path
+            )
+            if s.status == sessions_db.STATUS_ACTIVE
+        ]
+        if not sessions:
+            continue
+        if prefer and not any(s.domain == prefer for s in sessions):
+            continue
+        return cid, "ok"
+
+    # Є сесії, але не той регіон — підкажемо в prepare_checkout
+    for cid in ordered:
+        if sessions_db.has_active_session(
+            cid, sessions_db.PLATFORM_VINTED, db_path
+        ):
+            return cid, "ok"
+    return None, _NO_SESSION_HINT
 
 
 @dataclass(frozen=True)
@@ -273,8 +337,18 @@ async def prepare_checkout(
     if not sessions:
         return PrepareCheckoutResult(False, prefer or "", "", _NO_SESSION_HINT)
 
-    target = next((s for s in sessions if prefer and s.domain == prefer), None)
-    if target is None:
+    target = None
+    if prefer:
+        target = next((s for s in sessions if s.domain == prefer), None)
+        if target is None:
+            have = ", ".join(s.domain for s in sessions) or "—"
+            return PrepareCheckoutResult(
+                False,
+                prefer,
+                "",
+                _DOMAIN_HINT.format(prefer=prefer, have=have),
+            )
+    else:
         target = sessions[0]
 
     storage_state = sessions_db.load_blob(
@@ -300,6 +374,9 @@ async def prepare_checkout(
         )
 
     proxy_url = _resolve_actor_proxy()
+    if not proxy_url and not _env_truthy("VINTED_CHECKOUT_ALLOW_NO_PROXY", "0"):
+        return PrepareCheckoutResult(False, target.domain, "", _NO_PROXY_HINT)
+
     proxy_conf = None
     if proxy_url:
         from vinted_proxy_pool import playwright_proxy_config

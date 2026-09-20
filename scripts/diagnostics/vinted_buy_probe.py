@@ -387,13 +387,19 @@ async def _amain() -> int:
     print("\n=== Підсумок ===")
     if fails:
         _fail(f"{fails} критичних кроків не пройшли — one-click ще не готовий")
-        _info("Чеклист: Mac 🟢 → Connect → VINTED_LIVE_CHAT_ID → VINTED_LIVE_ITEM_URL")
+        _info("Чеклист: Mac green -> Connect -> VINTED_LIVE_CHAT_ID -> VINTED_LIVE_ITEM_URL")
         return 1
     _ok("базовий шлях живий; для Pay: VINTED_LIVE_CLICK_PAY=1")
     return 0
 
 
 def main() -> None:
+    # Windows cp1251 консоль падає на emoji в підсумку
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     raise SystemExit(asyncio.run(_amain()))
 
 

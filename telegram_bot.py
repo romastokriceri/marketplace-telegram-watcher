@@ -97,9 +97,34 @@ ACCOUNTS_MENU_TEXT = (
     "🔐 <b>Мої акаунти</b>\n\n"
     "<b>eBay</b> — офіційний OAuth. Клієнт лише логіниться на eBay; "
     "RuName налаштовує оператор раз у .env.\n\n"
-    "<b>Vinted</b> — Connect-портал (логін → зашифрована сесія). "
-    "Покупки після Confirm — з акаунта клієнта."
+    "<b>Vinted</b> — Connect (логін або реєстрація → зашифрована сесія). "
+    "«Придбати» йде сесією власниці з <code>OWNER_CHAT_ID</code> / "
+    "<code>VINTED_BUYER_CHAT_ID</code>, навіть якщо кнопка в групі."
 )
+
+
+def _vinted_proxy_status_line() -> str:
+    try:
+        from vinted_proxy_pool import get_pool, preferred_proxy_url
+
+        st = get_pool().status()
+        pref = preferred_proxy_url()
+        if pref:
+            mark = "🟢" if st.get("preferred_alive") else "🔴"
+            return (
+                f"\n\n<b>Vinted proxy</b>: Mac {mark} · "
+                f"pool {st.get('ready', 0)}/{st.get('total', 0)}"
+            )
+        return (
+            f"\n\n<b>Vinted proxy</b>: немає VINTED_HTTP_PROXY · "
+            f"pool {st.get('ready', 0)}/{st.get('total', 0)}"
+        )
+    except Exception as exc:
+        return f"\n\n<b>Vinted proxy</b>: ? ({html.escape(str(exc)[:80])})"
+
+
+def accounts_menu_text() -> str:
+    return ACCOUNTS_MENU_TEXT + _vinted_proxy_status_line()
 
 # context.user_data keys:
 #   "pending_watch": {"platform": str, "params": dict, "url": str}
@@ -923,7 +948,7 @@ async def _safe_edit_message_text(query, text: str, **kwargs) -> None:
 async def show_accounts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, user: access.AccessUser) -> None:
     config: Config = context.application.bot_data["config"]
     await update.effective_message.reply_text(
-        ACCOUNTS_MENU_TEXT,
+        accounts_menu_text(),
         parse_mode="HTML",
         reply_markup=accounts_menu_keyboard(user.chat_id, config),
     )
@@ -970,7 +995,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if data == "account:unlink:ebay":
         accounts_db.delete_account(chat_id, "ebay", config.accounts_db_path)
         await _edit_accounts_menu(
-            query, chat_id, config, "🗑 eBay-акаунт відключено.\n\n" + ACCOUNTS_MENU_TEXT
+            query, chat_id, config, "🗑 eBay-акаунт відключено.\n\n" + accounts_menu_text()
         )
         return
 
@@ -998,7 +1023,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if data == "account:vinted:consent_no":
-        await _edit_accounts_menu(query, chat_id, config, ACCOUNTS_MENU_TEXT)
+        await _edit_accounts_menu(query, chat_id, config, accounts_menu_text())
         return
 
     if data == "account:vinted:consent_yes":
@@ -1018,24 +1043,31 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 "Оператор: <code>OAUTH_CALLBACK_BASE_URL</code> + "
                 "<code>python oauth_server.py</code>.\n"
                 "Тимчасово: імпорт <code>vinted_session.json</code>.\n\n"
-                + ACCOUNTS_MENU_TEXT,
+                + accounts_menu_text(),
             )
             return
 
-        url = build_connect_url(chat_id, config)
+        url = build_connect_url(chat_id, config, mode="login")
+        url_reg = build_connect_url(chat_id, config, mode="register")
         await _safe_edit_message_text(
             query,
-            "Згоду записано. Натисніть кнопку нижче — відкриється "
-            "сторінка логіну Vinted (email/пароль). Оберіть регіон "
-            "(uk / fr / us / de) на формі. Можна підключити кілька регіонів "
-            "по черзі («Додати ще регіон»). Посилання дійсне ~30 хв.\n\n"
-            + ACCOUNTS_MENU_TEXT,
+            "Згоду записано. Оберіть:\n"
+            "• <b>Увійти</b> — вже є акаунт Vinted\n"
+            "• <b>Створити акаунт</b> — нова реєстрація (якщо email-verify — "
+            "підтвердіть лист, потім знову «Увійти»)\n\n"
+            "Оберіть регіон (uk / fr / us / de) на формі. Посилання ~30 хв.\n\n"
+            + accounts_menu_text(),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
                         InlineKeyboardButton(
-                            "🌐 Відкрити Vinted Connect", url=url
+                            "🌐 Увійти (Connect)", url=url
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "✨ Створити акаунт Vinted", url=url_reg
                         )
                     ],
                     [
@@ -1061,7 +1093,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 query,
                 chat_id,
                 config,
-                f"Імпорт не вдався: {html.escape(str(exc))}\n\n" + ACCOUNTS_MENU_TEXT,
+                f"Імпорт не вдався: {html.escape(str(exc))}\n\n" + accounts_menu_text(),
             )
             return
         await _edit_accounts_menu(
@@ -1071,7 +1103,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             f"✅ Vinted ({html.escape(domain)}) збережено зашифровано. "
             "Видаліть <code>vinted_session.json</code> з диска сервера. "
             "Кнопка «Придбати» готує checkout до Pay (ви клікаєте оплату на сайті).\n\n"
-            + ACCOUNTS_MENU_TEXT,
+            + accounts_menu_text(),
         )
         return
 
@@ -1089,7 +1121,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 query,
                 chat_id,
                 config,
-                "❌ Немає активних Vinted-сесій.\n\n" + ACCOUNTS_MENU_TEXT,
+                "❌ Немає активних Vinted-сесій.\n\n" + accounts_menu_text(),
             )
             return
         lines: list[str] = []
@@ -1110,7 +1142,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "Перевірка Vinted:\n"
             + "\n".join(html.escape(x) for x in lines)
             + "\n\n"
-            + ACCOUNTS_MENU_TEXT,
+            + accounts_menu_text(),
         )
         return
 
@@ -1124,7 +1156,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 query,
                 chat_id,
                 config,
-                f"🗑 Vinted ({html.escape(domain)}) стерто.\n\n" + ACCOUNTS_MENU_TEXT,
+                f"🗑 Vinted ({html.escape(domain)}) стерто.\n\n" + accounts_menu_text(),
             )
             return
 
@@ -1133,7 +1165,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
         await _edit_accounts_menu(
-            query, chat_id, config, "🗑 Усі Vinted-сесії стерто.\n\n" + ACCOUNTS_MENU_TEXT
+            query, chat_id, config, "🗑 Усі Vinted-сесії стерто.\n\n" + accounts_menu_text()
         )
         return
 

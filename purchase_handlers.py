@@ -58,8 +58,24 @@ def _intent_summary(intent: purchase_intents.PurchaseIntent) -> str:
         f"Ціна: {html.escape(price)}\n"
         f"Продавець: {seller}\n"
         f"URL: {html.escape(intent.url)}\n\n"
-        "Бот <b>ще не виконує оплату</b> — лише фіксує ваше підтвердження "
-        "(custodial confirm-to-pay). Мовчазної автооплати немає."
+        "Після підтвердження бот відкриє лот <b>сесією покупця</b> "
+        "(зазвичай OWNER з .env) і натисне Pay, якщо увімкнено "
+        "<code>VINTED_CHECKOUT_CLICK_PAY</code>."
+    )
+
+
+def _resolve_prep_chat_id(
+    config: Config, requester: int, intent: purchase_intents.PurchaseIntent
+) -> tuple[int | None, str]:
+    from vinted_actor import _domain_from_item_url, resolve_buyer_chat_id
+
+    domain = _domain_from_item_url(intent.url)
+    return resolve_buyer_chat_id(
+        requester,
+        db_path=config.accounts_db_path,
+        owner_chat_id=config.owner_chat_id,
+        owner_client_chat_id=config.owner_client_chat_id,
+        domain=domain,
     )
 
 
@@ -102,7 +118,7 @@ async def _run_vinted_prep(
                 f"✅ Оплату запущено · {html.escape(intent.title or intent.item_id)}\n"
                 f"{intent.price:g} {html.escape(intent.currency)}\n\n"
                 f"{html.escape(result.message)}\n\n"
-                "Перевірте Vinted / банк (3DS). Бот уже натиснув Pay вашою сесією."
+                "Перевірте Vinted / банк (3DS). Бот уже натиснув Pay сесією покупця."
             )
             markup = None
             if intent.url:
@@ -143,7 +159,8 @@ async def _run_vinted_prep(
     fail = (
         f"❌ Не вдалось підготувати оплату #{intent.id}\n"
         f"{html.escape(result.message)}\n\n"
-        "Мої акаунти → Підключити Vinted · /vinted_proxies → Mac 🟢 · нове Connect."
+        "Мої акаунти → Підключити Vinted (сесія власниці / OWNER_CHAT_ID). "
+        "Mac-тунель має бути живий."
     )
     markup = None
     if intent.url:
@@ -205,6 +222,10 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         }:
             await query.answer(f"Вже «{intent.status}»", show_alert=True)
             return
+        buyer_chat, buyer_err = _resolve_prep_chat_id(config, requester, intent)
+        if buyer_chat is None:
+            await query.answer(buyer_err[:180], show_alert=True)
+            return
         purchase_intents.mark_awaiting_confirm(
             intent_id, requester, config.purchase_intents_db_path
         )
@@ -217,7 +238,8 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 text=(
                     f"⏳ Готую оплату на Vinted…\n"
                     f"{intent.title or intent.item_id}\n"
-                    "Бот відкриє лот вашою сесією (через Mac/residential) і натисне Pay."
+                    "Бот відкриє лот сесією покупця (OWNER з .env, якщо є) "
+                    "через Mac/residential і натисне Pay."
                 ),
             )
             status_msg_id = status.message_id
@@ -237,7 +259,7 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
         await _run_vinted_prep(
             context,
-            chat_id=requester,
+            chat_id=buyer_chat,
             intent=intent,
             status_chat_id=status_chat,
             status_message_id=status_msg_id,
@@ -256,6 +278,12 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             from telegram_poster import vinted_checkout_prep_enabled
 
             if vinted_checkout_prep_enabled():
+                buyer_chat, buyer_err = _resolve_prep_chat_id(
+                    config, requester, intent
+                )
+                if buyer_chat is None:
+                    await query.answer(buyer_err[:180], show_alert=True)
+                    return
                 purchase_intents.mark_awaiting_confirm(
                     intent_id, requester, config.purchase_intents_db_path
                 )
@@ -266,7 +294,7 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 )
                 await _run_vinted_prep(
                     context,
-                    chat_id=requester,
+                    chat_id=buyer_chat,
                     intent=intent,
                     status_chat_id=requester,
                     status_message_id=status.message_id,
@@ -311,10 +339,16 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             from telegram_poster import vinted_checkout_prep_enabled
 
             if vinted_checkout_prep_enabled():
+                buyer_chat, buyer_err = _resolve_prep_chat_id(
+                    config, requester, intent
+                )
+                if buyer_chat is None:
+                    await query.edit_message_text(f"❌ {buyer_err}")
+                    return
                 await query.edit_message_text("⏳ Готую оплату на Vinted…")
                 await _run_vinted_prep(
                     context,
-                    chat_id=requester,
+                    chat_id=buyer_chat,
                     intent=intent,
                     status_chat_id=query.message.chat_id if query.message else requester,
                     status_message_id=query.message.message_id if query.message else None,

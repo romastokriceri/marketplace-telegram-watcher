@@ -32,6 +32,9 @@ def test_build_connect_url():
     assert connect_config_problem(cfg) is None  # type: ignore[arg-type]
     url = build_connect_url(99, cfg)  # type: ignore[arg-type]
     assert url.startswith("https://connect.example/vinted/connect?token=")
+    assert "mode=login" in url
+    url_reg = build_connect_url(99, cfg, mode="register")  # type: ignore[arg-type]
+    assert "mode=register" in url_reg
 
 
 def test_import_storage_state_dict(tmp_path):

@@ -162,12 +162,18 @@ async def capture_with_credentials(
     password: str,
     headless: bool | None = None,
     proxy_url: str | None = None,
+    mode: str = "login",
 ) -> CaptureResult:
-    """Логін email/password у Chromium → storage_state.
+    """Логін або реєстрація email/password у Chromium → storage_state.
 
+    mode=login — лише вхід (без кліків Sign up).
+    mode=register — створення акаунта (окремий шлях).
     proxy_url: якщо None — береться з пулу/Mac (див. _resolve_connect_proxy).
     """
     domain = (domain or "de").strip().lower()
+    mode_norm = (mode or "login").strip().lower()
+    if mode_norm not in {"login", "register"}:
+        mode_norm = "login"
     host = DOMAIN_HOSTS.get(domain)
     if host is None:
         return CaptureResult(False, None, domain, f"Невідомий domain={domain!r}")
@@ -181,6 +187,15 @@ async def capture_with_credentials(
 
     if proxy_url is None:
         proxy_url = _resolve_connect_proxy()
+
+    if not proxy_url and not _truthy("VINTED_CONNECT_ALLOW_NO_PROXY", "0"):
+        return CaptureResult(
+            False,
+            None,
+            domain,
+            "Немає живого Mac/residential проксі — Connect з DC IP майже "
+            "завжди Datadome. Підніміть тунель і відкрийте нове посилання.",
+        )
 
     try:
         from playwright.async_api import async_playwright
@@ -199,9 +214,10 @@ async def capture_with_credentials(
     if proxy_url:
         launch_kwargs["proxy"] = _playwright_proxy(proxy_url)
         logger.info(
-            "Vinted Connect via proxy %s (domain=%s)",
+            "Vinted Connect via proxy %s (domain=%s mode=%s)",
             proxy_url.split("@")[-1] if "@" in proxy_url else proxy_url,
             domain,
+            mode_norm,
         )
     else:
         logger.warning(
@@ -225,12 +241,19 @@ async def capture_with_credentials(
         )
         page = await context.new_page()
         try:
-            signin_urls = (
-                f"https://www.{host}/member/signup/signin",
-                f"https://www.{host}/member/signup/select_type?ref_url=%2F",
-                f"https://www.{host}/",
-            )
-            for url in signin_urls:
+            if mode_norm == "register":
+                start_urls = (
+                    f"https://www.{host}/member/signup/select_type?ref_url=%2F",
+                    f"https://www.{host}/member/signup/manual",
+                    f"https://www.{host}/member/signup/signin",
+                )
+            else:
+                start_urls = (
+                    f"https://www.{host}/member/signup/signin",
+                    f"https://www.{host}/member/signup/select_type?ref_url=%2F",
+                    f"https://www.{host}/",
+                )
+            for url in start_urls:
                 try:
                     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
                     break
@@ -253,40 +276,52 @@ async def capture_with_credentials(
                 await browser.close()
                 return CaptureResult(False, None, domain, _CAPTCHA_HINT)
 
-            await _click_first(
-                page,
-                (
-                    "[data-testid='header--login-button']",
-                    "[data-testid='auth-select-type--login-email']",
-                    "a[href*='/member/signup/signin']",
-                    "a[href*='signin']",
-                    "button:has-text('Log in')",
-                    "button:has-text('Anmelden')",
-                    "button:has-text('Se connecter')",
-                    "a:has-text('Log in')",
-                    "a:has-text('Anmelden')",
-                ),
-            )
-            await page.wait_for_timeout(800)
-
-            await _click_first(
-                page,
-                (
-                    "[data-testid='auth-select-type--login-email']",
-                    "[data-testid='auth-select-type--register-email']",
-                    "button:has-text('Continue with email')",
-                    "button:has-text('Log in with email')",
-                    "button:has-text('Sign up with email')",
-                    "a:has-text('Continue with email')",
-                    "button:has-text('Mit E-Mail fortfahren')",
-                    "button:has-text('Mit E-Mail anmelden')",
-                    "button:has-text('E-Mail')",
-                    "button:has-text('Continuer avec une adresse e-mail')",
-                    "button:has-text('e-mail')",
-                    "button:has-text('email')",
-                    "[data-testid*='email']",
-                ),
-            )
+            if mode_norm == "register":
+                await _click_first(
+                    page,
+                    (
+                        "[data-testid='auth-select-type--register-email']",
+                        "button:has-text('Sign up with email')",
+                        "button:has-text('Continue with email')",
+                        "a:has-text('Sign up with email')",
+                        "button:has-text('Mit E-Mail registrieren')",
+                        "button:has-text('S’inscrire avec une adresse e-mail')",
+                        "button:has-text('E-Mail')",
+                        "button:has-text('email')",
+                    ),
+                )
+            else:
+                await _click_first(
+                    page,
+                    (
+                        "[data-testid='header--login-button']",
+                        "[data-testid='auth-select-type--login-email']",
+                        "a[href*='/member/signup/signin']",
+                        "a[href*='signin']",
+                        "button:has-text('Log in')",
+                        "button:has-text('Anmelden')",
+                        "button:has-text('Se connecter')",
+                        "a:has-text('Log in')",
+                        "a:has-text('Anmelden')",
+                    ),
+                )
+                await page.wait_for_timeout(800)
+                # Лише login-email — без register-email / Sign up (раніше плутало UI)
+                await _click_first(
+                    page,
+                    (
+                        "[data-testid='auth-select-type--login-email']",
+                        "button:has-text('Log in with email')",
+                        "button:has-text('Continue with email')",
+                        "a:has-text('Continue with email')",
+                        "button:has-text('Mit E-Mail anmelden')",
+                        "button:has-text('Mit E-Mail fortfahren')",
+                        "button:has-text('Continuer avec une adresse e-mail')",
+                        "button:has-text('E-Mail')",
+                        "button:has-text('e-mail')",
+                        "button:has-text('email')",
+                    ),
+                )
             await page.wait_for_timeout(1000)
 
             email_filled = await _fill_first(
@@ -314,14 +349,16 @@ async def capture_with_credentials(
                 extra = f" Screenshot: {dump}." if dump else ""
                 if captcha:
                     return CaptureResult(False, None, domain, _CAPTCHA_HINT + extra)
-                return CaptureResult(
-                    False,
-                    None,
-                    domain,
-                    "Не знайдено поле email. Часто треба спочатку "
-                    "«Continue with email», або Vinted змінив UI / показав капчу."
-                    + extra,
+                hint = (
+                    "Не знайдено поле email на екрані реєстрації."
+                    if mode_norm == "register"
+                    else (
+                        "Не знайдено поле email. Часто треба спочатку "
+                        "«Continue with email» / «Log in with email», "
+                        "або Vinted змінив UI / показав капчу."
+                    )
                 )
+                return CaptureResult(False, None, domain, hint + extra)
 
             await _click_first(
                 page,
@@ -332,9 +369,29 @@ async def capture_with_credentials(
                     "button:has-text('Weiter')",
                     "button:has-text('Continuer')",
                     "button:has-text('Next')",
+                    "button:has-text('Sign up')",
+                    "button:has-text('Register')",
                 ),
             )
             await page.wait_for_timeout(1200)
+
+            # Ім'я користувача інколи на окремому кроці реєстрації
+            if mode_norm == "register":
+                local = email.split("@")[0][:20] or "buyer"
+                await _fill_first(
+                    page,
+                    (
+                        "input[name='login']",
+                        "input[name='username']",
+                        "input[autocomplete='username']",
+                        "[data-testid='auth--login']",
+                        "input[id*='login' i]",
+                        "input[placeholder*='Benutzer' i]",
+                        "input[placeholder*='username' i]",
+                    ),
+                    local,
+                    timeout=3_000,
+                )
 
             pwd_filled = await _fill_first(
                 page,
@@ -342,6 +399,7 @@ async def capture_with_credentials(
                     "input[name='password']",
                     "input[type='password']",
                     "input[autocomplete='current-password']",
+                    "input[autocomplete='new-password']",
                     "[data-testid='auth--password']",
                     "[data-testid='password']",
                 ),
@@ -355,7 +413,11 @@ async def capture_with_credentials(
                     False,
                     None,
                     domain,
-                    "Не знайдено поле пароля (2FA/капча/інший крок)."
+                    (
+                        "Не знайдено поле пароля (підтвердження email / 2FA / капча)."
+                        if mode_norm == "register"
+                        else "Не знайдено поле пароля (2FA/капча/інший крок)."
+                    )
                     + (f" Screenshot: {dump}." if dump else ""),
                 )
 
@@ -367,6 +429,8 @@ async def capture_with_credentials(
                     "button:has-text('Log in')",
                     "button:has-text('Anmelden')",
                     "button:has-text('Se connecter')",
+                    "button:has-text('Sign up')",
+                    "button:has-text('Register')",
                     "button:has-text('Continue')",
                 ),
             )
@@ -400,18 +464,45 @@ async def capture_with_credentials(
                             pass
                     await browser.close()
                     return CaptureResult(False, None, domain, _CAPTCHA_HINT)
+                # Реєстрація часто стопориться на «перевірте пошту»
+                try:
+                    body = (await page.content()).lower()
+                except Exception:
+                    body = ""
+                if mode_norm == "register" and any(
+                    n in body
+                    for n in (
+                        "verify your email",
+                        "confirm your email",
+                        "bestätigen sie ihre e-mail",
+                        "confirmez votre adresse",
+                        "check your inbox",
+                        "письмо",
+                    )
+                ):
+                    await _dump_debug(page, domain, "email_verify")
+                    await browser.close()
+                    return CaptureResult(
+                        False,
+                        None,
+                        domain,
+                        "Vinted просить підтвердити email. Відкрийте лист, "
+                        "підтвердіть акаунт, потім у Telegram: Мої акаунти → "
+                        "Підключити Vinted (увійти), не реєстрацію.",
+                    )
                 await page.wait_for_timeout(1000)
 
             if not logged_in:
                 await _dump_debug(page, domain, "login_timeout")
                 await browser.close()
+                action = "Реєстрація" if mode_norm == "register" else "Логін"
                 return CaptureResult(
                     False,
                     None,
                     domain,
-                    "Логін не підтверджено (капча/2FA/невірний пароль/регіон). "
-                    "Перевір email+пароль для обраного домену (uk/fr/us). "
-                    "Якщо знову Datadome — Mac 🟢 у /vinted_proxies і нове Connect.",
+                    f"{action} не підтверджено (капча/2FA/email-verify/невірний "
+                    "пароль/регіон). Перевірте дані для обраного домену. "
+                    "Якщо Datadome — живий Mac-тунель і нове посилання.",
                 )
 
             state = await context.storage_state()

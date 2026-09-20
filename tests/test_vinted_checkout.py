@@ -53,3 +53,56 @@ def test_prepare_checkout_result_paid_flag():
     )
     assert r.paid is True
     assert r.ok is True
+
+
+def test_resolve_buyer_prefers_owner(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    import sessions_db
+    from vinted_actor import resolve_buyer_chat_id
+
+    key = Fernet.generate_key().decode()
+    db = str(tmp_path / "acc.db")
+    sessions_db.init_db(db)
+    owner = 111
+    stranger = 999
+    sessions_db.record_consent(owner, sessions_db.PLATFORM_VINTED, db)
+    sessions_db.import_storage_state_dict(
+        owner,
+        key,
+        {
+            "cookies": [
+                {
+                    "name": "access_token_web",
+                    "value": "x",
+                    "domain": ".vinted.fr",
+                    "path": "/",
+                }
+            ]
+        },
+        db_path=db,
+        preferred_domain="fr",
+    )
+    monkeypatch.delenv("VINTED_BUYER_CHAT_ID", raising=False)
+    cid, err = resolve_buyer_chat_id(
+        stranger,
+        db_path=db,
+        owner_chat_id=owner,
+        domain="fr",
+    )
+    assert err == "ok"
+    assert cid == owner
+
+
+def test_resolve_buyer_no_session(tmp_path, monkeypatch):
+    import sessions_db
+    from vinted_actor import resolve_buyer_chat_id
+
+    db = str(tmp_path / "acc.db")
+    sessions_db.init_db(db)
+    monkeypatch.delenv("VINTED_BUYER_CHAT_ID", raising=False)
+    cid, err = resolve_buyer_chat_id(
+        1, db_path=db, owner_chat_id=2, domain="de"
+    )
+    assert cid is None
+    assert "сесії" in err.lower() or "Немає" in err

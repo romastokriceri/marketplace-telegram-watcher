@@ -63,11 +63,16 @@ def verify_token(token: str, secret: str) -> int | None:
     return int(chat_id_str)
 
 
-def build_connect_url(chat_id: int, config: Config) -> str:
+def build_connect_url(
+    chat_id: int, config: Config, *, mode: str = "login"
+) -> str:
     problem = connect_config_problem(config)
     if problem:
         raise ValueError(problem)
     base = config.oauth_callback_base_url.strip().rstrip("/")
     token = mint_token(chat_id, config.oauth_state_secret.strip())
-    q = urllib.parse.urlencode({"token": token})
+    mode_norm = (mode or "login").strip().lower()
+    if mode_norm not in {"login", "register"}:
+        mode_norm = "login"
+    q = urllib.parse.urlencode({"token": token, "mode": mode_norm})
     return f"{base}/vinted/connect?{q}"

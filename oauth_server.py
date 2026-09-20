@@ -130,7 +130,10 @@ async def ebay_callback(
 
 
 @app.get("/vinted/connect", response_class=HTMLResponse)
-async def vinted_connect_page(token: str | None = Query(default=None)) -> HTMLResponse:
+async def vinted_connect_page(
+    token: str | None = Query(default=None),
+    mode: str = Query(default="login"),
+) -> HTMLResponse:
     if not token:
         return _page("Помилка", "<h1>Немає токена</h1><p>Відкрийте посилання з Telegram.</p>", 400)
     chat_id = verify_token(token, config.oauth_state_secret)
@@ -142,26 +145,61 @@ async def vinted_connect_page(token: str | None = Query(default=None)) -> HTMLRe
             400,
         )
 
+    mode_norm = (mode or "login").strip().lower()
+    if mode_norm not in {"login", "register"}:
+        mode_norm = "login"
+    is_register = mode_norm == "register"
+
+    proxy_ok = False
+    try:
+        from vinted_proxy_pool import resolve_browser_proxy
+
+        proxy_ok = bool(resolve_browser_proxy())
+    except Exception:
+        proxy_ok = False
+    if not proxy_ok:
+        return _page(
+            "Немає проксі",
+            "<h1 class='err'>Mac / residential проксі неживий</h1>"
+            "<p>Connect і реєстрація з DC IP сервера майже завжди дають Datadome.</p>"
+            "<p>Підніміть Mac-тунель, у Telegram перевірте статус у «Мої акаунти», "
+            "потім нове посилання.</p>",
+            503,
+        )
+
     options = "\n".join(
         f'<option value="{html.escape(code)}">{html.escape(host)}</option>'
         for code, host in DOMAIN_HOSTS.items()
     )
+    title = "Створити акаунт Vinted" if is_register else "Підключити Vinted"
+    hint = (
+        "Створіть <b>новий</b> акаунт покупця для обраного регіону. "
+        "Якщо Vinted попросить підтвердити email — зробіть це в пошті, "
+        "потім у Telegram: <b>Підключити Vinted</b> (увійти), не реєстрацію знову."
+        if is_register
+        else (
+            "Увійдіть акаунтом, з якого будете <b>купувати</b> "
+            "(buyer-ак власниці / клієнта). Пароль на диск не зберігається — "
+            "лише зашифрована сесія браузера."
+        )
+    )
+    btn = "Зареєструвати і зберегти сесію" if is_register else "Увійти і зберегти сесію"
+    pwd_ac = "new-password" if is_register else "current-password"
     body = f"""
-<h1>Підключити Vinted</h1>
-<p class="hint">Увійдіть акаунтом, з якого будете <b>купувати</b>
-(краще buyer-ак клієнта, не dev). Пароль на диск не зберігається —
-лише зашифрована сесія браузера.</p>
+<h1>{html.escape(title)}</h1>
+<p class="hint">{hint}</p>
 <form method="post" action="/vinted/connect/login" id="f">
   <input type="hidden" name="token" value="{html.escape(token)}"/>
+  <input type="hidden" name="mode" value="{html.escape(mode_norm)}"/>
   <label>Регіон Vinted</label>
   <select name="domain">{options}</select>
   <label>Email</label>
   <input name="email" type="email" autocomplete="username" required/>
   <label>Пароль</label>
-  <input name="password" type="password" autocomplete="current-password" required/>
-  <button type="submit" id="go">Увійти і зберегти сесію</button>
+  <input name="password" type="password" autocomplete="{pwd_ac}" required/>
+  <button type="submit" id="go">{html.escape(btn)}</button>
 </form>
-<p class="hint">Якщо є 2FA/капча — напишіть оператору. RuName eBay клієнту не потрібен.</p>
+<p class="hint">Якщо є 2FA/капча — напишіть оператору.</p>
 <script>
 document.getElementById('f').addEventListener('submit', function() {{
   var b = document.getElementById('go');
@@ -169,7 +207,7 @@ document.getElementById('f').addEventListener('submit', function() {{
 }});
 </script>
 """
-    return _page("Vinted Connect", body)
+    return _page(title, body)
 
 
 @app.post("/vinted/connect/login", response_class=HTMLResponse)
@@ -178,6 +216,7 @@ async def vinted_connect_login(
     domain: str = Form("de"),
     email: str = Form(...),
     password: str = Form(...),
+    mode: str = Form("login"),
 ) -> HTMLResponse:
     chat_id = verify_token(token, config.oauth_state_secret)
     if chat_id is None:
@@ -187,16 +226,20 @@ async def vinted_connect_login(
             400,
         )
 
+    mode_norm = (mode or "login").strip().lower()
+    if mode_norm not in {"login", "register"}:
+        mode_norm = "login"
+
     job_id = token[:24]
     _connect_jobs[job_id] = {"status": "running", "chat_id": chat_id, "message": ""}
 
-    # пароль лише тут → capture → GC
     result = await capture_with_credentials(
         domain=domain.strip().lower(),
         email=email,
         password=password,
+        mode=mode_norm,
     )
-    password = ""  # noqa: F841 — намір очистити посилання
+    password = ""  # noqa: F841
 
     if not result.ok or not result.storage_state:
         _connect_jobs[job_id] = {
@@ -204,13 +247,11 @@ async def vinted_connect_login(
             "chat_id": chat_id,
             "message": result.message,
         }
-        await _notify(
-            chat_id,
-            f"❌ Vinted Connect не вдався: {result.message}",
-        )
+        label = "реєстрація" if mode_norm == "register" else "Connect"
+        await _notify(chat_id, f"❌ Vinted {label} не вдалась: {result.message}")
         return _page(
-            "Помилка логіну",
-            f"<h1 class='err'>Не вдалось увійти</h1>"
+            "Помилка",
+            f"<h1 class='err'>Не вдалось</h1>"
             f"<p>{html.escape(result.message)}</p>"
             "<p>Поверніться в Telegram і спробуйте нове посилання.</p>",
             400,
@@ -238,9 +279,10 @@ async def vinted_connect_login(
         "chat_id": chat_id,
         "message": saved_domain,
     }
+    verb = "зареєстровано і підключено" if mode_norm == "register" else "підключено"
     await _notify(
         chat_id,
-        f"✅ Vinted ({saved_domain}) підключено через Connect. "
+        f"✅ Vinted ({saved_domain}) {verb} через Connect. "
         "Можете перевірити сесію в «Мої акаунти».",
     )
     return _page(
