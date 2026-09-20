@@ -146,6 +146,29 @@ def check_oauth_public(base_url: str) -> None:
         if "522" in msg or "timed out" in msg.lower():
             _info("Типово: Windows Firewall / немає tunnel / DNS не на цей сервер.")
 
+    # Callback без code/state → очікуємо 400 «Некоректний запит» = маршрут живий
+    try:
+        import urllib.error
+        import urllib.request
+
+        cb = base + "/ebay/callback"
+        req = urllib.request.Request(
+            cb,
+            headers={"User-Agent": "marketplace-watcher-healthcheck/1.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            _warn(f"{cb} → HTTP {resp.status} (очікували 400 без params)")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            _ok(f"{cb} → HTTP 400 (маршрут eBay callback OK)")
+        elif exc.code == 522:
+            _fail(f"{cb} → HTTP 522 — тунель/origin; eBay логін у власниці впаде тут")
+        else:
+            _warn(f"{cb} → HTTP {exc.code}: {exc.reason}")
+    except Exception as exc:
+        _fail(f"{cb} — {exc}")
+
 
 def check_proxy(proxy_url: str) -> None:
     print("\n=== VINTED_HTTP_PROXY ===")

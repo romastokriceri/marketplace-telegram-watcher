@@ -120,6 +120,21 @@ def has_account(
     return row is not None
 
 
+def account_usable(
+    chat_id: int,
+    platform: str,
+    encryption_key: str,
+    db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
+) -> bool:
+    """True лише якщо рядок є і токен розшифровується (після ротації ключа — False)."""
+    if not has_account(chat_id, platform, db_path):
+        return False
+    try:
+        return get_account(chat_id, platform, encryption_key, db_path) is not None
+    except Exception:
+        return False
+
+
 def delete_account(
     chat_id: int, platform: str, db_path: str = DEFAULT_ACCOUNTS_DB_PATH
 ) -> None:

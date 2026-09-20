@@ -95,8 +95,9 @@ VINTED_CONSENT_TEXT = (
 
 ACCOUNTS_MENU_TEXT = (
     "🔐 <b>Мої акаунти</b>\n\n"
-    "<b>eBay</b> — офіційний OAuth. Клієнт лише логіниться на eBay; "
-    "RuName налаштовує оператор раз у .env.\n\n"
+    "<b>eBay</b> — офіційний OAuth: логін на eBay → токен у боті. "
+    "Кожен Telegram-акаунт підключає свій eBay окремо "
+    "(власниця = той самий id, що в <code>OWNER_CHAT_ID</code>).\n\n"
     "<b>Vinted</b> — Connect (логін або реєстрація → зашифрована сесія). "
     "«Придбати» йде сесією власниці з <code>OWNER_CHAT_ID</code> / "
     "<code>VINTED_BUYER_CHAT_ID</code>, навіть якщо кнопка в групі."
@@ -452,10 +453,25 @@ def user_row_keyboard(u: access.AccessUser) -> InlineKeyboardMarkup:
 def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup:
     """eBay — OAuth; Vinted — Connect-портал + ops file import."""
     rows = []
-    ebay_linked = accounts_db.has_account(chat_id, "ebay", config.accounts_db_path)
-    if ebay_linked:
+    ebay_ok = accounts_db.account_usable(
+        chat_id, "ebay", config.accounts_encryption_key, config.accounts_db_path
+    )
+    ebay_row = accounts_db.has_account(chat_id, "ebay", config.accounts_db_path)
+    if ebay_ok:
         rows.append(
             [InlineKeyboardButton("✅ eBay підключено", callback_data="account:noop")]
+        )
+        rows.append(
+            [InlineKeyboardButton("🗑 Відключити eBay", callback_data="account:unlink:ebay")]
+        )
+    elif ebay_row:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "⚠️ eBay: сесія пошкоджена — підключити знову",
+                    callback_data="account:ebay:reauth",
+                )
+            ]
         )
         rows.append(
             [InlineKeyboardButton("🗑 Відключити eBay", callback_data="account:unlink:ebay")]
@@ -998,13 +1014,48 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         problem = oauth_config_problem(config) or "Невідома помилка OAuth."
         await _safe_edit_message_text(
             query,
-            "⚠️ <b>eBay OAuth не налаштований</b>\n\n"
+            "⚠️ <b>eBay зараз не можна підключити</b>\n\n"
             f"{html.escape(problem)}\n\n"
-            "Найчастіша причина HTTP 400 <code>invalid_request</code>: "
-            "у <code>EBAY_RU_NAME</code> стоїть URL callback замість RuName, "
-            "або в scope є <code>buy.order</code> без Limited Release від eBay.",
+            "Це налаштування на сервері (оператор). Типові причини:\n"
+            "• OAuth-тунель / публічний URL недоступний (Cloudflare 522)\n"
+            "• RuName в .env — URL замість назви з кабінету eBay\n"
+            "• порожній Client Secret або ключ шифрування\n\n"
+            "Після виправлення знову відкрийте «Мої акаунти».",
             parse_mode="HTML",
             reply_markup=accounts_menu_keyboard(chat_id, config),
+        )
+        return
+
+    if data == "account:ebay:reauth":
+        accounts_db.delete_account(chat_id, "ebay", config.accounts_db_path)
+        problem = oauth_config_problem(config)
+        if problem:
+            await _edit_accounts_menu(
+                query,
+                chat_id,
+                config,
+                "Старий eBay-запис стерто, але підключити знову ще не можна:\n"
+                f"{html.escape(problem)}\n\n" + accounts_menu_text(),
+            )
+            return
+        auth_url = build_authorize_url(chat_id, config)
+        await _safe_edit_message_text(
+            query,
+            "Старий eBay-запис стерто (ключ/токен були нечитабельні).\n"
+            "Натисніть кнопку нижче і пройдіть логін eBay знову.\n\n"
+            + accounts_menu_text(),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("➕ Підключити eBay", url=auth_url)],
+                    [
+                        InlineKeyboardButton(
+                            "⬅️ До акаунтів",
+                            callback_data="account:vinted:consent_no",
+                        )
+                    ],
+                ]
+            ),
         )
         return
 

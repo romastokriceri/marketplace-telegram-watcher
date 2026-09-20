@@ -21,7 +21,7 @@ API_HOSTS = {
     "sandbox": "api.sandbox.ebay.com",
 }
 
-STATE_TTL_SECONDS = 15 * 60
+STATE_TTL_SECONDS = 30 * 60
 DEFAULT_USER_SCOPE = "https://api.ebay.com/oauth/api_scope"
 
 
@@ -62,22 +62,70 @@ def effective_oauth_scope(raw_scope: str) -> str:
 def ru_name_problem(ru_name: str) -> str | None:
     ru = (ru_name or "").strip()
     if not ru:
-        return "EBAY_RU_NAME порожній — у кабінеті eBay (User Tokens) треба створити RuName і вписати його в .env."
+        return (
+            "RuName eBay порожній. У Developer → User Tokens створіть RuName "
+            "і впишіть його назву в .env (не URL)."
+        )
     if ru.lower().startswith("http://") or ru.lower().startswith("https://"):
         return (
-            "EBAY_RU_NAME зараз виглядає як URL. eBay очікує RuName "
-            "(наприклад YourApp-PRD-abc-123), а не https://.../ebay/callback. "
-            "Auth Accepted URL реєструється в кабінеті, у .env йде саме RuName."
+            "У полі RuName зараз URL. Потрібна саме назва RuName "
+            "(наприклад YourApp-PRD-abc-123). Auth Accepted URL "
+            "реєструється лише в кабінеті eBay."
         )
     return None
 
 
 def oauth_config_problem(config: Config) -> str | None:
+    """Повне префлайт-перевіряння перед кнопкою «Підключити eBay»."""
     if not (config.ebay_client_id or "").strip():
-        return "EBAY_CLIENT_ID порожній."
+        return "eBay Client ID порожній (налаштування сервера)."
+    if not (config.ebay_client_secret or "").strip():
+        return "eBay Client Secret порожній (налаштування сервера)."
     if not (config.oauth_state_secret or "").strip():
-        return "OAUTH_STATE_SECRET порожній."
+        return "OAuth state secret порожній (налаштування сервера)."
+    if not (config.oauth_callback_base_url or "").strip():
+        return (
+            "Публічний URL OAuth-сервера порожній. Без нього після логіну "
+            "на eBay браузер не повернеться в бота (часто Cloudflare 522)."
+        )
+    base = config.oauth_callback_base_url.strip().lower()
+    if not (base.startswith("https://") or base.startswith("http://")):
+        return "Публічний URL OAuth має починатись з https://."
+    key = (config.accounts_encryption_key or "").strip()
+    if not key:
+        return (
+            "Ключ шифрування акаунтів порожній — після логіну eBay токен "
+            "не збережеться. Оператор має задати ACCOUNTS_ENCRYPTION_KEY."
+        )
+    try:
+        from cryptography.fernet import Fernet
+
+        Fernet(key.encode())
+    except Exception:
+        return (
+            "Ключ шифрування акаунтів невалідний (не Fernet). "
+            "Згенеруйте новий і оновіть .env на сервері."
+        )
     return ru_name_problem(config.ebay_ru_name)
+
+
+def user_facing_oauth_error(exc: BaseException) -> str:
+    """Короткий текст для власниці без сирих env-імен."""
+    text = str(exc).lower()
+    if "invalid_request" in text or "invalid request" in text:
+        return (
+            "eBay відхилив запит (invalid_request). Найчастіше: "
+            "невірний RuName, у scope зайвий buy.order, або Auth Accepted URL "
+            "у кабінеті не збігається з OAuth-сервером."
+        )
+    if "invalid_client" in text or "unauthorized" in text:
+        return "eBay не прийняв Client ID/Secret. Попросіть оператора перевірити ключі."
+    if "expired" in text or "протух" in text:
+        return "Посилання протухло. У боті знову: Мої акаунти → Підключити eBay."
+    return (
+        "Не вдалось завершити підключення eBay. Спробуйте ще раз у боті. "
+        f"Деталі для оператора: {exc}"
+    )
 
 
 def _sign_state(chat_id: int, secret: str) -> str:

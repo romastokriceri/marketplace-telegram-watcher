@@ -62,21 +62,27 @@ async def ebay_callback(
 ) -> HTMLResponse:
     if error:
         logger.warning("eBay OAuth callback returned error=%s", error)
-        return HTMLResponse(
-            f"<h1>eBay повернув помилку: {error}</h1><p>Поверніться в Telegram і спробуйте ще раз.</p>",
-            status_code=400,
+        await _maybe_notify_declined(state, error)
+        return _page(
+            "Скасовано",
+            f"<h1>eBay: {html.escape(error)}</h1>"
+            "<p>Поверніться в Telegram → Мої акаунти → Підключити eBay.</p>",
+            400,
         )
 
     if not code or not state:
-        return HTMLResponse("<h1>Некоректний запит.</h1>", status_code=400)
+        return _page("Помилка", "<h1>Некоректний запит.</h1>", 400)
 
     chat_id = verify_state(state, config.oauth_state_secret)
     if chat_id is None:
-        return HTMLResponse(
-            "<h1>Посилання недійсне або протухло (15 хв).</h1>"
-            "<p>Поверніться в Telegram і натисніть «Підключити eBay» ще раз.</p>",
-            status_code=400,
+        return _page(
+            "Посилання протухло",
+            "<h1>Посилання недійсне або протухло (30 хв).</h1>"
+            "<p>У Telegram знову: Мої акаунти → Підключити eBay.</p>",
+            400,
         )
+
+    from ebay_oauth import user_facing_oauth_error
 
     try:
         token_data = await exchange_code_for_token(code, config)
@@ -97,36 +103,98 @@ async def ebay_callback(
             )
         except Exception:
             pass
+        msg = user_facing_oauth_error(exc)
+        await _notify(chat_id, f"❌ Не вдалось підключити eBay.\n{msg}")
+        return _page(
+            "Помилка",
+            f"<h1 class='err'>Помилка підключення eBay</h1>"
+            f"<p>{html.escape(msg)}</p>"
+            "<p>Поверніться в Telegram.</p>",
+            502,
+        )
+    except Exception as exc:
+        logger.exception("eBay token exchange failed for chat_id=%s", chat_id)
+        msg = user_facing_oauth_error(exc)
+        await _notify(chat_id, f"❌ Не вдалось підключити eBay.\n{msg}")
+        return _page(
+            "Помилка",
+            "<h1 class='err'>Помилка підключення</h1>"
+            "<p>Поверніться в Telegram і спробуйте ще раз.</p>",
+            502,
+        )
+
+    try:
+        access = token_data["access_token"]
+    except KeyError:
         await _notify(
             chat_id,
-            "❌ Не вдалось підключити eBay-акаунт.\n"
-            f"{exc}\n"
-            "Перевірте, що EBAY_RU_NAME — це RuName з кабінету, не URL, "
-            "і що в scope немає buy.order без дозволу eBay.",
+            "❌ eBay відповів без access_token. Спробуйте Підключити eBay ще раз.",
         )
-        detail = html.escape(str(exc))
-        return HTMLResponse(
-            f"<h1>Помилка підключення eBay</h1><p>{detail}</p>"
-            "<p>Поверніться в Telegram.</p>",
-            status_code=502,
+        return _page(
+            "Помилка",
+            "<h1 class='err'>Неповна відповідь eBay</h1>"
+            "<p>Поверніться в Telegram і спробуйте ще раз.</p>",
+            502,
         )
-    except Exception:
-        logger.exception("eBay token exchange failed for chat_id=%s", chat_id)
-        await _notify(chat_id, "❌ Не вдалось підключити eBay-акаунт. Спробуйте ще раз у боті.")
-        return HTMLResponse("<h1>Помилка підключення.</h1><p>Поверніться в Telegram.</p>", status_code=502)
 
-    accounts_db.save_account(
-        chat_id=chat_id,
-        platform="ebay",
-        access_token=token_data["access_token"],
-        refresh_token=token_data.get("refresh_token"),
-        expires_at=time.time() + token_data.get("expires_in", 0),
-        encryption_key=config.accounts_encryption_key,
-        db_path=config.accounts_db_path,
-    )
+    try:
+        accounts_db.save_account(
+            chat_id=chat_id,
+            platform="ebay",
+            access_token=access,
+            refresh_token=token_data.get("refresh_token"),
+            expires_at=time.time() + float(token_data.get("expires_in") or 0),
+            encryption_key=config.accounts_encryption_key,
+            db_path=config.accounts_db_path,
+        )
+    except Exception as exc:
+        logger.exception("eBay save_account failed chat_id=%s", chat_id)
+        await _notify(
+            chat_id,
+            "❌ eBay логін пройшов, але токен не збережено на сервері. "
+            "Напишіть оператору (ключ шифрування / БД акаунтів).\n"
+            f"Деталі: {exc}",
+        )
+        return _page(
+            "Помилка збереження",
+            "<h1 class='err'>Логін ok, збереження ні</h1>"
+            "<p>Повідомлення вже в Telegram. Оператор має перевірити "
+            "ключ шифрування і шлях до БД.</p>",
+            500,
+        )
 
     await _notify(chat_id, "✅ eBay-акаунт підключено! Тепер повертайтесь у бота.")
-    return HTMLResponse("<h1>✅ Готово</h1><p>Можете закрити цю вкладку і повернутись у Telegram.</p>")
+    return _page(
+        "Готово",
+        "<h1 class='ok'>✅ Готово</h1>"
+        "<p>Можете закрити цю вкладку і повернутись у Telegram.</p>",
+    )
+
+
+@app.get("/ebay/declined", response_class=HTMLResponse)
+async def ebay_declined(
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+) -> HTMLResponse:
+    await _maybe_notify_declined(state, error or "access_denied")
+    return _page(
+        "Скасовано",
+        "<h1>Підключення eBay скасовано</h1>"
+        "<p>Якщо передумаєте — у Telegram: Мої акаунти → Підключити eBay.</p>",
+    )
+
+
+async def _maybe_notify_declined(state: str | None, error: str) -> None:
+    if not state:
+        return
+    chat_id = verify_state(state, config.oauth_state_secret)
+    if chat_id is None:
+        return
+    await _notify(
+        chat_id,
+        f"ℹ️ Підключення eBay скасовано ({error}). "
+        "Можна спробувати знову в «Мої акаунти».",
+    )
 
 
 @app.get("/vinted/connect", response_class=HTMLResponse)
