@@ -829,6 +829,24 @@ def test_link_parsing_roundtrip():
         "price_max": 500.0,
         "category_ids": "31387",
     }
+    assert parse_vinted_link(
+        "https://www.vinted.es/catalog?search_text=nike"
+    )["domain"] == "es"
+    assert parse_vinted_link(
+        "https://www.vinted.it/catalog?search_text=nike"
+    )["domain"] == "it"
+    assert parse_ebay_link(
+        "https://www.ebay.es/sch/i.html?_nkw=omega"
+    )["marketplace"] == "es"
+    assert parse_ebay_link(
+        "https://www.ebay.it/sch/i.html?_nkw=omega"
+    )["marketplace"] == "it"
+    assert parse_vinted_link(
+        "https://www.vinted.pl/catalog?search_text=nike"
+    )["domain"] == "pl"
+    assert parse_ebay_link(
+        "https://www.ebay.pl/sch/i.html?_nkw=omega"
+    )["marketplace"] == "pl"
 
 
 def test_db_watch_lifecycle(tmp_path):

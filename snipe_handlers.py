@@ -56,6 +56,7 @@ EBAY_DOMAIN_TO_MARKETPLACE = {
     "ebay.es": "es",
     "ebay.at": "at",
     "ebay.ch": "ch",
+    "ebay.pl": "pl",
 }
 DEFAULT_MARKETPLACE = "de"
 AWAITING_SNIPE_KEY = "awaiting_snipe"
@@ -69,6 +70,7 @@ _MARKET_CURRENCY = {
     "uk": "GBP",
     "us": "USD",
     "ch": "CHF",
+    "pl": "PLN",
 }
 
 

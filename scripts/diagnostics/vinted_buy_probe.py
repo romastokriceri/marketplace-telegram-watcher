@@ -44,11 +44,14 @@ try:
 except ImportError:
     pass
 
-DOMAINS = ("de", "fr", "uk")
+DOMAINS = ("de", "fr", "uk", "es", "it", "pl")
 HOSTS = {
     "de": "www.vinted.de",
     "fr": "www.vinted.fr",
     "uk": "www.vinted.co.uk",
+    "es": "www.vinted.es",
+    "it": "www.vinted.it",
+    "pl": "www.vinted.pl",
 }
 
 

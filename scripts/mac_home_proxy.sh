@@ -14,11 +14,17 @@
 # На сервері (.env):
 #   VINTED_HTTP_PROXY=http://127.0.0.1:18080
 #
+# Керування:
+#   ./scripts/mac_home_proxy.sh status
+#   ./scripts/mac_home_proxy.sh stop      # зупинити тунель (gost+ssh; LaunchAgent unload)
+#   ./scripts/mac_home_proxy.sh start     # знову підняти (LaunchAgent або foreground)
+#   ./scripts/mac_home_proxy.sh restart
+#
 # Автозапуск при логіні в macOS:
 #   ./scripts/mac_home_proxy.sh install-launchagent
 # Логи: ~/Library/Logs/mac_home_proxy.log
 #
-# Зупинити LaunchAgent:
+# Зупинити LaunchAgent назавжди:
 #   ./scripts/mac_home_proxy.sh uninstall-launchagent
 
 set -uo pipefail
@@ -29,6 +35,7 @@ ENV_FILE="${MAC_PROXY_ENV:-${SCRIPT_DIR}/mac_proxy.env}"
 PLIST_LABEL="com.marketplace.mac-home-proxy"
 PLIST_PATH="${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist"
 LOG_PATH="${HOME}/Library/Logs/mac_home_proxy.log"
+PID_FILE="${HOME}/Library/Logs/mac_home_proxy.pid"
 
 load_env() {
   if [[ -f "$ENV_FILE" ]]; then
@@ -42,13 +49,15 @@ load_env() {
 }
 
 cmd="${1:-}"
-if [[ "$cmd" == "install-launchagent" || "$cmd" == "uninstall-launchagent" ]]; then
-  :
-else
-  load_env
-fi
+case "$cmd" in
+  install-launchagent|uninstall-launchagent|stop|start|restart|status|-h|--help)
+    ;;
+  *)
+    load_env
+    ;;
+esac
 
-REMOTE="${REMOTE:-${1:-}}"
+REMOTE="${REMOTE:-}"
 LOCAL_PORT="${LOCAL_PORT:-8080}"
 REMOTE_PORT="${REMOTE_PORT:-18080}"
 RETRY_SECONDS="${RETRY_SECONDS:-15}"
@@ -66,7 +75,11 @@ SSH_OPTS=(
 
 usage() {
   echo "Usage:"
-  echo "  $0 [user@ua-server]"
+  echo "  $0 [user@ua-server]     # foreground tunnel loop"
+  echo "  $0 status"
+  echo "  $0 stop                 # stop gost/ssh (+ unload LaunchAgent if present)"
+  echo "  $0 start                # start again (LaunchAgent or foreground)"
+  echo "  $0 restart"
   echo "  $0 install-launchagent"
   echo "  $0 uninstall-launchagent"
   echo ""
@@ -75,6 +88,120 @@ usage() {
   echo "  SSH_PASSWORD=...   # optional; better use ssh key"
   echo "  LOCAL_PORT=8080 REMOTE_PORT=18080 RETRY_SECONDS=15"
   echo "  CAFFEINATE=1"
+}
+
+_gui_domain() {
+  echo "gui/$(id -u)"
+}
+
+launchagent_loaded() {
+  launchctl print "$(_gui_domain)/${PLIST_LABEL}" >/dev/null 2>&1
+}
+
+_pids_matching() {
+  pgrep -f "$1" 2>/dev/null || true
+}
+
+status_bridge() {
+  load_env
+  local la="no" gost_pids ssh_pids
+  if [[ -f "$PLIST_PATH" ]]; then
+    if launchagent_loaded; then
+      la="loaded"
+    else
+      la="installed-but-unloaded"
+    fi
+  fi
+  gost_pids="$(_pids_matching "gost -L http://127.0.0.1:${LOCAL_PORT}")"
+  ssh_pids="$(_pids_matching "ssh .* -R 127.0.0.1:${REMOTE_PORT}:")"
+  echo "LaunchAgent: ${la} (${PLIST_LABEL})"
+  echo "LOCAL_PORT=${LOCAL_PORT}  REMOTE_PORT=${REMOTE_PORT}  REMOTE=${REMOTE:-?}"
+  if [[ -n "$gost_pids" ]]; then
+    echo "gost: running (pid ${gost_pids})"
+  else
+    echo "gost: stopped"
+  fi
+  if [[ -n "$ssh_pids" ]]; then
+    echo "ssh reverse: running (pid ${ssh_pids})"
+  else
+    echo "ssh reverse: stopped"
+  fi
+  if [[ -n "$gost_pids" && -n "$ssh_pids" ]]; then
+    echo "Overall: UP — server should see VINTED_HTTP_PROXY=http://127.0.0.1:${REMOTE_PORT}"
+    return 0
+  fi
+  echo "Overall: DOWN — bot will use Webshare pool if configured"
+  return 1
+}
+
+stop_bridge() {
+  load_env
+  echo "Stopping Mac→UA proxy bridge…"
+
+  # Тимчасово зняти LaunchAgent (plist лишається — start знову підхопить)
+  if [[ -f "$PLIST_PATH" ]] && launchagent_loaded; then
+    launchctl bootout "$(_gui_domain)/${PLIST_LABEL}" 2>/dev/null || true
+    echo "LaunchAgent unloaded (plist kept for start)."
+  fi
+
+  local p
+  for p in $(_pids_matching "ssh .* -R 127.0.0.1:${REMOTE_PORT}:"); do
+    kill "$p" 2>/dev/null || true
+  done
+  for p in $(_pids_matching "mac_home_proxy.sh"); do
+    if [[ "$p" != "$$" && "$p" != "$PPID" ]]; then
+      kill "$p" 2>/dev/null || true
+    fi
+  done
+  for p in $(_pids_matching "gost -L http://127.0.0.1:${LOCAL_PORT}"); do
+    kill "$p" 2>/dev/null || true
+  done
+  for p in $(_pids_matching "caffeinate -i .*mac_home_proxy"); do
+    kill "$p" 2>/dev/null || true
+  done
+
+  sleep 0.5
+  for p in $(_pids_matching "ssh .* -R 127.0.0.1:${REMOTE_PORT}:") \
+           $(_pids_matching "gost -L http://127.0.0.1:${LOCAL_PORT}"); do
+    kill -9 "$p" 2>/dev/null || true
+  done
+
+  rm -f "$PID_FILE"
+  echo "Stopped. Bot can keep running on Webshare pool."
+  status_bridge || true
+}
+
+start_bridge() {
+  load_env
+  if [[ -z "${REMOTE:-}" ]]; then
+    echo "Set REMOTE in $ENV_FILE first."
+    exit 1
+  fi
+
+  local g s
+  g="$(_pids_matching "gost -L http://127.0.0.1:${LOCAL_PORT}")"
+  s="$(_pids_matching "ssh .* -R 127.0.0.1:${REMOTE_PORT}:")"
+  if [[ -n "$g" && -n "$s" ]]; then
+    echo "Already running."
+    status_bridge
+    return 0
+  fi
+
+  if [[ -f "$PLIST_PATH" ]]; then
+    echo "Starting via LaunchAgent…"
+    launchctl bootstrap "$(_gui_domain)" "$PLIST_PATH" 2>/dev/null || true
+    launchctl enable "$(_gui_domain)/${PLIST_LABEL}" 2>/dev/null || true
+    launchctl kickstart -k "$(_gui_domain)/${PLIST_LABEL}" 2>/dev/null \
+      || launchctl start "$PLIST_LABEL" 2>/dev/null || true
+    sleep 1.5
+    status_bridge || true
+    echo "Logs: $LOG_PATH"
+    return 0
+  fi
+
+  echo "No LaunchAgent — starting foreground (Ctrl+C to stop)."
+  echo "For background: $0 install-launchagent"
+  exec "$0" "$REMOTE"
 }
 
 install_launchagent() {
@@ -120,17 +247,20 @@ install_launchagent() {
 </dict>
 </plist>
 EOF
-  launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
-  launchctl enable "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || true
-  launchctl kickstart -k "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || launchctl start "$PLIST_LABEL"
+  launchctl bootout "$(_gui_domain)/${PLIST_LABEL}" 2>/dev/null || true
+  launchctl bootstrap "$(_gui_domain)" "$PLIST_PATH"
+  launchctl enable "$(_gui_domain)/${PLIST_LABEL}" 2>/dev/null || true
+  launchctl kickstart -k "$(_gui_domain)/${PLIST_LABEL}" 2>/dev/null || launchctl start "$PLIST_LABEL"
   echo "Installed LaunchAgent: $PLIST_PATH"
   echo "Logs: $LOG_PATH"
-  echo "Stop: $0 uninstall-launchagent"
+  echo "Stop temporarily: $0 stop"
+  echo "Start again:      $0 start"
+  echo "Remove forever:   $0 uninstall-launchagent"
 }
 
 uninstall_launchagent() {
-  launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || true
+  stop_bridge 2>/dev/null || true
+  launchctl bootout "$(_gui_domain)/${PLIST_LABEL}" 2>/dev/null || true
   rm -f "$PLIST_PATH"
   echo "Removed LaunchAgent ${PLIST_LABEL}"
 }
@@ -142,6 +272,24 @@ fi
 if [[ "${1:-}" == "uninstall-launchagent" ]]; then
   uninstall_launchagent
   exit 0
+fi
+if [[ "${1:-}" == "stop" ]]; then
+  stop_bridge
+  exit 0
+fi
+if [[ "${1:-}" == "start" ]]; then
+  start_bridge
+  exit 0
+fi
+if [[ "${1:-}" == "restart" ]]; then
+  stop_bridge
+  sleep 1
+  start_bridge
+  exit 0
+fi
+if [[ "${1:-}" == "status" ]]; then
+  status_bridge
+  exit $?
 fi
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   usage
@@ -190,6 +338,7 @@ ensure_gost() {
   echo "$(date '+%F %T') Starting gost on 127.0.0.1:${LOCAL_PORT}"
   gost -L "http://127.0.0.1:${LOCAL_PORT}" &
   GOST_PID=$!
+  echo "$$" >"$PID_FILE" 2>/dev/null || true
   sleep 0.4
   if ! kill -0 "$GOST_PID" 2>/dev/null; then
     echo "gost failed to start"
@@ -200,7 +349,7 @@ ensure_gost() {
 run_bridge_loop() {
   echo "SSH reverse tunnel → ${REMOTE}  remote:127.0.0.1:${REMOTE_PORT} → local:${LOCAL_PORT}"
   echo "Server .env: VINTED_HTTP_PROXY=http://127.0.0.1:${REMOTE_PORT}"
-  echo "Reconnect every ${RETRY_SECONDS}s on drop. Ctrl+C to stop."
+  echo "Reconnect every ${RETRY_SECONDS}s on drop. Ctrl+C to stop — or: $0 stop"
   echo
 
   while true; do

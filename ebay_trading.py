@@ -25,6 +25,7 @@ SITE_IDS_BY_MARKETPLACE = {
     "es": "186",
     "at": "16",
     "ch": "193",
+    "pl": "212",
 }
 DEFAULT_SITE_ID = "77"
 
@@ -37,6 +38,7 @@ EBAY_HOST_BY_MARKETPLACE = {
     "es": "www.ebay.es",
     "at": "www.ebay.at",
     "ch": "www.ebay.ch",
+    "pl": "www.ebay.pl",
 }
 
 

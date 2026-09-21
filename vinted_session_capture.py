@@ -26,6 +26,9 @@ DOMAIN_HOSTS = {
     "fr": "vinted.fr",
     "uk": "vinted.co.uk",
     "us": "vinted.com",
+    "es": "vinted.es",
+    "it": "vinted.it",
+    "pl": "vinted.pl",
 }
 
 DOMAIN_LOCALES = {
@@ -33,6 +36,9 @@ DOMAIN_LOCALES = {
     "fr": "fr-FR",
     "uk": "en-GB",
     "us": "en-US",
+    "es": "es-ES",
+    "it": "it-IT",
+    "pl": "pl-PL",
 }
 
 LOGGED_IN_SELECTORS = (
@@ -153,6 +159,13 @@ _LOGIN_EMAIL_CLICKS = (
     "a:has-text('Mit E-Mail anmelden')",
     "button:has-text('Continuer avec une adresse e-mail')",
     "button:has-text('Se connecter avec une adresse e-mail')",
+    "button:has-text('Continuar con email')",
+    "button:has-text('Continuar con el email')",
+    "button:has-text('Inicia sesión con el email')",
+    "button:has-text('Accedi con email')",
+    "button:has-text('Continua con email')",
+    "button:has-text('Zaloguj się przez e-mail')",
+    "button:has-text('Kontynuuj przez e-mail')",
     "button:has-text('Continue with Email')",
     "button:has-text('E-Mail')",
     "button:has-text('e-mail')",
@@ -173,6 +186,13 @@ _REGISTER_EMAIL_CLICKS = (
     "a:has-text('mit E-Mail')",
     "button:has-text('Mit E-Mail registrieren')",
     "button:has-text('S’inscrire avec une adresse e-mail')",
+    "a:has-text('regístrate con tu email')",
+    "button:has-text('Regístrate con email')",
+    "a:has-text('registrati con email')",
+    "button:has-text('Registrati con email')",
+    "a:has-text('zarejestruj się przez e-mail')",
+    "button:has-text('Zarejestruj się przez e-mail')",
+    "button:has-text('Kontynuuj przez e-mail')",
     "button:has-text('E-Mail')",
     "button:has-text('email')",
 )

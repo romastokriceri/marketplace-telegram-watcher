@@ -257,7 +257,7 @@ def check_vinted_domains() -> None:
         from vinted_parser import VintedParser
 
         p = VintedParser()
-        for domain in ("de", "fr", "uk"):
+        for domain in ("de", "fr", "uk", "es", "it", "pl"):
             ok = p._bootstrap_session(domain, force=True)
             cooling = p._is_cooling(domain)
             if ok:

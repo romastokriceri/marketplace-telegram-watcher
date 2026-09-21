@@ -195,7 +195,7 @@ async def probe_vinted_http(domains: list[str] | None = None) -> list[ProbeResul
         "uk": "www.vinted.co.uk",
         "us": "www.vinted.com",
     }
-    codes = domains or ["de", "fr", "uk"]
+    codes = domains or ["de", "fr", "uk", "es", "it", "pl"]
     results: list[ProbeResult] = []
 
     import urllib.error
@@ -258,9 +258,9 @@ async def _vinted_domains_from_watches(db_path: str) -> list[str]:
             except Exception:
                 params = {}
             domains.add(str(params.get("domain") or "de").lower())
-        return sorted(domains) or ["de", "fr", "uk"]
+        return sorted(domains) or ["de", "fr", "uk", "es", "it", "pl"]
     except Exception:
-        return ["de", "fr", "uk"]
+        return ["de", "fr", "uk", "es", "it", "pl"]
 
 
 async def probe_active_watches(db_path: str) -> ProbeResult:

@@ -235,12 +235,18 @@ class VintedParser(Parser):
         "fr": "vinted.fr",
         "uk": "vinted.co.uk",
         "us": "vinted.com",
+        "es": "vinted.es",
+        "it": "vinted.it",
+        "pl": "vinted.pl",
     }
     ACCEPT_LANGUAGE = {
         "de": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
         "fr": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
         "uk": "en-GB,en;q=0.9",
         "us": "en-US,en;q=0.9",
+        "es": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
+        "it": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
+        "pl": "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7",
     }
     DEFAULT_DOMAIN = "de"
     DEFAULT_429_COOLDOWN_SECONDS = 30.0
@@ -1362,6 +1368,9 @@ class VintedParser(Parser):
             "fr": "fr-FR",
             "uk": "en-GB",
             "us": "en-US",
+            "es": "es-ES",
+            "it": "it-IT",
+            "pl": "pl-PL",
         }.get(domain, "de-DE")
         proxy = self._current_proxy_url()
         launch_kwargs: dict = {"headless": True}

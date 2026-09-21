@@ -47,6 +47,8 @@ _EBAY_PAY_HOST_BY_SITE = {
     "www.ebay.it": "pay.ebay.it",
     "ebay.es": "pay.ebay.es",
     "www.ebay.es": "pay.ebay.es",
+    "ebay.pl": "pay.ebay.pl",
+    "www.ebay.pl": "pay.ebay.pl",
     "ebay.at": "pay.ebay.at",
     "www.ebay.at": "pay.ebay.at",
     "ebay.ch": "pay.ebay.ch",
@@ -336,6 +338,8 @@ def _ebay_marketplace_from_item(item: Item) -> str:
         "ebay.it": "it",
         "www.ebay.es": "es",
         "ebay.es": "es",
+        "www.ebay.pl": "pl",
+        "ebay.pl": "pl",
     }
     return mapping.get(host, "de")
 

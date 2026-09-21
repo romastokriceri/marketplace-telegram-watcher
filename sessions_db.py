@@ -31,6 +31,9 @@ COOKIE_HOST_TO_DOMAIN = {
     "vinted.fr": "fr",
     "vinted.co.uk": "uk",
     "vinted.com": "us",
+    "vinted.es": "es",
+    "vinted.it": "it",
+    "vinted.pl": "pl",
 }
 
 
@@ -295,7 +298,7 @@ def infer_vinted_domain(storage_state: dict) -> str:
         if domain:
             return domain
     raise SessionImportError(
-        "у файлі немає cookie з доменом vinted.de / .fr / .co.uk / .com"
+        "у файлі немає cookie з доменом vinted.de / .fr / .co.uk / .com / .es / .it / .pl"
     )
 
 

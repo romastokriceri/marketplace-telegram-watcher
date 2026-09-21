@@ -18,6 +18,12 @@ def _state(host: str = ".vinted.de") -> dict:
     }
 
 
+def test_infer_es_it_domains():
+    assert sessions_db.infer_vinted_domain(_state(".vinted.es")) == "es"
+    assert sessions_db.infer_vinted_domain(_state(".vinted.it")) == "it"
+    assert sessions_db.infer_vinted_domain(_state(".vinted.pl")) == "pl"
+
+
 def test_consent_then_import_roundtrip(tmp_path):
     db = str(tmp_path / "accounts.db")
     key = _key()

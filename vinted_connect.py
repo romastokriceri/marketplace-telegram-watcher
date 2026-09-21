@@ -21,6 +21,9 @@ DOMAIN_HOSTS = {
     "fr": "vinted.fr",
     "uk": "vinted.co.uk",
     "us": "vinted.com",
+    "es": "vinted.es",
+    "it": "vinted.it",
+    "pl": "vinted.pl",
 }
 
 

@@ -58,6 +58,9 @@ class EbayParser(Parser):
         "uk": "EBAY_GB",
         "fr": "EBAY_FR",
         "us": "EBAY_US",
+        "es": "EBAY_ES",
+        "it": "EBAY_IT",
+        "pl": "EBAY_PL",
     }
     DEFAULT_MARKETPLACE_ID = "EBAY_US"
 
@@ -68,6 +71,9 @@ class EbayParser(Parser):
         "EBAY_GB": "www.ebay.co.uk",
         "EBAY_FR": "www.ebay.fr",
         "EBAY_US": "www.ebay.com",
+        "EBAY_ES": "www.ebay.es",
+        "EBAY_IT": "www.ebay.it",
+        "EBAY_PL": "www.ebay.pl",
     }
 
     # 10.09.2026: без явного sort Browse API повертає Best Match — той самий

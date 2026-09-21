@@ -57,6 +57,12 @@ VINTED_HOST_TO_DOMAIN = {
     "www.vinted.co.uk": "uk",
     "vinted.com": "us",
     "www.vinted.com": "us",
+    "vinted.es": "es",
+    "www.vinted.es": "es",
+    "vinted.it": "it",
+    "www.vinted.it": "it",
+    "vinted.pl": "pl",
+    "www.vinted.pl": "pl",
 }
 
 EBAY_HOST_TO_MARKET = {
@@ -68,6 +74,12 @@ EBAY_HOST_TO_MARKET = {
     "www.ebay.fr": "fr",
     "ebay.com": "us",
     "www.ebay.com": "us",
+    "ebay.es": "es",
+    "www.ebay.es": "es",
+    "ebay.it": "it",
+    "www.ebay.it": "it",
+    "ebay.pl": "pl",
+    "www.ebay.pl": "pl",
 }
 
 MENU_NEW_SEARCH = "🔎 Новий пошук"

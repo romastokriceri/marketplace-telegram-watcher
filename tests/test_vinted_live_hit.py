@@ -52,7 +52,15 @@ def test_homepage_via_browser_proxy_not_datadome():
         pytest.skip("no browser proxy")
 
     domain = (os.getenv("VINTED_LIVE_DOMAIN") or "de").strip() or "de"
-    hosts = {"de": "www.vinted.de", "fr": "www.vinted.fr", "uk": "www.vinted.co.uk"}
+    hosts = {
+        "de": "www.vinted.de",
+        "fr": "www.vinted.fr",
+        "uk": "www.vinted.co.uk",
+        "es": "www.vinted.es",
+        "it": "www.vinted.it",
+        "pl": "www.vinted.pl",
+        "us": "www.vinted.com",
+    }
     url = f"https://{hosts.get(domain, hosts['de'])}/"
 
     try:
