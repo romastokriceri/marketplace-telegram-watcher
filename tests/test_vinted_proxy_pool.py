@@ -8,6 +8,42 @@ from vinted_proxy_pool import (
 )
 
 
+def test_clear_sets_manual_and_blocks_url_refresh(tmp_path, monkeypatch):
+    from vinted_proxy_pool import (
+        clear_proxy_list,
+        ensure_fresh_proxy_list,
+        load_proxy_urls,
+        proxy_list_is_manual,
+        save_proxy_list_manual,
+    )
+
+    path = tmp_path / "proxies.txt"
+    monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
+    monkeypatch.setenv("VINTED_PROXY_LIST_URL", "https://example.test/old10")
+    monkeypatch.setenv("VINTED_PROXY_LIST_AUTO", "1")
+    monkeypatch.delenv("VINTED_HTTP_PROXY", raising=False)
+
+    path.write_text("1.1.1.1:1:u:p\n" * 10, encoding="utf-8")
+    clear_proxy_list(path)
+    assert load_proxy_urls(path) == []
+    assert proxy_list_is_manual(path)
+
+    called = {"n": 0}
+
+    def _fake_download(url=None, path=None):
+        called["n"] += 1
+        return 10
+
+    monkeypatch.setattr("vinted_proxy_pool.download_proxy_list", _fake_download)
+    assert ensure_fresh_proxy_list(force=False) is None
+    assert called["n"] == 0
+
+    n = save_proxy_list_manual("9.9.9.9:8000:a:b\n8.8.8.8:8000:a:b\n", path)
+    assert n == 2
+    assert proxy_list_is_manual(path)
+    assert len(load_proxy_urls(path)) == 2
+
+
 def test_clear_proxy_list(tmp_path, monkeypatch):
     from vinted_proxy_pool import clear_proxy_list, load_proxy_urls
 

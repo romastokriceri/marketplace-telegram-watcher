@@ -28,12 +28,48 @@ from urllib.parse import urlparse
 logger = logging.getLogger(__name__)
 
 DEFAULT_LIST_PATH = "data/vinted_proxies.txt"
+MANUAL_STAMP_NAME = "vinted_proxies.manual"
 # Дешевий HTTP endpoint для CONNECT/GET через проксі (не Vinted — лише «живий?»).
 _PROBE_URL = os.getenv("VINTED_PROXY_PROBE_URL", "http://1.1.1.1/").strip() or "http://1.1.1.1/"
 
 
 def _list_path() -> Path:
     return Path(os.getenv("VINTED_PROXY_LIST_PATH", DEFAULT_LIST_PATH).strip() or DEFAULT_LIST_PATH)
+
+
+def _manual_stamp_path(path: Path | None = None) -> Path:
+    p = path or _list_path()
+    return p.parent / MANUAL_STAMP_NAME
+
+
+def proxy_list_is_manual(path: Path | None = None) -> bool:
+    """Ручний список (clear/upload) — URL не перезаписує, поки не /refresh."""
+    if os.getenv("VINTED_PROXY_LIST_AUTO", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return True
+    return _manual_stamp_path(path).is_file()
+
+
+def mark_proxy_list_manual(path: Path | None = None) -> None:
+    stamp = _manual_stamp_path(path)
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(
+        "manual — VINTED_PROXY_LIST_URL skipped until /vinted_proxies refresh\n",
+        encoding="utf-8",
+    )
+
+
+def clear_proxy_list_manual_stamp(path: Path | None = None) -> None:
+    stamp = _manual_stamp_path(path)
+    try:
+        stamp.unlink(missing_ok=True)
+    except TypeError:
+        if stamp.is_file():
+            stamp.unlink()
 
 
 def _list_url() -> str:
@@ -220,17 +256,25 @@ def save_proxy_list_text(text: str, path: Path | None = None) -> int:
 
 
 def clear_proxy_list(path: Path | None = None) -> None:
-    """Стирає файл пулу (старі IP) і скидає pool у RAM."""
+    """Стирає файл пулу (старі IP), ставить manual-stamp, скидає pool у RAM."""
     path = path or _list_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("", encoding="utf-8")
-    logger.info("Cleared proxy list %s", path)
+    mark_proxy_list_manual(path)
+    logger.info("Cleared proxy list %s (manual mode)", path)
     pool = _POOL
     if pool is not None:
         try:
             pool.reload()
         except Exception:
             logger.exception("Proxy pool reload after clear failed")
+
+
+def save_proxy_list_manual(text: str, path: Path | None = None) -> int:
+    """Upload з Telegram: зберігає файл і блокує авто-overwrite з URL."""
+    n = save_proxy_list_text(text, path)
+    mark_proxy_list_manual(path)
+    return n
 
 
 def download_proxy_list(url: str | None = None, path: Path | None = None) -> int:
@@ -255,6 +299,8 @@ def download_proxy_list(url: str | None = None, path: Path | None = None) -> int
             "Proxy download: 0 parsed lines — перевір URL / формат "
             "(очікується host:port:user:pass)"
         )
+    # Явний refresh з URL — знімаємо manual stamp
+    clear_proxy_list_manual_stamp(path)
     return n
 
 
@@ -266,9 +312,31 @@ def file_age_hours(path: Path | None = None) -> float | None:
 
 
 def ensure_fresh_proxy_list(*, force: bool = False) -> int | None:
-    """Якщо є VINTED_PROXY_LIST_URL — скачати при відсутності/старості файлу."""
+    """Якщо є VINTED_PROXY_LIST_URL — скачати при відсутності/старості файлу.
+
+    Не перезаписує ручний список (clear/upload / VINTED_PROXY_LIST_AUTO=0),
+    окрім force=True (команда refresh).
+    """
     url = _list_url()
     if not url:
+        return None
+    if not force and proxy_list_is_manual():
+        logger.info(
+            "Vinted proxy list in manual mode — skip VINTED_PROXY_LIST_URL "
+            "(refresh to unlock)"
+        )
+        return None
+    path = _list_path()
+    # Порожній файл після clear — не тягнути старий URL без force
+    if (
+        not force
+        and path.is_file()
+        and not load_proxy_urls(path)
+    ):
+        logger.info(
+            "Vinted proxy list file empty — skip auto URL download "
+            "(upload 2 proxies or /vinted_proxies refresh)"
+        )
         return None
     age = file_age_hours()
     max_age = _max_age_hours()
@@ -442,9 +510,7 @@ class VintedProxyPool:
             start = self._index
             n = len(pool_snapshot)
         if n == 0:
-            # Немає пулу — спробувати preferred навіть якщо cache казав dead
-            # (короткий re-check уже був у _preferred_ready)
-            return preferred_proxy_url()
+            return None
 
         for i in range(n):
             with self._lock:
@@ -537,6 +603,7 @@ class VintedProxyPool:
             "preferred_tcp": pref_tcp,
             "path": str(_list_path()),
             "url_configured": bool(_list_url()),
+            "manual": proxy_list_is_manual(),
             "file_age_hours": file_age_hours(),
             "current": _redact(current or ""),
         }

@@ -453,6 +453,11 @@ def start_nightly_extractor_scheduler(config: Config) -> AsyncIOScheduler:
             import vinted_proxy_pool as vpp
 
             try:
+                if vpp.proxy_list_is_manual():
+                    logger.info(
+                        "Daily Vinted proxy refresh skipped (manual list)"
+                    )
+                    return
                 n = await asyncio.to_thread(vpp.ensure_fresh_proxy_list, force=True)
                 logger.info("Daily Vinted proxy refresh: %s", n)
             except Exception:

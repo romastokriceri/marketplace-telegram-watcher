@@ -1456,11 +1456,18 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         await asyncio.to_thread(vpp.clear_proxy_list)
         st = vpp.get_pool().status()
         await update.effective_message.reply_text(
-            "🗑 Старий пул стерто.\n"
-            f"Pool ready: {st['ready']}/{st['total']}\n\n"
-            "Далі: <code>/vinted_proxies upload</code> + .txt з 2 новими "
-            "residential, або <code>/vinted_proxies refresh</code> якщо "
-            "в .env є VINTED_PROXY_LIST_URL.",
+            "🗑 Старий пул стерто + <b>manual mode</b> "
+            "(URL більше не перезапише список при рестарті).\n"
+            f"Pool: {st['ready']}/{st['total']}\n\n"
+            "Обов’язково зараз:\n"
+            "1) <code>/vinted_proxies upload</code>\n"
+            "2) надішли .txt з <b>2 новими</b> рядками "
+            "<code>IP:PORT:USER:PASS</code>\n"
+            "3) <code>/vinted_proxies</code> → ready має бути 1–2\n"
+            "4) нове Connect\n\n"
+            "Якщо знову з’являться 10 старих — в .env закоментуй "
+            "<code>VINTED_PROXY_LIST_URL</code> або постав "
+            "<code>VINTED_PROXY_LIST_AUTO=0</code>.",
             parse_mode="HTML",
         )
         return
@@ -1487,20 +1494,30 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         if st.get("preferred")
         else "—"
     )
+    manual_s = "yes (URL не перезаписує)" if st.get("manual") else "no"
+    warn = ""
+    if st["ready"] == 0:
+        warn = (
+            "\n\n⚠️ <b>ready=0 — Connect не працюватиме</b>\n"
+            "Mac 🔴 і пул мертвий. Зроби:\n"
+            "<code>/vinted_proxies clear</code> → "
+            "<code>/vinted_proxies upload</code> → .txt з 2 новими IP.\n"
+            "Закоменуй <code>VINTED_HTTP_PROXY</code> поки Mac off."
+        )
     await update.effective_message.reply_text(
         "🌐 <b>Vinted proxy pool</b>\n"
         f"Mac/preferred: {pref_s}\n"
         f"Pool ready: {st['ready']}/{st['total']}\n"
         f"Current: <code>{st['current'] or '—'}</code>\n"
         f"File: <code>{st['path']}</code> (age {age_s})\n"
-        f"URL in .env: {'yes' if st.get('url_configured') else 'no'}\n\n"
-        "Авто: старт + щодня з <code>VINTED_PROXY_LIST_URL</code>.\n"
-        "Якщо Mac-тунель мертвий — трафік через живі з пулу; "
-        "коли знову слухає — preferred повертається сам.\n"
-        "<code>/vinted_proxies refresh</code> — зараз з URL\n"
-        "<code>/vinted_proxies clear</code> — стерти старий пул\n"
-        "<code>/vinted_proxies upload</code> — файл вручну\n"
-        "<code>/vinted_proxies cancel</code>",
+        f"URL in .env: {'yes' if st.get('url_configured') else 'no'}\n"
+        f"Manual list: {manual_s}\n\n"
+        "Авто URL вимкнено в manual mode (після clear/upload).\n"
+        "<code>/vinted_proxies refresh</code> — знову з URL (знімає manual)\n"
+        "<code>/vinted_proxies clear</code> — стерти + manual\n"
+        "<code>/vinted_proxies upload</code> — 2 нові IP\n"
+        "<code>/vinted_proxies cancel</code>"
+        f"{warn}",
         parse_mode="HTML",
     )
 
@@ -1524,13 +1541,22 @@ async def vinted_proxies_document(update: Update, context: ContextTypes.DEFAULT_
         tg_file = await doc.get_file()
         raw = await tg_file.download_as_bytearray()
         text = bytes(raw).decode("utf-8", errors="replace")
-        n = vpp.save_proxy_list_text(text)
+        n = vpp.save_proxy_list_manual(text)
         context.user_data.pop("awaiting_vinted_proxies", None)
         st = vpp.get_pool().status()
+        hint = ""
+        if st["ready"] == 0 and st["total"] > 0:
+            hint = (
+                "\n⚠️ Усі пробилися як мертві (402/timeout). "
+                "Перевір residential план / логін-пароль."
+            )
+        elif st["total"] == 0:
+            hint = "\n⚠️ 0 рядків розпізнано — формат IP:PORT:USER:PASS"
         await update.effective_message.reply_text(
-            f"✅ Proxy list оновлено: {n} валідних.\n"
-            f"Ready {st['ready']}/{st['total']}\n"
-            f"<code>{st['path']}</code>",
+            f"✅ Proxy list (manual): {n} валідних.\n"
+            f"Ready {st['ready']}/{st['total']} · manual={'yes' if st.get('manual') else 'no'}\n"
+            f"<code>{st['path']}</code>"
+            f"{hint}",
             parse_mode="HTML",
         )
     except Exception as exc:
