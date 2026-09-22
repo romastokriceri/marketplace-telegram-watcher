@@ -219,6 +219,20 @@ def save_proxy_list_text(text: str, path: Path | None = None) -> int:
     return len(urls)
 
 
+def clear_proxy_list(path: Path | None = None) -> None:
+    """Стирає файл пулу (старі IP) і скидає pool у RAM."""
+    path = path or _list_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    logger.info("Cleared proxy list %s", path)
+    pool = _POOL
+    if pool is not None:
+        try:
+            pool.reload()
+        except Exception:
+            logger.exception("Proxy pool reload after clear failed")
+
+
 def download_proxy_list(url: str | None = None, path: Path | None = None) -> int:
     """GET Webshare (або інший) download URL → файл. Токен уже в шляху URL."""
     url = (url or _list_url()).strip()

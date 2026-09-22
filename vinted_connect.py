@@ -26,6 +26,19 @@ DOMAIN_HOSTS = {
     "pl": "vinted.pl",
 }
 
+# Офіційна реєстрація в браузері (не Playwright Connect).
+SIGNUP_PATH = "/member/signup/select_type?ref_url=%2F"
+
+
+def signup_url(domain: str) -> str:
+    host = DOMAIN_HOSTS.get((domain or "").strip().lower(), DOMAIN_HOSTS["de"])
+    return f"https://www.{host}{SIGNUP_PATH}"
+
+
+def signup_urls() -> list[tuple[str, str]]:
+    """[(code, url), ...] для кнопок у Telegram."""
+    return [(code, signup_url(code)) for code in DOMAIN_HOSTS]
+
 
 def connect_config_problem(config: Config) -> str | None:
     if not (config.oauth_state_secret or "").strip():

@@ -33,9 +33,15 @@ def test_build_connect_url():
     url = build_connect_url(99, cfg)  # type: ignore[arg-type]
     assert url.startswith("https://connect.example/vinted/connect?token=")
     assert "mode=login" in url
-    url_reg = build_connect_url(99, cfg, mode="register")  # type: ignore[arg-type]
-    assert "mode=register" in url_reg
 
+
+def test_signup_urls_cover_new_regions():
+    from vinted_connect import signup_url, signup_urls
+
+    urls = dict(signup_urls())
+    assert "pl" in urls and "vinted.pl" in urls["pl"]
+    assert "es" in urls and signup_url("es").startswith("https://www.vinted.es/")
+    assert "it" in urls
 
 def test_import_storage_state_dict(tmp_path):
     key = Fernet.generate_key().decode()

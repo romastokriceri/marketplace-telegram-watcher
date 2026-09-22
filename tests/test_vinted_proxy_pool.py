@@ -8,6 +8,19 @@ from vinted_proxy_pool import (
 )
 
 
+def test_clear_proxy_list(tmp_path, monkeypatch):
+    from vinted_proxy_pool import clear_proxy_list, load_proxy_urls
+
+    path = tmp_path / "proxies.txt"
+    monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
+    monkeypatch.delenv("VINTED_HTTP_PROXY", raising=False)
+    monkeypatch.delenv("VINTED_PROXY_LIST_URL", raising=False)
+    path.write_text("1.1.1.1:1000:u:p\n2.2.2.2:2000:u:p\n", encoding="utf-8")
+    assert len(load_proxy_urls(path)) == 2
+    clear_proxy_list(path)
+    assert load_proxy_urls(path) == []
+
+
 def test_parse_webshare_line():
     url = parse_proxy_line("31.59.20.176:6754:ntlsfwwb:secret")
     assert url == "http://ntlsfwwb:secret@31.59.20.176:6754"

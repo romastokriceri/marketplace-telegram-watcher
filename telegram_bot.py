@@ -107,12 +107,15 @@ VINTED_CONSENT_TEXT = (
 
 ACCOUNTS_MENU_TEXT = (
     "🔐 <b>Мої акаунти</b>\n\n"
-    "<b>eBay</b> — офіційний OAuth: логін на eBay → токен у боті. "
-    "Кожен Telegram-акаунт підключає свій eBay окремо "
-    "(власниця = той самий id, що в <code>OWNER_CHAT_ID</code>).\n\n"
-    "<b>Vinted</b> — Connect (логін або реєстрація → зашифрована сесія). "
-    "«Придбати» йде сесією власниці з <code>OWNER_CHAT_ID</code> / "
-    "<code>VINTED_BUYER_CHAT_ID</code>, навіть якщо кнопка в групі."
+    "<b>eBay</b> — OAuth: увійти на eBay → токен у боті. "
+    "Новий акаунт створюй на <code>ebay.de</code> / <code>ebay.pl</code> тощо "
+    "у звичайному браузері, потім сюди лише «Підключити eBay». "
+    "Снайп бере токен з <code>OWNER_CHAT_ID</code> або "
+    "<code>OWNER_CLIENT_CHAT_ID</code> (ти + власниця).\n\n"
+    "<b>Vinted</b> — Connect лише <b>логін</b> (зашифрована сесія). "
+    "Реєстрація — на сайті Vinted у браузері, потім Connect → Увійти. "
+    "«Придбати» / снайп-сесія: <code>OWNER_CHAT_ID</code> / "
+    "<code>OWNER_CLIENT_CHAT_ID</code> / <code>VINTED_BUYER_CHAT_ID</code>."
 )
 
 
@@ -1121,7 +1124,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         sessions_db.record_consent(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
-        from vinted_connect import build_connect_url, connect_config_problem
+        from vinted_connect import build_connect_url, connect_config_problem, signup_urls
 
         problem = connect_config_problem(config)
         if problem:
@@ -1139,14 +1142,24 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         url = build_connect_url(chat_id, config, mode="login")
-        url_reg = build_connect_url(chat_id, config, mode="register")
+        # Реєстрація лише на сайті Vinted (Playwright signup = Datadome).
+        pairs = signup_urls()
+        signup_rows: list[list[InlineKeyboardButton]] = []
+        for i in range(0, len(pairs), 2):
+            chunk = pairs[i : i + 2]
+            signup_rows.append(
+                [
+                    InlineKeyboardButton(f"📝 {code.upper()}", url=su)
+                    for code, su in chunk
+                ]
+            )
         await _safe_edit_message_text(
             query,
-            "Згоду записано. Оберіть:\n"
-            "• <b>Увійти</b> — вже є акаунт Vinted\n"
-            "• <b>Створити акаунт</b> — нова реєстрація (якщо email-verify — "
-            "підтвердіть лист, потім знову «Увійти»)\n\n"
-            "Оберіть регіон (uk / fr / us / de) на формі. Посилання ~30 хв.\n\n"
+            "Згоду записано.\n\n"
+            "• <b>Увійти (Connect)</b> — уже є акаунт Vinted\n"
+            "• <b>📝 DE/FR/…</b> — реєстрація на звичайному сайті Vinted "
+            "(браузер). Після цього знову «Увійти (Connect)».\n\n"
+            "Посилання Connect ~30 хв.\n\n"
             + accounts_menu_text(config),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
@@ -1156,11 +1169,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             "🌐 Увійти (Connect)", url=url
                         )
                     ],
-                    [
-                        InlineKeyboardButton(
-                            "✨ Створити акаунт Vinted", url=url_reg
-                        )
-                    ],
+                    *signup_rows,
                     [
                         InlineKeyboardButton(
                             "⬅️ До акаунтів", callback_data="account:vinted:consent_no"
@@ -1455,6 +1464,19 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
             await update.effective_message.reply_text(f"❌ Download failed: {exc}")
         return
 
+    if args and args[0] in {"clear", "wipe", "reset"}:
+        await asyncio.to_thread(vpp.clear_proxy_list)
+        st = vpp.get_pool().status()
+        await update.effective_message.reply_text(
+            "🗑 Старий пул стерто.\n"
+            f"Pool ready: {st['ready']}/{st['total']}\n\n"
+            "Далі: <code>/vinted_proxies upload</code> + .txt з 2 новими "
+            "residential, або <code>/vinted_proxies refresh</code> якщо "
+            "в .env є VINTED_PROXY_LIST_URL.",
+            parse_mode="HTML",
+        )
+        return
+
     if args and args[0] in {"upload", "wait", "file"}:
         context.user_data["awaiting_vinted_proxies"] = True
         await update.effective_message.reply_text(
@@ -1487,8 +1509,9 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         "Авто: старт + щодня з <code>VINTED_PROXY_LIST_URL</code>.\n"
         "Якщо Mac-тунель мертвий — трафік через живі з пулу; "
         "коли знову слухає — preferred повертається сам.\n"
-        "<code>/vinted_proxies refresh</code> — зараз\n"
-        "<code>/vinted_proxies upload</code> — рідко, файл вручну\n"
+        "<code>/vinted_proxies refresh</code> — зараз з URL\n"
+        "<code>/vinted_proxies clear</code> — стерти старий пул\n"
+        "<code>/vinted_proxies upload</code> — файл вручну\n"
         "<code>/vinted_proxies cancel</code>",
         parse_mode="HTML",
     )

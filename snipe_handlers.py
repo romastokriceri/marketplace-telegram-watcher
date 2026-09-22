@@ -78,6 +78,53 @@ def _currency_for_marketplace(marketplace: str) -> str:
     return _MARKET_CURRENCY.get((marketplace or "").lower(), "EUR")
 
 
+def resolve_ebay_account_chat_id(
+    requester_id: int, config: Config
+) -> tuple[int | None, str]:
+    """Чий eBay-токен для снайпу / перевірки лота.
+
+    OAuth зберігається на особистий Telegram id (DM «Мої акаунти»).
+    Кнопка «Снайп» часто в групі → effective_chat.id = id групи →
+    has_account(група) = False навіть якщо власниця щойно підключила eBay.
+
+    Порядок: хто натиснув → OWNER_CHAT_ID → OWNER_CLIENT_CHAT_ID.
+    """
+    candidates: list[int] = []
+    for raw in (
+        requester_id,
+        getattr(config, "owner_chat_id", None),
+        getattr(config, "owner_client_chat_id", None),
+    ):
+        if not raw:
+            continue
+        cid = int(raw)
+        if cid not in candidates:
+            candidates.append(cid)
+
+    for cid in candidates:
+        if accounts_db.account_usable(
+            cid, "ebay", config.accounts_encryption_key, config.accounts_db_path
+        ):
+            return cid, "ok"
+
+    for cid in candidates:
+        if accounts_db.has_account(cid, "ebay", config.accounts_db_path):
+            return cid, "corrupt"
+
+    return None, "missing"
+
+
+def _ebay_missing_message() -> str:
+    return (
+        "Немає робочого eBay-токена для ставки.\n\n"
+        "Підключи eBay у <b>особистому чаті</b> з ботом "
+        "(«🔐 Мої акаунти» → Підключити eBay) під Telegram id з "
+        "<code>OWNER_CHAT_ID</code> <b>або</b> <code>OWNER_CLIENT_CHAT_ID</code> "
+        "(оператор + власниця — обидва підходять).\n"
+        "Кнопка «Снайп» у групі ставить завдання боту, не відкриває додаток eBay."
+    )
+
+
 def parse_ebay_item_id(text: str) -> str | None:
     from ebay_parser import normalize_ebay_item_id
 
@@ -116,7 +163,10 @@ async def _schedule_snipe_for_user(
     marketplace: str,
     currency: str = "EUR",
 ) -> str:
-    """Створює снайп або повертає текст помилки/успіху для reply."""
+    """Створює снайп або повертає текст помилки/успіху для reply.
+
+    chat_id — власник eBay-токена (див. resolve_ebay_account_chat_id), не id групи.
+    """
     if not accounts_db.account_usable(
         chat_id, "ebay", config.accounts_encryption_key, config.accounts_db_path
     ):
@@ -126,11 +176,7 @@ async def _schedule_snipe_for_user(
                 "У «🔐 Мої акаунти» → підключити eBay знову, інакше аукціон "
                 "перевірити не вийде."
             )
-        return (
-            "Спершу підключи свій eBay-акаунт: меню «🔐 Мої акаунти → Підключити eBay». "
-            "Ставка робиться від твого імені. Потрібні живі oauth_server + "
-            "Cloudflare Tunnel (той самий домен, що й для Vinted Connect)."
-        )
+        return _ebay_missing_message()
 
     token = await ensure_fresh_token(chat_id, config)
     if token is None:
@@ -216,8 +262,20 @@ async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     currency = context.args[2].upper() if len(context.args) > 2 else _currency_for_marketplace(marketplace)
+    requester = update.effective_user.id if update.effective_user else user.chat_id
+    owner_id, status = resolve_ebay_account_chat_id(requester, config)
+    if owner_id is None:
+        await update.effective_message.reply_text(
+            _ebay_missing_message(), parse_mode="HTML"
+        )
+        return
+    if status == "corrupt":
+        await update.effective_message.reply_text(
+            "eBay-сесія пошкоджена. У «🔐 Мої акаунти» → підключити eBay знову."
+        )
+        return
     text = await _schedule_snipe_for_user(
-        chat_id=user.chat_id,
+        chat_id=owner_id,
         config=config,
         item_id=item_id,
         max_bid=max_bid,
@@ -247,10 +305,14 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     item_id = normalize_ebay_item_id(item_id) or item_id
     config: Config = context.application.bot_data["config"]
-    if not accounts_db.has_account(user.chat_id, "ebay", config.accounts_db_path):
+    requester = update.effective_user.id if update.effective_user else user.chat_id
+    owner_id, status = resolve_ebay_account_chat_id(requester, config)
+    if owner_id is None:
+        await query.message.reply_text(_ebay_missing_message(), parse_mode="HTML")
+        return
+    if status == "corrupt":
         await query.message.reply_text(
-            "Спочатку підключи eBay у «🔐 Мої акаунти». "
-            "Кнопка в Telegram сама ставку в додатку eBay не ставить."
+            "eBay-сесія пошкоджена. У «🔐 Мої акаунти» → підключити eBay знову."
         )
         return
 
@@ -258,6 +320,7 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "item_id": item_id,
         "marketplace": marketplace,
         "currency": _currency_for_marketplace(marketplace),
+        "owner_chat_id": owner_id,
     }
     cur = context.user_data[AWAITING_SNIPE_KEY]["currency"]
     await query.message.reply_text(
@@ -295,8 +358,22 @@ async def snipe_amount_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     context.user_data.pop(AWAITING_SNIPE_KEY, None)
     config: Config = context.application.bot_data["config"]
+    requester = update.effective_user.id if update.effective_user else user.chat_id
+    owner_id = pending.get("owner_chat_id")
+    if not owner_id:
+        owner_id, status = resolve_ebay_account_chat_id(requester, config)
+        if owner_id is None:
+            await update.effective_message.reply_text(
+                _ebay_missing_message(), parse_mode="HTML"
+            )
+            return
+        if status == "corrupt":
+            await update.effective_message.reply_text(
+                "eBay-сесія пошкоджена. У «🔐 Мої акаунти» → підключити eBay знову."
+            )
+            return
     text = await _schedule_snipe_for_user(
-        chat_id=user.chat_id,
+        chat_id=int(owner_id),
         config=config,
         item_id=pending["item_id"],
         max_bid=max_bid,
@@ -304,7 +381,6 @@ async def snipe_amount_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
         currency=pending.get("currency") or "EUR",
     )
     await update.effective_message.reply_text(text, parse_mode="HTML")
-
 
 async def snipes_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = await _require_access(update, context)

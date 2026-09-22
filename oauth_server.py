@@ -216,7 +216,23 @@ async def vinted_connect_page(
     mode_norm = (mode or "login").strip().lower()
     if mode_norm not in {"login", "register"}:
         mode_norm = "login"
-    is_register = mode_norm == "register"
+
+    # Реєстрація через Playwright прибрана — лише лінк на офіційний сайт.
+    if mode_norm == "register":
+        from vinted_connect import signup_urls
+
+        links = "".join(
+            f'<li><a href="{html.escape(su)}">Vinted {html.escape(code.upper())}</a></li>'
+            for code, su in signup_urls()
+        )
+        return _page(
+            "Реєстрація на сайті Vinted",
+            "<h1>Створіть акаунт у браузері</h1>"
+            "<p class='hint'>Реєстрація через бота (Playwright) вимкнена "
+            "через Datadome. Оберіть регіон, зареєструйтесь на сайті, "
+            "потім у Telegram: <b>Мої акаунти → Увійти (Connect)</b>.</p>"
+            f"<ul>{links}</ul>",
+        )
 
     proxy_ok = False
     try:
@@ -239,35 +255,30 @@ async def vinted_connect_page(
         f'<option value="{html.escape(code)}">{html.escape(host)}</option>'
         for code, host in DOMAIN_HOSTS.items()
     )
-    title = "Створити акаунт Vinted" if is_register else "Підключити Vinted"
+    title = "Підключити Vinted"
     hint = (
-        "Створіть <b>новий</b> акаунт покупця для обраного регіону. "
-        "Якщо Vinted попросить підтвердити email — зробіть це в пошті, "
-        "потім у Telegram: <b>Підключити Vinted</b> (увійти), не реєстрацію знову."
-        if is_register
-        else (
-            "Увійдіть акаунтом, з якого будете <b>купувати</b> "
-            "(buyer-ак власниці / клієнта). Пароль на диск не зберігається — "
-            "лише зашифрована сесія браузера."
-        )
+        "Увійдіть акаунтом, з якого будете <b>купувати</b> "
+        "(buyer-ак власниці / клієнта). Пароль на диск не зберігається — "
+        "лише зашифрована сесія браузера. "
+        "Немає акаунта? Зареєструйтесь на сайті Vinted у браузері, "
+        "потім поверніться сюди."
     )
-    btn = "Зареєструвати і зберегти сесію" if is_register else "Увійти і зберегти сесію"
-    pwd_ac = "new-password" if is_register else "current-password"
+    btn = "Увійти і зберегти сесію"
     body = f"""
 <h1>{html.escape(title)}</h1>
 <p class="hint">{hint}</p>
 <form method="post" action="/vinted/connect/login" id="f">
   <input type="hidden" name="token" value="{html.escape(token)}"/>
-  <input type="hidden" name="mode" value="{html.escape(mode_norm)}"/>
+  <input type="hidden" name="mode" value="login"/>
   <label>Регіон Vinted</label>
   <select name="domain">{options}</select>
   <label>Email</label>
   <input name="email" type="email" autocomplete="username" required/>
   <label>Пароль</label>
-  <input name="password" type="password" autocomplete="{pwd_ac}" required/>
+  <input name="password" type="password" autocomplete="current-password" required/>
   <button type="submit" id="go">{html.escape(btn)}</button>
 </form>
-<p class="hint">Якщо є 2FA/капча — напишіть оператору.</p>
+<p class="hint">Якщо є 2FA/капча — напишіть оператору. Потрібен residential проксі (пул).</p>
 <script>
 document.getElementById('f').addEventListener('submit', function() {{
   var b = document.getElementById('go');
@@ -295,8 +306,13 @@ async def vinted_connect_login(
         )
 
     mode_norm = (mode or "login").strip().lower()
-    if mode_norm not in {"login", "register"}:
-        mode_norm = "login"
+    if mode_norm != "login":
+        return _page(
+            "Лише логін",
+            "<h1>Connect лише для входу</h1>"
+            "<p>Реєстрація — на сайті Vinted. У Telegram: Увійти (Connect).</p>",
+            400,
+        )
 
     job_id = token[:24]
     _connect_jobs[job_id] = {"status": "running", "chat_id": chat_id, "message": ""}
@@ -305,7 +321,7 @@ async def vinted_connect_login(
         domain=domain.strip().lower(),
         email=email,
         password=password,
-        mode=mode_norm,
+        mode="login",
     )
     password = ""  # noqa: F841
 
@@ -315,8 +331,7 @@ async def vinted_connect_login(
             "chat_id": chat_id,
             "message": result.message,
         }
-        label = "реєстрація" if mode_norm == "register" else "Connect"
-        await _notify(chat_id, f"❌ Vinted {label} не вдалась: {result.message}")
+        await _notify(chat_id, f"❌ Vinted Connect не вдалась: {result.message}")
         return _page(
             "Помилка",
             f"<h1 class='err'>Не вдалось</h1>"
@@ -347,10 +362,9 @@ async def vinted_connect_login(
         "chat_id": chat_id,
         "message": saved_domain,
     }
-    verb = "зареєстровано і підключено" if mode_norm == "register" else "підключено"
     await _notify(
         chat_id,
-        f"✅ Vinted ({saved_domain}) {verb} через Connect. "
+        f"✅ Vinted ({saved_domain}) підключено через Connect. "
         "Можете перевірити сесію в «Мої акаунти».",
     )
     return _page(

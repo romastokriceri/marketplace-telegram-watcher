@@ -46,6 +46,42 @@ def test_auction_button_uses_legacy_id_not_browse():
     assert SNIPE_ASK_RE.match(btn.callback_data)
 
 
+def test_resolve_ebay_account_prefers_owner_over_group_id(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+    from types import SimpleNamespace
+
+    import accounts_db
+    from snipe_handlers import resolve_ebay_account_chat_id
+
+    key = Fernet.generate_key().decode()
+    db = str(tmp_path / "acc.db")
+    accounts_db.init_db(db)
+    owner = 111
+    group = -100999
+    accounts_db.save_account(
+        chat_id=owner,
+        platform="ebay",
+        access_token="tok",
+        refresh_token="ref",
+        expires_at=9e12,
+        encryption_key=key,
+        db_path=db,
+    )
+    cfg = SimpleNamespace(
+        accounts_db_path=db,
+        accounts_encryption_key=key,
+        owner_chat_id=owner,
+        owner_client_chat_id=None,
+    )
+    # Клік «від групи» не має eBay — беремо OWNER
+    cid, status = resolve_ebay_account_chat_id(group, cfg)
+    assert status == "ok"
+    assert cid == owner
+    # Сама власниця
+    cid2, status2 = resolve_ebay_account_chat_id(owner, cfg)
+    assert status2 == "ok" and cid2 == owner
+
+
 def test_auction_caption_manual_snipe_uses_digits():
     item = Item(
         platform="ebay",
