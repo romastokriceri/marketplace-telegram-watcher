@@ -273,45 +273,26 @@ async def _dismiss_cookies(page) -> None:
 
 async def _page_looks_like_captcha(page) -> bool:
     try:
-        html = (await page.content()).lower()
+        html = await page.content()
     except Exception:
         return False
-    needles = (
-        "datadome",
-        "captcha",
-        "cf-challenge",
-        "challenge-platform",
-        "cf-browser-verification",
-        "just a moment",
-        "checking your browser",
-        "geo.captcha",
-        "please verify you are a human",
-        "unusual traffic",
-        "verify you are human",
-        "attention required",
-    )
-    return any(n in html for n in needles)
+    from vinted_antibot import html_looks_like_hard_challenge
+
+    return html_looks_like_hard_challenge(html)
 
 
 async def _wait_out_human_check(page, *, max_s: float = 25.0) -> bool:
     """Cloudflare/Datadome interstitial (~5с) — чекаємо, поки зникне.
 
-    Повертає False, якщо перевірка так і не пройшла.
+    Повертає False, якщо hard-challenge так і не пройшла.
+    Звичайна сторінка з Datadome JS у HTML — НЕ challenge.
     """
     deadline = time.monotonic() + max_s
     saw_challenge = False
     while time.monotonic() < deadline:
-        challenged = await _page_looks_like_captcha(page)
-        if challenged:
-            saw_challenge = True
-            await page.wait_for_timeout(700)
-            continue
-        # Після challenge дати SPA догрузитись
-        if saw_challenge:
-            await page.wait_for_timeout(1200)
+        # Auth UI вже є — навіть якщо в HTML ще є dd-скрипти
         if await _email_field_visible(page):
             return True
-        # Модалка auth / хедер Vinted = сторінка жива
         for sel in (
             "[data-testid='auth-select-type--login-email']",
             "[data-testid='auth-select-type--register-email']",
@@ -329,6 +310,17 @@ async def _wait_out_human_check(page, *, max_s: float = 25.0) -> bool:
                     return True
             except Exception:
                 continue
+
+        challenged = await _page_looks_like_captcha(page)
+        if challenged:
+            saw_challenge = True
+            await page.wait_for_timeout(700)
+            continue
+        if saw_challenge:
+            await page.wait_for_timeout(1200)
+            if await _email_field_visible(page):
+                return True
+            return True
         await page.wait_for_timeout(500)
     return not await _page_looks_like_captcha(page)
 
@@ -355,6 +347,7 @@ async def capture_with_credentials(
     headless: bool | None = None,
     proxy_url: str | None = None,
     mode: str = "login",
+    _proxy_attempt: int = 0,
 ) -> CaptureResult:
     """Логін або реєстрація email/password у Chromium → storage_state.
 
@@ -466,7 +459,7 @@ async def capture_with_credentials(
             await page.wait_for_timeout(800)
             await _dismiss_cookies(page)
 
-            # Перевірка на людину (~5с Cloudflare) — як на твоєму скріні
+            # Перевірка на людину (~5с Cloudflare) — hard challenge лише
             if not await _wait_out_human_check(page, max_s=28.0):
                 await _dump_debug(page, domain, "captcha_early")
                 if proxy_url:
@@ -477,6 +470,43 @@ async def capture_with_credentials(
                     except Exception:
                         pass
                 await browser.close()
+                max_retries = int(
+                    os.getenv("VINTED_CONNECT_PROXY_RETRIES", "2").strip() or "2"
+                )
+                if _proxy_attempt < max_retries:
+                    next_proxy = None
+                    try:
+                        from vinted_proxy_pool import get_pool
+
+                        next_proxy = get_pool().rotate()
+                    except Exception:
+                        pass
+                    if next_proxy and next_proxy != proxy_url:
+                        logger.warning(
+                            "Vinted Connect captcha on %s — retry via %s "
+                            "(attempt %d/%d)",
+                            (
+                                proxy_url.split("@")[-1]
+                                if proxy_url and "@" in proxy_url
+                                else proxy_url
+                            ),
+                            (
+                                next_proxy.split("@")[-1]
+                                if "@" in next_proxy
+                                else next_proxy
+                            ),
+                            _proxy_attempt + 1,
+                            max_retries,
+                        )
+                        return await capture_with_credentials(
+                            domain=domain,
+                            email=email,
+                            password=password,
+                            headless=headless,
+                            proxy_url=next_proxy,
+                            mode=mode_norm,
+                            _proxy_attempt=_proxy_attempt + 1,
+                        )
                 return CaptureResult(False, None, domain, _CAPTCHA_HINT)
 
             await _dismiss_cookies(page)

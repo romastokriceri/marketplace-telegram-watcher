@@ -169,20 +169,14 @@ def _resolve_actor_proxy() -> str | None:
 
 
 async def _page_looks_like_captcha(page) -> bool:
+    """Hard challenge only — normal Vinted SSR embeds Datadome JS keys."""
     try:
-        html = (await page.content()).lower()
+        html = await page.content()
     except Exception:
         return False
-    needles = (
-        "datadome",
-        "captcha",
-        "cf-challenge",
-        "challenge-platform",
-        "geo.captcha",
-        "please verify you are a human",
-        "unusual traffic",
-    )
-    return any(n in html for n in needles)
+    from vinted_antibot import html_looks_like_hard_challenge
+
+    return html_looks_like_hard_challenge(html)
 
 
 async def check_session(
