@@ -303,7 +303,7 @@ async def _reveal_email_form(page, *, mode: str, domain: str = "de") -> bool:
     return await _email_field_visible(page)
 
 
-# Країна в модалці «Wo lebst du?» за domain Connect.
+# Країна в модалці «Wo lebst du?» — спочатку під domain, інакше будь-яка.
 _DOMAIN_COUNTRY_LABELS: dict[str, tuple[str, ...]] = {
     "de": ("Deutschland", "Germany"),
     "fr": ("France", "Frankreich"),
@@ -314,9 +314,43 @@ _DOMAIN_COUNTRY_LABELS: dict[str, tuple[str, ...]] = {
     "pl": ("Polska", "Poland", "Polen"),
 }
 
+_ANY_COUNTRY_LABELS = (
+    "Deutschland",
+    "France",
+    "Österreich",
+    "España",
+    "Italia",
+    "Polska",
+    "België",
+    "Belgique",
+    "Nederland",
+    "Česká republika",
+    "Danmark",
+    "Eesti",
+    "Suomi",
+    "Ελλάδα",
+    "Hrvatska",
+    "Australia",
+    "United Kingdom",
+    "United States",
+    "Portugal",
+    "Ireland",
+    "Sverige",
+    "Luxembourg",
+    "Schweiz",
+    "Suisse",
+)
+
+_COUNTRY_MODAL_TITLE_RE = (
+    r"Wo\s+lebst\s+du\s*\?",
+    r"Where\s+do\s+you\s+live\s*\?",
+    r"Où\s+habites[- ]tu\s*\?",
+    r"¿?\s*Dónde\s+vives\s*\??",
+    r"Dove\s+vivi\s*\?",
+    r"Gdzie\s+mieszkasz\s*\?",
+)
 
 _COOKIE_ACCEPT_SELECTORS = (
-    # OneTrust / Cookiebot / Didomi ids
     "#onetrust-accept-btn-handler",
     "#accept-recommended-btn-handler",
     "#didomi-notice-agree-button",
@@ -328,14 +362,12 @@ _COOKIE_ACCEPT_SELECTORS = (
     "[data-testid*='cookie-accept' i]",
     "[aria-label*='Accept all' i]",
     "[aria-label*='Alle zulassen' i]",
-    # DE (Vinted screenshot)
     "button:has-text('Alle zulassen')",
     "button:has-text('Alles zulassen')",
     "button:has-text('Alle akzeptieren')",
     "button:has-text('Alles akzeptieren')",
     "[role='button']:has-text('Alle zulassen')",
     "a:has-text('Alle zulassen')",
-    # EN / FR / ES / IT / PL
     "button:has-text('Accept all')",
     "button:has-text('Accept All')",
     "button:has-text('Allow all')",
@@ -354,7 +386,6 @@ _COOKIE_ACCEPT_SELECTORS = (
 )
 
 _COOKIE_CONFIRM_SELECTORS = (
-    # Другий крок після «Cookies verwalten» / preferences
     "button:has-text('Bestätigen')",
     "button:has-text('Confirm')",
     "button:has-text('Save')",
@@ -367,10 +398,8 @@ _COOKIE_CONFIRM_SELECTORS = (
     "button:has-text('Guardar')",
     "button:has-text('Salva')",
     "button:has-text('Zapisz')",
-    "#onetrust-pc-btn-handler + * button:has-text('Confirm')",
     ".save-preference-btn-handler",
     "button.save-preference-btn-handler",
-    "#onetrust-pc-sdk .ot-pc-refuse-all-handler",
     "#onetrust-pc-sdk .save-preference-btn-handler",
 )
 
@@ -404,34 +433,30 @@ async def _cookie_banner_visible(page) -> bool:
 
 
 async def _dismiss_cookies(page) -> bool:
-    """Підтвердження збору cookies: Alle zulassen / Accept all (+ 2-й крок Bestätigen)."""
+    """Підтвердження збору cookies: Alle zulassen / Accept all (+ Bestätigen)."""
     clicked_any = False
 
-    # 1) Головна кнопка «дозволити всі»
     if await _click_first(page, _COOKIE_ACCEPT_SELECTORS, timeout=2500):
         clicked_any = True
         await page.wait_for_timeout(400)
-    else:
-        # Fuzzy: текст інколи в span всередині button
-        if await _click_by_text_fuzzy(
-            page,
-            (
-                r"Alle\s+zulassen",
-                r"Alles\s+zulassen",
-                r"Alle\s+akzeptieren",
-                r"Accept\s+all",
-                r"Allow\s+all",
-                r"Tout\s+accepter",
-                r"Aceptar\s+todas",
-                r"Accetta\s+tutt[io]",
-                r"Zaakceptuj\s+wszystkie",
-                r"Akceptuję\s+wszystkie",
-            ),
-        ):
-            clicked_any = True
-            await page.wait_for_timeout(400)
+    elif await _click_by_text_fuzzy(
+        page,
+        (
+            r"Alle\s+zulassen",
+            r"Alles\s+zulassen",
+            r"Alle\s+akzeptieren",
+            r"Accept\s+all",
+            r"Allow\s+all",
+            r"Tout\s+accepter",
+            r"Aceptar\s+todas",
+            r"Accetta\s+tutt[io]",
+            r"Zaakceptuj\s+wszystkie",
+            r"Akceptuję\s+wszystkie",
+        ),
+    ):
+        clicked_any = True
+        await page.wait_for_timeout(400)
 
-    # 2) Якщо відкрилась панель налаштувань — підтвердити / зберегти
     if await _click_first(page, _COOKIE_CONFIRM_SELECTORS, timeout=2000):
         clicked_any = True
         await page.wait_for_timeout(400)
@@ -449,7 +474,6 @@ async def _dismiss_cookies(page) -> bool:
         clicked_any = True
         await page.wait_for_timeout(400)
 
-    # 3) Fallback «лише необхідні», якщо Accept all не знайшли, а банер ще є
     if not clicked_any and await _cookie_banner_visible(page):
         if await _click_first(
             page,
@@ -457,7 +481,6 @@ async def _dismiss_cookies(page) -> bool:
                 "button:has-text('Notwendige auswählen')",
                 "button:has-text('Nur notwendige')",
                 "button:has-text('Reject all')",
-                "button:has-text('Refuse')",
                 "button:has-text('Essential only')",
                 "#onetrust-reject-all-handler",
             ),
@@ -471,89 +494,173 @@ async def _dismiss_cookies(page) -> bool:
     return clicked_any
 
 
-async def _dismiss_country_picker(page, domain: str) -> bool:
-    """Модалка «Wo lebst du?» — вибрати країну під domain."""
-    labels = _DOMAIN_COUNTRY_LABELS.get(
-        (domain or "de").strip().lower(),
-        ("Deutschland",),
-    )
-    # Чи взагалі відкрита модалка
-    open_hints = (
-        "text=/Wo lebst du\\?/i",
-        "text=/Where do you live\\?/i",
-        "text=/Où habites-tu\\?/i",
-        "text=/¿Dónde vives\\?/i",
-        "text=/Dove vivi\\?/i",
-        "text=/Gdzie mieszkasz\\?/i",
-        "[data-testid*='country']",
+async def _country_modal_visible(page) -> bool:
+    import re
+
+    for pat in _COUNTRY_MODAL_TITLE_RE:
+        try:
+            loc = page.get_by_text(re.compile(pat, re.I)).first
+            if await loc.count() and await loc.is_visible():
+                return True
+        except Exception:
+            continue
+    for sel in (
+        "[data-testid*='country-selector']",
         "[data-testid*='locale-select']",
         "[data-testid*='region-select']",
-    )
-    modal_open = False
-    for sel in open_hints:
+        "[data-testid*='site-selector']",
+    ):
         try:
             loc = page.locator(sel).first
             if await loc.count() and await loc.is_visible():
-                modal_open = True
-                break
-        except Exception:
-            continue
-    if not modal_open:
-        # інколи заголовок у dialog без точного тексту — пробуємо клік по label
-        pass
-
-    for label in labels:
-        # Точний рядок країни в списку (не плутати з nav)
-        for sel in (
-            f"button:has-text('{label}')",
-            f"a:has-text('{label}')",
-            f"[role='button']:has-text('{label}')",
-            f"[role='option']:has-text('{label}')",
-            f"li:has-text('{label}')",
-            f"div[role='button']:has-text('{label}')",
-        ):
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() == 0:
-                    continue
-                if not await loc.is_visible():
-                    try:
-                        await loc.scroll_into_view_if_needed(timeout=2000)
-                    except Exception:
-                        pass
-                await loc.click(timeout=4000, force=True)
-                logger.info("Vinted connect: picked country %r", label)
-                await page.wait_for_timeout(800)
-                return True
-            except Exception:
-                continue
-        try:
-            import re
-
-            loc = page.get_by_text(re.compile(rf"^{re.escape(label)}$", re.I)).first
-            if await loc.count():
-                await loc.click(timeout=4000, force=True)
-                logger.info("Vinted connect: picked country (text) %r", label)
-                await page.wait_for_timeout(800)
                 return True
         except Exception:
             continue
     return False
 
 
+async def _click_country_label(page, label: str) -> bool:
+    """Клік по рядку країни — Playwright + JS fallback."""
+    import re
+
+    for sel in (
+        f"a:has-text('{label}')",
+        f"button:has-text('{label}')",
+        f"[role='button']:has-text('{label}')",
+        f"[role='option']:has-text('{label}')",
+        f"[role='link']:has-text('{label}')",
+        f"li:has-text('{label}')",
+        f"div[role='button']:has-text('{label}')",
+        f"span:has-text('{label}')",
+    ):
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() == 0:
+                continue
+            try:
+                await loc.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+            await loc.click(timeout=4000, force=True)
+            return True
+        except Exception:
+            continue
+    try:
+        loc = page.get_by_text(re.compile(rf"^{re.escape(label)}$", re.I)).first
+        if await loc.count():
+            try:
+                await loc.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+            await loc.click(timeout=4000, force=True)
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(
+            await page.evaluate(
+                """(label) => {
+                  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+                  const want = norm(label).toLowerCase();
+                  const nodes = Array.from(document.querySelectorAll(
+                    'a, button, [role="button"], [role="option"], [role="link"], li, div, span'
+                  ));
+                  for (const el of nodes) {
+                    const t = norm(el.textContent);
+                    if (!t || t.length > 80) continue;
+                    const low = t.toLowerCase();
+                    if (low !== want && !low.startsWith(want + ' ') && !low.startsWith(want + '/')) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 2 || r.height < 2) continue;
+                    el.click();
+                    return true;
+                  }
+                  return false;
+                }""",
+                label,
+            )
+        )
+    except Exception:
+        return False
+
+
+async def _dismiss_country_picker(page, domain: str) -> bool:
+    """Модалка «Wo lebst du?» — domain-країна, інакше будь-яка видима."""
+    preferred = list(
+        _DOMAIN_COUNTRY_LABELS.get((domain or "de").strip().lower(), ("Deutschland",))
+    )
+    labels: list[str] = []
+    for name in [*preferred, *_ANY_COUNTRY_LABELS]:
+        if name not in labels:
+            labels.append(name)
+
+    for label in labels:
+        if not await _click_country_label(page, label):
+            continue
+        logger.info("Vinted connect: picked country %r", label)
+        await page.wait_for_timeout(1000)
+        if await _country_modal_visible(page):
+            logger.warning("Vinted connect: country modal still open after %r", label)
+            continue
+        return True
+
+    # Будь-який перший рядок у модалці (не cookie/nav)
+    try:
+        clicked = await page.evaluate(
+            """() => {
+              const titleRe = /Wo lebst du|Where do you live|Où habites|Dónde vives|Dove vivi|Gdzie mieszkasz/i;
+              const roots = Array.from(document.querySelectorAll(
+                '[role="dialog"], [aria-modal="true"], div, section'
+              ));
+              let root = roots.find(el => titleRe.test(el.textContent || '')
+                && (el.querySelectorAll('a').length >= 3));
+              if (!root) root = document.body;
+              const links = Array.from(root.querySelectorAll('a, button, [role="button"]'));
+              for (const el of links) {
+                const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (!t || t.length < 3 || t.length > 60) continue;
+                if (/zulassen|akzeptieren|cookie|google|apple|einloggen|privatsphäre|notwendige|verwalten/i.test(t)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 20 || r.height < 10 || r.top < 40) continue;
+                el.click();
+                return t.slice(0, 40);
+              }
+              return null;
+            }"""
+        )
+        if clicked:
+            logger.info("Vinted connect: picked first country-like item %r", clicked)
+            await page.wait_for_timeout(1000)
+            return True
+    except Exception:
+        logger.debug("country picker JS fallback failed", exc_info=True)
+    return False
+
+
 async def _dismiss_gate_modals(page, domain: str) -> None:
-    """Cookies (Alle zulassen / Bestätigen) + country picker — інакше login під оверлеєм."""
-    for _ in range(4):
-        clicked_cookie = await _dismiss_cookies(page)
-        # Банер інколи лишається після першого кліку — ще раз
-        if await _cookie_banner_visible(page):
-            clicked_cookie = (await _dismiss_cookies(page)) or clicked_cookie
+    """Спочатку cookies (інакше перехоплюють клік), потім будь-яка країна."""
+    for round_i in range(5):
+        for _ in range(3):
+            await _dismiss_cookies(page)
+            await page.wait_for_timeout(350)
+            if not await _cookie_banner_visible(page):
+                break
+
         clicked_country = await _dismiss_country_picker(page, domain)
-        if not clicked_cookie and not clicked_country and not await _cookie_banner_visible(
-            page
-        ):
+        still_country = await _country_modal_visible(page)
+        still_cookie = await _cookie_banner_visible(page)
+
+        if not still_country and not still_cookie:
+            if clicked_country or round_i > 0:
+                logger.info(
+                    "Vinted connect: gate modals cleared (round %s)", round_i + 1
+                )
             break
-        await page.wait_for_timeout(500)
+        if still_country:
+            logger.warning(
+                "Vinted connect: country modal still open (round %s)", round_i + 1
+            )
+        await page.wait_for_timeout(600)
 
 
 async def _page_looks_like_captcha(page) -> bool:

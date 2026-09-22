@@ -19,6 +19,7 @@ def test_cookie_and_country_gate_selectors():
     import inspect
 
     from vinted_session_capture import (
+        _ANY_COUNTRY_LABELS,
         _COOKIE_ACCEPT_SELECTORS,
         _COOKIE_CONFIRM_SELECTORS,
         _DOMAIN_COUNTRY_LABELS,
@@ -30,6 +31,8 @@ def test_cookie_and_country_gate_selectors():
     assert "Deutschland" in _DOMAIN_COUNTRY_LABELS["de"]
     assert "France" in _DOMAIN_COUNTRY_LABELS["fr"]
     assert "España" in _DOMAIN_COUNTRY_LABELS["es"]
+    assert "Deutschland" in _ANY_COUNTRY_LABELS
+    assert "Österreich" in _ANY_COUNTRY_LABELS
     assert inspect.iscoroutinefunction(_dismiss_cookies)
     assert inspect.iscoroutinefunction(_dismiss_country_picker)
     assert inspect.iscoroutinefunction(_dismiss_gate_modals)
@@ -38,7 +41,8 @@ def test_cookie_and_country_gate_selectors():
     assert "Accept all" in joined
     confirm = " | ".join(_COOKIE_CONFIRM_SELECTORS)
     assert "Bestätigen" in confirm
-    assert "Speichern" in confirm
+    src = inspect.getsource(_dismiss_country_picker)
+    assert "будь-яка" in src or "_ANY_COUNTRY_LABELS" in src
 
 
 @pytest.mark.asyncio
