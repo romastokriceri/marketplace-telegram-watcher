@@ -5,9 +5,11 @@
   user:pass@host:port
   http://user:pass@host:port
 
-VINTED_HTTP_PROXY (Mac→UA tunnel тощо) — завжди preferred:
-  якщо живий — йде першим; якщо ні — пул Webshare; коли тунель
-  знову слухає — автоматично повертається (не викидається з конфігу).
+VINTED_HTTP_PROXY (Mac→UA tunnel) — тримай у .env завжди:
+  мертвий тунель (немає TCP/forward) → не використовується;
+  ожив → знову доступний. Роль через VINTED_HTTP_PROXY_ROLE:
+    backup (дефолт) — спочатку пул Webshare, Mac лише якщо пулу нема;
+    preferred — Mac першим, якщо живий.
 
 Автооновлення:
   VINTED_PROXY_LIST_URL=<webshare download link>  у .env
@@ -87,6 +89,14 @@ def preferred_proxy_url() -> str | None:
     """Mac / одиночний VINTED_HTTP_PROXY — ніколи не стираємо з конфігу."""
     raw = os.getenv("VINTED_HTTP_PROXY", "").strip()
     return raw or None
+
+
+def mac_proxy_role() -> str:
+    """backup (дефолт) | preferred — не треба коментувати VINTED_HTTP_PROXY."""
+    raw = os.getenv("VINTED_HTTP_PROXY_ROLE", "backup").strip().lower()
+    if raw in {"preferred", "first", "primary", "prefer"}:
+        return "preferred"
+    return "backup"
 
 
 def parse_proxy_line(line: str) -> str | None:
@@ -494,15 +504,17 @@ class VintedProxyPool:
         return min(self._urls, key=lambda u: self._bad_until.get(u, 0.0))
 
     def current(self) -> str | None:
-        """Preferred якщо живий, інакше перший живий з пулу."""
+        """Живий проксі: роль Mac = backup|preferred (див. mac_proxy_role)."""
         self._maybe_reload_file()
-        pref = self._preferred_ready()
-        if pref:
-            return pref
-        return self._find_live_pool_proxy()
+        return self._pick_proxy()
 
-    def _find_live_pool_proxy(self, max_probes: int = 8) -> str | None:
-        """Round-robin + probe: пропускає мертві/402, повертає перший живий."""
+    def _find_live_pool_proxy(
+        self, max_probes: int = 8, *, unverified_fallback: bool = True
+    ) -> str | None:
+        """Round-robin + probe: пропускає мертві/402, повертає перший живий.
+
+        unverified_fallback=False — лише probe/cache OK (щоб віддати хід Mac backup).
+        """
         probed = 0
         last_fallback: str | None = None
         with self._lock:
@@ -541,12 +553,35 @@ class VintedProxyPool:
                 return url
             logger.info("Vinted proxy dead/skip: %s", _redact(url))
 
+        if not unverified_fallback:
+            return None
         if last_fallback:
             return last_fallback
         with self._lock:
             if not self._urls:
                 return None
             return min(self._urls, key=lambda u: self._bad_until.get(u, 0.0))
+
+    def _pick_proxy(self) -> str | None:
+        """Пул або Mac залежно від VINTED_HTTP_PROXY_ROLE (backup|preferred)."""
+        role = mac_proxy_role()
+        if role == "preferred":
+            pref = self._preferred_ready()
+            if pref:
+                return pref
+            return self._find_live_pool_proxy()
+        # backup: живий пул → Mac якщо живий → будь-який з пулу як last resort
+        pool_live = self._find_live_pool_proxy(unverified_fallback=False)
+        if pool_live:
+            return pool_live
+        pref = self._preferred_ready()
+        if pref:
+            logger.info(
+                "Vinted using Mac backup (pool empty/dead): %s",
+                _redact(pref),
+            )
+            return pref
+        return self._find_live_pool_proxy(unverified_fallback=True)
 
     def mark_bad(self, proxy_url: str | None, seconds: float = 600.0) -> None:
         if not proxy_url:
@@ -564,17 +599,15 @@ class VintedProxyPool:
             )
 
     def rotate(self) -> str | None:
-        """Наступний живий (після fail поточного). Preferred знову, якщо ожив."""
+        """Наступний живий (після fail поточного). Mac — лише якщо роль/backup дозволяє."""
         self._maybe_reload_file()
-        pref = self._preferred_ready()
-        if pref:
-            return pref
-        return self._find_live_pool_proxy()
+        return self._pick_proxy()
 
     def status(self) -> dict:
         self._maybe_reload_file()
         now = time.monotonic()
         pref = preferred_proxy_url()
+        role = mac_proxy_role()
         pref_tcp = False
         pref_alive = False
         if pref:
@@ -592,15 +625,22 @@ class VintedProxyPool:
             pref_alive = self._preferred_ready() is not None
         with self._lock:
             ready = sum(1 for u in self._urls if self._bad_until.get(u, 0.0) <= now)
-            current = self._pick_from_pool_locked()
-        if pref_alive and pref:
+            pool_pick = self._pick_from_pool_locked()
+        if role == "preferred" and pref_alive and pref:
             current = pref
+        elif pool_pick:
+            current = pool_pick
+        elif pref_alive and pref:
+            current = pref
+        else:
+            current = pool_pick
         return {
             "total": len(self._urls),
             "ready": ready,
             "preferred": _redact(pref) if pref else "",
             "preferred_alive": pref_alive,
             "preferred_tcp": pref_tcp,
+            "mac_role": role,
             "path": str(_list_path()),
             "url_configured": bool(_list_url()),
             "manual": proxy_list_is_manual(),
@@ -636,10 +676,10 @@ def playwright_proxy_config(proxy_url: str) -> dict:
 
 
 def resolve_browser_proxy(*, explicit_env: str = "VINTED_CONNECT_PROXY") -> str | None:
-    """Проксі для Playwright (Connect / checkout): explicit → Mac якщо живий → пул.
+    """Проксі для Playwright (Connect / checkout): explicit → пул/Mac за роллю.
 
-    Мертвий VINTED_HTTP_PROXY (Mac вимкнений) НЕ повертаємо — інакше Connect
-    лізе на 127.0.0.1:18080 і падає «мережа/проксі» замість Webshare.
+    Мертвий VINTED_HTTP_PROXY не повертаємо (немає forward на Mac) —
+    Connect бере Webshare з пулу. Mac у .env можна не коментувати.
     """
     explicit = os.getenv(explicit_env, "").strip()
     if explicit:
@@ -648,14 +688,9 @@ def resolve_browser_proxy(*, explicit_env: str = "VINTED_CONNECT_PROXY") -> str 
     if use not in {"1", "true", "yes", "on"}:
         return None
     try:
-        pool = get_pool()
-        pref = preferred_proxy_url()
-        if pref and probe_proxy(pref, timeout=2.0):
-            return pref
-        url = pool.current()
+        url = get_pool().current()
         if url:
             return url
-        # Пул порожній — не віддавати мертвий Mac; Connect має чесно сказати «немає проксі»
         return None
     except Exception:
         logger.debug("Browser proxy pool unavailable", exc_info=True)

@@ -113,11 +113,14 @@ async def probe_oauth_public(base_url: str) -> ProbeResult:
 async def probe_vinted_proxy() -> ProbeResult:
     proxy = (os.getenv("VINTED_HTTP_PROXY") or "").strip()
     pool_hint = ""
+    pool_ready = 0
     try:
         import vinted_proxy_pool as vpp
 
         st = vpp.get_pool().status()
-        pool_hint = f"pool ready={st.get('ready')}/{st.get('total')}"
+        pool_ready = int(st.get("ready") or 0)
+        role = st.get("mac_role") or "backup"
+        pool_hint = f"pool ready={st.get('ready')}/{st.get('total')} role={role}"
         if not proxy and st.get("total", 0) > 0:
             return ProbeResult("Vinted proxy", True, pool_hint)
     except Exception as exc:
@@ -136,6 +139,13 @@ async def probe_vinted_proxy() -> ProbeResult:
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     ok, detail = await asyncio.to_thread(_tcp, host, port, 4.0)
     if not ok:
+        # Mac як backup: тунель down — OK, якщо є живий пул
+        if pool_ready > 0:
+            return ProbeResult(
+                "Vinted proxy",
+                True,
+                f"Mac {host}:{port} down ({detail}); using pool — {pool_hint}",
+            )
         return ProbeResult(
             "Vinted proxy",
             False,

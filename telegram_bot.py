@@ -125,10 +125,11 @@ def _vinted_proxy_status_line() -> str:
 
         st = get_pool().status()
         pref = preferred_proxy_url()
+        role = st.get("mac_role") or "backup"
         if pref:
             mark = "🟢" if st.get("preferred_alive") else "🔴"
             return (
-                f"\n\n<b>Vinted proxy</b>: Mac {mark} · "
+                f"\n\n<b>Vinted proxy</b>: Mac {mark} ({role}) · "
                 f"pool {st.get('ready', 0)}/{st.get('total', 0)}"
             )
         return (
@@ -1495,18 +1496,21 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         else "—"
     )
     manual_s = "yes (URL не перезаписує)" if st.get("manual") else "no"
+    role = st.get("mac_role") or "backup"
     warn = ""
     if st["ready"] == 0:
         warn = (
             "\n\n⚠️ <b>ready=0 — Connect не працюватиме</b>\n"
-            "Mac 🔴 і пул мертвий. Зроби:\n"
+            "Пул мертвий"
+            + (" і Mac 🔴" if st.get("preferred") and not st.get("preferred_alive") else "")
+            + ".\n"
             "<code>/vinted_proxies clear</code> → "
             "<code>/vinted_proxies upload</code> → .txt з 2 новими IP.\n"
-            "Закоменуй <code>VINTED_HTTP_PROXY</code> поки Mac off."
+            "Mac у .env можна лишити — без тунелю він не використовується."
         )
     await update.effective_message.reply_text(
         "🌐 <b>Vinted proxy pool</b>\n"
-        f"Mac/preferred: {pref_s}\n"
+        f"Mac ({role}): {pref_s}\n"
         f"Pool ready: {st['ready']}/{st['total']}\n"
         f"Current: <code>{st['current'] or '—'}</code>\n"
         f"File: <code>{st['path']}</code> (age {age_s})\n"

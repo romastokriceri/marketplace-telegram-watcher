@@ -86,7 +86,7 @@ def test_playwright_proxy_parse():
     assert "username" not in loop
 
 
-def test_resolve_connect_proxy_prefers_mac(monkeypatch):
+def test_resolve_connect_proxy_uses_pool_current(monkeypatch):
     from vinted_session_capture import _resolve_connect_proxy
 
     monkeypatch.delenv("VINTED_CONNECT_PROXY", raising=False)
@@ -97,13 +97,5 @@ def test_resolve_connect_proxy_prefers_mac(monkeypatch):
         def current(self):
             return "http://u:p@9.9.9.9:1"
 
-    monkeypatch.setattr(
-        "vinted_proxy_pool.preferred_proxy_url",
-        lambda: "http://127.0.0.1:18080",
-    )
-    monkeypatch.setattr(
-        "vinted_proxy_pool.probe_proxy",
-        lambda url, timeout=2.0: "127.0.0.1" in url,
-    )
     monkeypatch.setattr("vinted_proxy_pool.get_pool", lambda: FakePool())
-    assert _resolve_connect_proxy() == "http://127.0.0.1:18080"
+    assert _resolve_connect_proxy() == "http://u:p@9.9.9.9:1"

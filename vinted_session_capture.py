@@ -77,7 +77,7 @@ def _playwright_proxy(proxy_url: str) -> dict:
 
 
 def _resolve_connect_proxy() -> str | None:
-    """Проксі для Connect: явный env → пул (Mac preferred) → VINTED_HTTP_PROXY."""
+    """Проксі для Connect: explicit → пул, Mac лише як backup якщо живий."""
     from vinted_proxy_pool import resolve_browser_proxy
 
     return resolve_browser_proxy()
