@@ -1124,7 +1124,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         sessions_db.record_consent(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
-        from vinted_connect import build_connect_url, connect_config_problem, signup_urls
+        from vinted_connect import build_connect_url, connect_config_problem
 
         problem = connect_config_problem(config)
         if problem:
@@ -1142,24 +1142,13 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         url = build_connect_url(chat_id, config, mode="login")
-        # Реєстрація лише на сайті Vinted (Playwright signup = Datadome).
-        pairs = signup_urls()
-        signup_rows: list[list[InlineKeyboardButton]] = []
-        for i in range(0, len(pairs), 2):
-            chunk = pairs[i : i + 2]
-            signup_rows.append(
-                [
-                    InlineKeyboardButton(f"📝 {code.upper()}", url=su)
-                    for code, su in chunk
-                ]
-            )
         await _safe_edit_message_text(
             query,
             "Згоду записано.\n\n"
-            "• <b>Увійти (Connect)</b> — уже є акаунт Vinted\n"
-            "• <b>📝 DE/FR/…</b> — реєстрація на звичайному сайті Vinted "
-            "(браузер). Після цього знову «Увійти (Connect)».\n\n"
-            "Посилання Connect ~30 хв.\n\n"
+            "Натисніть <b>Увійти (Connect)</b> — потрібен уже готовий акаунт Vinted "
+            "і живий residential у <code>/vinted_proxies</code>.\n"
+            "Новий акаунт створюйте самі на сайті Vinted у браузері, потім знову Connect.\n\n"
+            "Посилання ~30 хв.\n\n"
             + accounts_menu_text(config),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
@@ -1169,7 +1158,6 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             "🌐 Увійти (Connect)", url=url
                         )
                     ],
-                    *signup_rows,
                     [
                         InlineKeyboardButton(
                             "⬅️ До акаунтів", callback_data="account:vinted:consent_no"

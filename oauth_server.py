@@ -244,10 +244,10 @@ async def vinted_connect_page(
     if not proxy_ok:
         return _page(
             "Немає проксі",
-            "<h1 class='err'>Mac / residential проксі неживий</h1>"
-            "<p>Connect і реєстрація з DC IP сервера майже завжди дають Datadome.</p>"
-            "<p>Підніміть Mac-тунель, у Telegram перевірте статус у «Мої акаунти», "
-            "потім нове посилання.</p>",
+            "<h1 class='err'>Немає живого residential проксі</h1>"
+            "<p>Mac вимкнений — потрібен Webshare пул "
+            "(<code>/vinted_proxies</code> → ready ≥ 1).</p>"
+            "<p>Завантаж 2 нові IP: upload / refresh, потім нове Connect.</p>",
             503,
         )
 

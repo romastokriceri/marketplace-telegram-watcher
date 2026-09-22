@@ -52,9 +52,9 @@ LOGIN_TIMEOUT_MS = int(os.getenv("VINTED_CONNECT_LOGIN_TIMEOUT_MS", str(3 * 60 *
 
 _CAPTCHA_HINT = (
     "Vinted показав капчу/антибот (Datadome). "
-    "Connect має йти через residential IP (Mac-тунель 🟢 або Webshare), "
-    "не з голого DC сервера. Перевір /vinted_proxies → Mac/preferred 🟢, "
-    "потім нове посилання Connect у Telegram (Мої акаунти → Підключити Vinted)."
+    "Connect має йти через residential (Webshare пул або Mac 🟢). "
+    "Mac вимкнений → /vinted_proxies має показати ready ≥ 1 з твоїх 2 IP, "
+    "потім нове посилання: Мої акаунти → Підключити Vinted → Увійти."
 )
 
 

@@ -569,14 +569,14 @@ def playwright_proxy_config(proxy_url: str) -> dict:
 
 
 def resolve_browser_proxy(*, explicit_env: str = "VINTED_CONNECT_PROXY") -> str | None:
-    """Проксі для Playwright (Connect / checkout): explicit → Mac → пул → VINTED_HTTP_PROXY.
+    """Проксі для Playwright (Connect / checkout): explicit → Mac якщо живий → пул.
 
-    Без residential Datadome на DC майже гарантований — той самий шлях, що й парсер.
+    Мертвий VINTED_HTTP_PROXY (Mac вимкнений) НЕ повертаємо — інакше Connect
+    лізе на 127.0.0.1:18080 і падає «мережа/проксі» замість Webshare.
     """
     explicit = os.getenv(explicit_env, "").strip()
     if explicit:
         return explicit
-    # VINTED_CONNECT_USE_PROXY також керує checkout (спільний browser path).
     use = os.getenv("VINTED_CONNECT_USE_PROXY", "1").strip().lower()
     if use not in {"1", "true", "yes", "on"}:
         return None
@@ -588,9 +588,14 @@ def resolve_browser_proxy(*, explicit_env: str = "VINTED_CONNECT_PROXY") -> str 
         url = pool.current()
         if url:
             return url
+        # Пул порожній — не віддавати мертвий Mac; Connect має чесно сказати «немає проксі»
+        return None
     except Exception:
         logger.debug("Browser proxy pool unavailable", exc_info=True)
-    return preferred_proxy_url() or None
+    pref = preferred_proxy_url()
+    if pref and probe_proxy(pref, timeout=2.0):
+        return pref
+    return None
 
 
 _POOL: VintedProxyPool | None = None
