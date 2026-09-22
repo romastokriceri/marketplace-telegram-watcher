@@ -418,19 +418,26 @@ async def prepare_checkout(
                         False, target.domain, page.url, _CAPTCHA_HINT
                     )
 
-                for consent in (
-                    "button:has-text('Accept')",
-                    "button:has-text('Akzeptieren')",
-                    "button:has-text('Tout accepter')",
-                    "[id*='onetrust-accept']",
-                ):
-                    try:
-                        btn = page.locator(consent).first
-                        if await btn.is_visible(timeout=1_500):
-                            await btn.click(timeout=2_000)
-                            break
-                    except Exception:
-                        pass
+                try:
+                    from vinted_session_capture import _dismiss_cookies
+
+                    await _dismiss_cookies(page)
+                except Exception:
+                    for consent in (
+                        "button:has-text('Alle zulassen')",
+                        "button:has-text('Accept all')",
+                        "button:has-text('Accept')",
+                        "button:has-text('Akzeptieren')",
+                        "button:has-text('Tout accepter')",
+                        "[id*='onetrust-accept']",
+                    ):
+                        try:
+                            btn = page.locator(consent).first
+                            if await btn.is_visible(timeout=1_500):
+                                await btn.click(timeout=2_000)
+                                break
+                        except Exception:
+                            pass
 
                 bought = await _click_first(
                     page, checkout_sel.BUY_BUTTON_SELECTORS, timeout_ms=STEP_TIMEOUT_MS

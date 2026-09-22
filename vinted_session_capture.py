@@ -131,6 +131,51 @@ async def _email_field_visible(page) -> bool:
         "[data-testid='email']",
         "input[id*='email' i]",
         "input[placeholder*='mail' i]",
+        "input[placeholder*='E-Mail' i]",
+        "input[placeholder*='Email' i]",
+    )
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _page_is_session_refresh(page) -> bool:
+    """Vinted interstitial /session-refresh (спінер) перед login — ще не auth UI."""
+    try:
+        url = (page.url or "").lower()
+        if "session-refresh" in url:
+            return True
+        title = (await page.title() or "").lower()
+        if "session refresh" in title:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _auth_choice_visible(page) -> bool:
+    """Модалка Google/Apple/E-Mail або Einloggen — можна клікати далі."""
+    selectors = (
+        "[data-testid='auth-select-type--login-email']",
+        "[data-testid='auth-select-type--register-email']",
+        "[data-testid*='login-email']",
+        "[data-testid*='register-email']",
+        "button:has-text('Mit E-Mail fortfahren')",
+        "a:has-text('Mit E-Mail fortfahren')",
+        "button:has-text('Mit E-Mail anmelden')",
+        "button:has-text('Continue with email')",
+        "button:has-text('Log in with email')",
+        "button:has-text('Weiter mit Google')",
+        "button:has-text('Continue with Google')",
+        "a:has-text('Einloggen')",
+        "button:has-text('Einloggen')",
+        "a:has-text('registriere dich mit E-Mail')",
+        "[data-testid='header--login-button']",
     )
     for sel in selectors:
         try:
@@ -146,6 +191,12 @@ _LOGIN_EMAIL_CLICKS = (
     "[data-testid='auth-select-type--login-email']",
     "[data-testid*='login-email']",
     "[data-testid*='LoginEmail']",
+    "button:has-text('Mit E-Mail fortfahren')",
+    "a:has-text('Mit E-Mail fortfahren')",
+    "[role='button']:has-text('Mit E-Mail fortfahren')",
+    "button:has-text('Mit E-Mail anmelden')",
+    "a:has-text('Mit E-Mail anmelden')",
+    "button:has-text('Mit E-Mail fortfahren')",
     "button:has-text('Log in with email')",
     "button:has-text('Continue with email')",
     "a:has-text('Continue with email')",
@@ -153,10 +204,7 @@ _LOGIN_EMAIL_CLICKS = (
     "[role='button']:has-text('Continue with email')",
     "[role='button']:has-text('Log in with email')",
     "span:has-text('Continue with email')",
-    "div:has-text('Continue with email')",
-    "button:has-text('Mit E-Mail anmelden')",
-    "button:has-text('Mit E-Mail fortfahren')",
-    "a:has-text('Mit E-Mail anmelden')",
+    "span:has-text('Mit E-Mail fortfahren')",
     "button:has-text('Continuer avec une adresse e-mail')",
     "button:has-text('Se connecter avec une adresse e-mail')",
     "button:has-text('Continuar con email')",
@@ -167,14 +215,14 @@ _LOGIN_EMAIL_CLICKS = (
     "button:has-text('Zaloguj się przez e-mail')",
     "button:has-text('Kontynuuj przez e-mail')",
     "button:has-text('Continue with Email')",
-    "button:has-text('E-Mail')",
-    "button:has-text('e-mail')",
-    "button:has-text('email')",
 )
+
 
 _REGISTER_EMAIL_CLICKS = (
     "[data-testid='auth-select-type--register-email']",
     "[data-testid*='register-email']",
+    "button:has-text('Mit E-Mail fortfahren')",
+    "a:has-text('Mit E-Mail fortfahren')",
     "button:has-text('Sign up with email')",
     "button:has-text('Continue with email')",
     "a:has-text('Sign up with email')",
@@ -193,8 +241,6 @@ _REGISTER_EMAIL_CLICKS = (
     "a:has-text('zarejestruj się przez e-mail')",
     "button:has-text('Zarejestruj się przez e-mail')",
     "button:has-text('Kontynuuj przez e-mail')",
-    "button:has-text('E-Mail')",
-    "button:has-text('email')",
 )
 
 
@@ -214,8 +260,8 @@ async def _click_by_text_fuzzy(page, patterns: tuple[str, ...]) -> bool:
     return False
 
 
-async def _reveal_email_form(page, *, mode: str) -> bool:
-    """До 3 спроб відкрити крок з полем email (Continue with email)."""
+async def _reveal_email_form(page, *, mode: str, domain: str = "de") -> bool:
+    """До 3 спроб відкрити крок з полем email (Continue with email / Mit E-Mail fortfahren)."""
     clicks = _REGISTER_EMAIL_CLICKS if mode == "register" else _LOGIN_EMAIL_CLICKS
     fuzzy = (
         (
@@ -227,15 +273,20 @@ async def _reveal_email_form(page, *, mode: str) -> bool:
         )
         if mode == "register"
         else (
+            r"mit\s*e-?mail\s*fortfahren",
+            r"mit\s*e-?mail\s*anmelden",
             r"log\s*in\s*with\s*e-?mail",
             r"continue\s*with\s*e-?mail",
-            r"mit\s*e-?mail\s*anmelden",
-            r"mit\s*e-?mail\s*fortfahren",
             r"connecter.*e-?mail",
             r"continue\s*with\s*email",
+            r"fortfahren",
         )
     )
     for attempt in range(1, 4):
+        await _dismiss_gate_modals(page, domain)
+        if await _page_is_session_refresh(page):
+            await page.wait_for_timeout(1000)
+            continue
         if await _email_field_visible(page):
             return True
         clicked = await _click_first(page, clicks, timeout=5000)
@@ -245,30 +296,264 @@ async def _reveal_email_form(page, *, mode: str) -> bool:
         if await _email_field_visible(page):
             return True
         logger.info(
-            "Vinted connect: email form not visible after click attempt %s",
+            "Vinted connect: email form not visible after click attempt %s (url=%s)",
             attempt,
+            getattr(page, "url", ""),
         )
     return await _email_field_visible(page)
 
 
-async def _dismiss_cookies(page) -> None:
-    await _click_first(
+# Країна в модалці «Wo lebst du?» за domain Connect.
+_DOMAIN_COUNTRY_LABELS: dict[str, tuple[str, ...]] = {
+    "de": ("Deutschland", "Germany"),
+    "fr": ("France", "Frankreich"),
+    "uk": ("United Kingdom", "UK", "Great Britain", "Vereinigtes Königreich"),
+    "us": ("United States", "USA", "United States of America"),
+    "es": ("España", "Spain", "Spanien"),
+    "it": ("Italia", "Italy", "Italien"),
+    "pl": ("Polska", "Poland", "Polen"),
+}
+
+
+_COOKIE_ACCEPT_SELECTORS = (
+    # OneTrust / Cookiebot / Didomi ids
+    "#onetrust-accept-btn-handler",
+    "#accept-recommended-btn-handler",
+    "#didomi-notice-agree-button",
+    "button#onetrust-accept-btn-handler",
+    "[id*='onetrust-accept']",
+    "[id*='accept-recommended']",
+    "[class*='accept-all' i]",
+    "[data-testid*='accept-all' i]",
+    "[data-testid*='cookie-accept' i]",
+    "[aria-label*='Accept all' i]",
+    "[aria-label*='Alle zulassen' i]",
+    # DE (Vinted screenshot)
+    "button:has-text('Alle zulassen')",
+    "button:has-text('Alles zulassen')",
+    "button:has-text('Alle akzeptieren')",
+    "button:has-text('Alles akzeptieren')",
+    "[role='button']:has-text('Alle zulassen')",
+    "a:has-text('Alle zulassen')",
+    # EN / FR / ES / IT / PL
+    "button:has-text('Accept all')",
+    "button:has-text('Accept All')",
+    "button:has-text('Allow all')",
+    "button:has-text('Allow All')",
+    "button:has-text('Tout accepter')",
+    "button:has-text('Accepter tout')",
+    "button:has-text('Tout autoriser')",
+    "button:has-text('Aceptar todas')",
+    "button:has-text('Aceptar todo')",
+    "button:has-text('Permitir todas')",
+    "button:has-text('Accetta tutti')",
+    "button:has-text('Accetta tutto')",
+    "button:has-text('Zaakceptuj wszystkie')",
+    "button:has-text('Akceptuję wszystkie')",
+    "button:has-text('Zezwól na wszystkie')",
+)
+
+_COOKIE_CONFIRM_SELECTORS = (
+    # Другий крок після «Cookies verwalten» / preferences
+    "button:has-text('Bestätigen')",
+    "button:has-text('Confirm')",
+    "button:has-text('Save')",
+    "button:has-text('Save preferences')",
+    "button:has-text('Speichern')",
+    "button:has-text('Einstellungen speichern')",
+    "button:has-text('Auswahl bestätigen')",
+    "button:has-text('Confirmer')",
+    "button:has-text('Enregistrer')",
+    "button:has-text('Guardar')",
+    "button:has-text('Salva')",
+    "button:has-text('Zapisz')",
+    "#onetrust-pc-btn-handler + * button:has-text('Confirm')",
+    ".save-preference-btn-handler",
+    "button.save-preference-btn-handler",
+    "#onetrust-pc-sdk .ot-pc-refuse-all-handler",
+    "#onetrust-pc-sdk .save-preference-btn-handler",
+)
+
+_COOKIE_BANNER_HINTS = (
+    "#onetrust-banner-sdk",
+    "#onetrust-consent-sdk",
+    "#didomi-host",
+    "[id*='onetrust']",
+    "[class*='cookie-banner' i]",
+    "[class*='consent-banner' i]",
+    "text=/Privatsphäre-Einstellungen/i",
+    "text=/Privacy Settings/i",
+    "text=/Paramètres de confidentialité/i",
+    "text=/Configuración de privacidad/i",
+    "text=/Impostazioni sulla privacy/i",
+    "text=/Ustawienia prywatności/i",
+    "text=/Wir speichern/i",
+    "text=/store and\\/or access/i",
+)
+
+
+async def _cookie_banner_visible(page) -> bool:
+    for sel in _COOKIE_BANNER_HINTS:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _dismiss_cookies(page) -> bool:
+    """Підтвердження збору cookies: Alle zulassen / Accept all (+ 2-й крок Bestätigen)."""
+    clicked_any = False
+
+    # 1) Головна кнопка «дозволити всі»
+    if await _click_first(page, _COOKIE_ACCEPT_SELECTORS, timeout=2500):
+        clicked_any = True
+        await page.wait_for_timeout(400)
+    else:
+        # Fuzzy: текст інколи в span всередині button
+        if await _click_by_text_fuzzy(
+            page,
+            (
+                r"Alle\s+zulassen",
+                r"Alles\s+zulassen",
+                r"Alle\s+akzeptieren",
+                r"Accept\s+all",
+                r"Allow\s+all",
+                r"Tout\s+accepter",
+                r"Aceptar\s+todas",
+                r"Accetta\s+tutt[io]",
+                r"Zaakceptuj\s+wszystkie",
+                r"Akceptuję\s+wszystkie",
+            ),
+        ):
+            clicked_any = True
+            await page.wait_for_timeout(400)
+
+    # 2) Якщо відкрилась панель налаштувань — підтвердити / зберегти
+    if await _click_first(page, _COOKIE_CONFIRM_SELECTORS, timeout=2000):
+        clicked_any = True
+        await page.wait_for_timeout(400)
+    elif await _click_by_text_fuzzy(
         page,
         (
-            "#onetrust-accept-btn-handler",
-            "[id*='onetrust-accept']",
-            "button:has-text('Accept all')",
-            "button:has-text('Accept All')",
-            "button:has-text('Accept')",
-            "button:has-text('Akzeptieren')",
-            "button:has-text('Alles akzeptieren')",
-            "button:has-text('Tout accepter')",
-            "button:has-text('Accepter')",
-            "button:has-text('Allow all')",
-            "button:has-text('Agree')",
+            r"Auswahl\s+bestätigen",
+            r"Einstellungen\s+speichern",
+            r"^Bestätigen$",
+            r"^Confirm$",
+            r"Save\s+preferences",
+            r"^Speichern$",
         ),
-        timeout=2500,
+    ):
+        clicked_any = True
+        await page.wait_for_timeout(400)
+
+    # 3) Fallback «лише необхідні», якщо Accept all не знайшли, а банер ще є
+    if not clicked_any and await _cookie_banner_visible(page):
+        if await _click_first(
+            page,
+            (
+                "button:has-text('Notwendige auswählen')",
+                "button:has-text('Nur notwendige')",
+                "button:has-text('Reject all')",
+                "button:has-text('Refuse')",
+                "button:has-text('Essential only')",
+                "#onetrust-reject-all-handler",
+            ),
+            timeout=2000,
+        ):
+            clicked_any = True
+            await page.wait_for_timeout(400)
+
+    if clicked_any:
+        logger.info("Vinted connect: cookie consent dismissed")
+    return clicked_any
+
+
+async def _dismiss_country_picker(page, domain: str) -> bool:
+    """Модалка «Wo lebst du?» — вибрати країну під domain."""
+    labels = _DOMAIN_COUNTRY_LABELS.get(
+        (domain or "de").strip().lower(),
+        ("Deutschland",),
     )
+    # Чи взагалі відкрита модалка
+    open_hints = (
+        "text=/Wo lebst du\\?/i",
+        "text=/Where do you live\\?/i",
+        "text=/Où habites-tu\\?/i",
+        "text=/¿Dónde vives\\?/i",
+        "text=/Dove vivi\\?/i",
+        "text=/Gdzie mieszkasz\\?/i",
+        "[data-testid*='country']",
+        "[data-testid*='locale-select']",
+        "[data-testid*='region-select']",
+    )
+    modal_open = False
+    for sel in open_hints:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                modal_open = True
+                break
+        except Exception:
+            continue
+    if not modal_open:
+        # інколи заголовок у dialog без точного тексту — пробуємо клік по label
+        pass
+
+    for label in labels:
+        # Точний рядок країни в списку (не плутати з nav)
+        for sel in (
+            f"button:has-text('{label}')",
+            f"a:has-text('{label}')",
+            f"[role='button']:has-text('{label}')",
+            f"[role='option']:has-text('{label}')",
+            f"li:has-text('{label}')",
+            f"div[role='button']:has-text('{label}')",
+        ):
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() == 0:
+                    continue
+                if not await loc.is_visible():
+                    try:
+                        await loc.scroll_into_view_if_needed(timeout=2000)
+                    except Exception:
+                        pass
+                await loc.click(timeout=4000, force=True)
+                logger.info("Vinted connect: picked country %r", label)
+                await page.wait_for_timeout(800)
+                return True
+            except Exception:
+                continue
+        try:
+            import re
+
+            loc = page.get_by_text(re.compile(rf"^{re.escape(label)}$", re.I)).first
+            if await loc.count():
+                await loc.click(timeout=4000, force=True)
+                logger.info("Vinted connect: picked country (text) %r", label)
+                await page.wait_for_timeout(800)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _dismiss_gate_modals(page, domain: str) -> None:
+    """Cookies (Alle zulassen / Bestätigen) + country picker — інакше login під оверлеєм."""
+    for _ in range(4):
+        clicked_cookie = await _dismiss_cookies(page)
+        # Банер інколи лишається після першого кліку — ще раз
+        if await _cookie_banner_visible(page):
+            clicked_cookie = (await _dismiss_cookies(page)) or clicked_cookie
+        clicked_country = await _dismiss_country_picker(page, domain)
+        if not clicked_cookie and not clicked_country and not await _cookie_banner_visible(
+            page
+        ):
+            break
+        await page.wait_for_timeout(500)
 
 
 async def _page_looks_like_captcha(page) -> bool:
@@ -281,48 +566,30 @@ async def _page_looks_like_captcha(page) -> bool:
     return html_looks_like_hard_challenge(html)
 
 
-async def _wait_out_human_check(page, *, max_s: float = 25.0) -> bool:
-    """Cloudflare/Datadome interstitial (~5с) — чекаємо, поки зникне.
+async def _wait_out_human_check(
+    page, *, domain: str = "de", max_s: float = 35.0
+) -> bool:
+    """Чекаємо session-refresh / CF / Datadome / country+cookies, поки з’явиться auth UI.
 
-    Повертає False, якщо hard-challenge так і не пройшла.
-    Звичайна сторінка з Datadome JS у HTML — НЕ challenge.
+    Не повертаємо True на порожньому спінері — інакше no_email.
     """
     deadline = time.monotonic() + max_s
-    saw_challenge = False
     while time.monotonic() < deadline:
-        # Auth UI вже є — навіть якщо в HTML ще є dd-скрипти
-        if await _email_field_visible(page):
-            return True
-        for sel in (
-            "[data-testid='auth-select-type--login-email']",
-            "[data-testid='auth-select-type--register-email']",
-            "button:has-text('Weiter mit Google')",
-            "button:has-text('Continue with Google')",
-            "a:has-text('Einloggen')",
-            "a:has-text('registriere dich mit E-Mail')",
-            "[data-testid='header--login-button']",
-            "input[placeholder*='Suche']",
-            "input[placeholder*='Search']",
-        ):
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() and await loc.is_visible():
-                    return True
-            except Exception:
-                continue
-
-        challenged = await _page_looks_like_captcha(page)
-        if challenged:
-            saw_challenge = True
+        if await _page_is_session_refresh(page):
             await page.wait_for_timeout(700)
             continue
-        if saw_challenge:
-            await page.wait_for_timeout(1200)
-            if await _email_field_visible(page):
-                return True
+        await _dismiss_gate_modals(page, domain)
+        if await _email_field_visible(page) or await _auth_choice_visible(page):
             return True
+        if await _page_looks_like_captcha(page):
+            await page.wait_for_timeout(700)
+            continue
+        # Ще вантажиться (порожній документ без auth)
         await page.wait_for_timeout(500)
-    return not await _page_looks_like_captcha(page)
+    if await _page_is_session_refresh(page):
+        logger.warning("Vinted connect: still on session-refresh after %.0fs", max_s)
+        return False
+    return await _email_field_visible(page) or await _auth_choice_visible(page)
 
 
 async def _dump_debug(page, domain: str, tag: str) -> str | None:
@@ -332,6 +599,16 @@ async def _dump_debug(page, domain: str, tag: str) -> str | None:
         stamp = time.strftime("%Y%m%d_%H%M%S")
         path = dump_dir / f"vinted_connect_{domain}_{tag}_{stamp}.png"
         await page.screenshot(path=str(path), full_page=True)
+        try:
+            html_path = path.with_suffix(".html")
+            html_path.write_text(await page.content(), encoding="utf-8", errors="replace")
+            meta = path.with_suffix(".txt")
+            meta.write_text(
+                f"url={page.url}\ntitle={await page.title()}\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            logger.debug("Could not save connect HTML dump", exc_info=True)
         logger.warning("Vinted connect debug screenshot: %s", path)
         return str(path)
     except Exception:
@@ -433,10 +710,12 @@ async def capture_with_credentials(
                     f"https://www.{host}/",
                 )
             else:
-                # select_type часто показує Google/Apple + «Einloggen» (як на скріні DE)
+                # Актуальний login UI (2026): /member/login/select_type
+                # + «Mit E-Mail fortfahren». Старі signup/* — fallback.
                 start_urls = (
-                    f"https://www.{host}/member/signup/select_type?ref_url=%2F",
+                    f"https://www.{host}/member/login/select_type?ref_url=%2F",
                     f"https://www.{host}/member/signup/signin",
+                    f"https://www.{host}/member/signup/select_type?ref_url=%2F",
                     f"https://www.{host}/",
                 )
             navigated = False
@@ -457,11 +736,12 @@ async def capture_with_credentials(
                 )
 
             await page.wait_for_timeout(800)
-            await _dismiss_cookies(page)
+            await _dismiss_gate_modals(page, domain)
 
-            # Перевірка на людину (~5с Cloudflare) — hard challenge лише
-            if not await _wait_out_human_check(page, max_s=28.0):
+            # session-refresh / CF / Datadome — чекаємо саме auth UI
+            if not await _wait_out_human_check(page, domain=domain, max_s=40.0):
                 await _dump_debug(page, domain, "captcha_early")
+                still_refresh = await _page_is_session_refresh(page)
                 if proxy_url:
                     try:
                         from vinted_proxy_pool import get_pool
@@ -483,7 +763,7 @@ async def capture_with_credentials(
                         pass
                     if next_proxy and next_proxy != proxy_url:
                         logger.warning(
-                            "Vinted Connect captcha on %s — retry via %s "
+                            "Vinted Connect captcha/refresh on %s — retry via %s "
                             "(attempt %d/%d)",
                             (
                                 proxy_url.split("@")[-1]
@@ -507,9 +787,18 @@ async def capture_with_credentials(
                             mode=mode_norm,
                             _proxy_attempt=_proxy_attempt + 1,
                         )
+                if still_refresh:
+                    return CaptureResult(
+                        False,
+                        None,
+                        domain,
+                        "Vinted завис на session-refresh (спінер). "
+                        "Проксі/IP не проходить перевірку — інший Webshare IP "
+                        "або Mac 🟢, потім нове посилання Connect.",
+                    )
                 return CaptureResult(False, None, domain, _CAPTCHA_HINT)
 
-            await _dismiss_cookies(page)
+            await _dismiss_gate_modals(page, domain)
 
             # DE модалка: реєстрація зверху, «Einloggen» знизу для існуючого акаунта
             if not await _email_field_visible(page):
@@ -518,6 +807,7 @@ async def capture_with_credentials(
                         page,
                         (
                             r"Du hast bereits ein Konto\?\s*Einloggen",
+                            r"Already have an account\??\s*Log in",
                             r"Einloggen",
                             r"Log in",
                             r"Se connecter",
@@ -530,6 +820,7 @@ async def capture_with_credentials(
                             page,
                             (
                                 "[data-testid='header--login-button']",
+                                "a[href*='/member/login']",
                                 "a[href*='/member/signup/signin']",
                                 "button:has-text('Log in')",
                                 "button:has-text('Anmelden')",
@@ -540,8 +831,8 @@ async def capture_with_credentials(
                                 "a:has-text('Einloggen')",
                             ),
                         )
-                    await page.wait_for_timeout(1000)
-                    await _dismiss_cookies(page)
+                    await page.wait_for_timeout(1200)
+                    await _dismiss_gate_modals(page, domain)
                 else:
                     await _click_by_text_fuzzy(
                         page,
@@ -553,7 +844,19 @@ async def capture_with_credentials(
                     )
                     await page.wait_for_timeout(800)
 
-            if not await _reveal_email_form(page, mode=mode_norm):
+            if not await _reveal_email_form(page, mode=mode_norm, domain=domain):
+                # Ще раз прямий login URL, якщо залишились на signup/home
+                if mode_norm == "login":
+                    try:
+                        await page.goto(
+                            f"https://www.{host}/member/login/select_type?ref_url=%2F",
+                            wait_until="domcontentloaded",
+                            timeout=45_000,
+                        )
+                        await _wait_out_human_check(page, domain=domain, max_s=25.0)
+                        await _dismiss_gate_modals(page, domain)
+                    except Exception:
+                        logger.debug("login/select_type retry failed", exc_info=True)
                 if mode_norm == "register":
                     await _click_by_text_fuzzy(
                         page,
@@ -564,21 +867,27 @@ async def capture_with_credentials(
                         ),
                     )
                     await page.wait_for_timeout(1000)
-                if not await _reveal_email_form(page, mode=mode_norm):
+                if not await _reveal_email_form(page, mode=mode_norm, domain=domain):
                     dump = await _dump_debug(page, domain, "no_email")
                     captcha = await _page_looks_like_captcha(page)
+                    refresh = await _page_is_session_refresh(page)
                     await browser.close()
                     extra = f" Screenshot: {dump}." if dump else ""
-                    if captcha:
-                        return CaptureResult(False, None, domain, _CAPTCHA_HINT + extra)
+                    if captcha or refresh:
+                        return CaptureResult(
+                            False,
+                            None,
+                            domain,
+                            _CAPTCHA_HINT + extra,
+                        )
                     return CaptureResult(
                         False,
                         None,
                         domain,
-                        "Не знайдено поле email після «Continue with email» / "
-                        "«registriere dich mit E-Mail». Часто: капча після "
-                        "5с-перевірки, зміна UI, або акаунт лише Google/Apple. "
-                        "Mac 🟢 → нове посилання; за потреби VINTED_CONNECT_HEADED=1."
+                        "Не знайдено поле email після «Mit E-Mail fortfahren» / "
+                        "«Continue with email». Часто: зміна UI, або акаунт лише "
+                        "Google/Apple. Нове посилання Connect; за потреби "
+                        "VINTED_CONNECT_HEADED=1."
                         + extra,
                     )
 
