@@ -192,11 +192,36 @@ def test_bootstrap_failed_message_uses_long_cooldown(monkeypatch):
 
 def test_soft_block_cooldown_capped(monkeypatch):
     p = _bare_parser()
+    monkeypatch.setattr(
+        "vinted_proxy_pool.get_pool",
+        lambda: type("P", (), {"status": staticmethod(lambda: {"ready": 0, "preferred_alive": False})})(),
+    )
+    monkeypatch.setattr("vinted_proxy_pool.preferred_proxy_url", lambda: None)
     for _ in range(8):
         p._apply_soft_block_cooldown("fr", 200)
     remaining = p._blocked_until["fr"] - time.monotonic()
     assert remaining <= VintedParser.MAX_SOFT_BLOCK_COOLDOWN_SECONDS + 1
-    assert remaining >= 50
+    assert remaining >= 20
+
+
+def test_soft_block_shorter_when_pool_ready(monkeypatch):
+    p = _bare_parser()
+    monkeypatch.setattr(
+        "vinted_proxy_pool.get_pool",
+        lambda: type(
+            "P",
+            (),
+            {
+                "status": staticmethod(
+                    lambda: {"ready": 2, "preferred_alive": False, "total": 2}
+                )
+            },
+        )(),
+    )
+    monkeypatch.setattr("vinted_proxy_pool.preferred_proxy_url", lambda: None)
+    p._apply_soft_block_cooldown("de", 200)
+    remaining = p._blocked_until["de"] - time.monotonic()
+    assert remaining <= 21
 
 
 def test_preferred_alive_clears_cooldown(monkeypatch):

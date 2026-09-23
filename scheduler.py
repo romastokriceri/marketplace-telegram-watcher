@@ -373,21 +373,44 @@ class Scheduler:
                 )
                 return
 
-            # Після довгого 403/Datadome cooldown — те саме: не тягнути backlog.
+            # Після довгого 403/Datadome cooldown — сіємо backlog, але свіжі
+            # лоти (≤ VINTED_RESEED_FRESH_SECONDS) все одно постимо.
             domain = str(group.params.get("domain") or "de")
             consume_reseed = getattr(parser, "consume_reseed_pending", None)
             if consume_reseed is not None and consume_reseed(domain):
+                try:
+                    fresh_s = float(
+                        os.getenv("VINTED_RESEED_FRESH_SECONDS", "120").strip() or "120"
+                    )
+                except ValueError:
+                    fresh_s = 120.0
+                now_seed = time.time()
+                keep: list = []
+                seeded = 0
                 for item in items:
+                    pub = getattr(item, "published_at_ts", None)
+                    if (
+                        pub is not None
+                        and fresh_s > 0
+                        and (now_seed - float(pub)) <= fresh_s
+                    ):
+                        keep.append(item)
+                        continue
                     await self.dedupe.mark_posted(item)
+                    seeded += 1
                 logger.info(
-                    "Post-cooldown reseed: marked %d %s item(s) without posting "
-                    "(domain=%s watches=%s). Далі — лише свіжі появи.",
-                    len(items),
+                    "Post-cooldown reseed: seeded %d, keep fresh %d %s "
+                    "(domain=%s fresh≤%.0fs watches=%s)",
+                    seeded,
+                    len(keep),
                     group.platform,
                     domain,
+                    fresh_s,
                     [w.id for w in group.watches],
                 )
-                return
+                items = keep
+                if not items:
+                    return
 
             max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
             now_ts = time.time()

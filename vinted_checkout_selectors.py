@@ -22,7 +22,13 @@ BUY_BUTTON_SELECTORS: list[str] = [
     "button:has-text('Buy now')",
     "button:has-text('Buy')",
     "button:has-text('Kaufen')",
+    "button:has-text('Jetzt kaufen')",
     "button:has-text('Acheter')",
+    "button:has-text('Acheter maintenant')",
+    "button:has-text('Comprar')",
+    "button:has-text('Comprar ahora')",
+    "button:has-text('Acquista')",
+    "button:has-text('Acquista ora')",
     "button:has-text('Kup teraz')",
     "button:has-text('Купить')",
 ]

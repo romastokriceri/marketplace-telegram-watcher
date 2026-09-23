@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import time
@@ -50,8 +51,70 @@ button{{margin-top:1rem;background:#09b1ba;color:#fff;border:0;border-radius:8px
 .hint{{color:#555;font-size:.9rem}}
 .err{{color:#b00020}}
 .ok{{color:#0a7}}
+.stage{{font-size:1.05rem;font-weight:600;min-height:1.5em;margin:1rem 0}}
+.pulse{{animation:pulse 1.2s ease-in-out infinite}}
+@keyframes pulse{{0%,100%{{opacity:1}}50%{{opacity:.45}}}}
 </style></head><body>{body}</body></html>"""
     return HTMLResponse(doc, status_code=status)
+
+
+def _waiting_page(token: str) -> HTMLResponse:
+    # token у JS лише через json.dumps — без XSS із спецсимволів
+    import json
+
+    token_js = json.dumps(token)
+    body = f"""
+<h1>Підключення Vinted…</h1>
+<p id="stage" class="stage pulse">Старт…</p>
+<p class="hint">Не закривайте вкладку. Зазвичай 30–90 секунд
+(cookies, країна, логін).</p>
+<script>
+(function() {{
+  var token = {token_js};
+  var stageEl = document.getElementById('stage');
+  function showDone(ok, msg) {{
+    stageEl.classList.remove('pulse');
+    document.body.innerHTML = '';
+    var h = document.createElement('h1');
+    h.className = ok ? 'ok' : 'err';
+    h.textContent = ok ? '✅ Готово' : 'Не вдалось';
+    var p = document.createElement('p');
+    p.textContent = msg || '';
+    var hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = ok
+      ? 'Закрийте вкладку і поверніться в Telegram.'
+      : 'Поверніться в Telegram і спробуйте нове посилання.';
+    document.body.appendChild(h);
+    document.body.appendChild(p);
+    document.body.appendChild(hint);
+  }}
+  async function tick() {{
+    try {{
+      var r = await fetch('/vinted/connect/status?token=' + encodeURIComponent(token), {{
+        cache: 'no-store'
+      }});
+      var j = await r.json();
+      var job = (j && j.job) || {{}};
+      if (job.stage) stageEl.textContent = job.stage;
+      if (job.status === 'ok') {{
+        showDone(true, 'Vinted ' + (job.message || '') + ' збережено зашифровано.');
+        return;
+      }}
+      if (job.status === 'error') {{
+        showDone(false, job.message || 'Помилка Connect');
+        return;
+      }}
+    }} catch (e) {{
+      stageEl.textContent = 'Оновлення статусу…';
+    }}
+    setTimeout(tick, 1000);
+  }}
+  tick();
+}})();
+</script>
+"""
+    return _page("Підключення…", body)
 
 
 @app.get("/ebay/callback", response_class=HTMLResponse)
@@ -282,7 +345,7 @@ async def vinted_connect_page(
 <script>
 document.getElementById('f').addEventListener('submit', function() {{
   var b = document.getElementById('go');
-  b.disabled = true; b.textContent = 'Зачекайте, відкривається браузер…';
+  b.disabled = true; b.textContent = 'Зачекайте — покажемо етапи…';
 }});
 </script>
 """
@@ -315,64 +378,98 @@ async def vinted_connect_login(
         )
 
     job_id = token[:24]
-    _connect_jobs[job_id] = {"status": "running", "chat_id": chat_id, "message": ""}
+    existing = _connect_jobs.get(job_id)
+    if existing and existing.get("status") == "running":
+        return _waiting_page(token)
 
-    result = await capture_with_credentials(
-        domain=domain.strip().lower(),
-        email=email,
-        password=password,
-        mode="login",
-    )
-    password = ""  # noqa: F841
-
-    if not result.ok or not result.storage_state:
-        _connect_jobs[job_id] = {
-            "status": "error",
-            "chat_id": chat_id,
-            "message": result.message,
-        }
-        await _notify(chat_id, f"❌ Vinted Connect не вдалась: {result.message}")
-        return _page(
-            "Помилка",
-            f"<h1 class='err'>Не вдалось</h1>"
-            f"<p>{html.escape(result.message)}</p>"
-            "<p>Поверніться в Telegram і спробуйте нове посилання.</p>",
-            400,
-        )
-
-    try:
-        saved_domain = sessions_db.import_storage_state_dict(
-            chat_id,
-            config.accounts_encryption_key,
-            result.storage_state,
-            db_path=config.accounts_db_path,
-            preferred_domain=result.domain,
-        )
-    except (sessions_db.SessionImportError, ValueError) as exc:
-        await _notify(chat_id, f"❌ Vinted: не збережено сесію: {exc}")
-        return _page(
-            "Помилка",
-            f"<h1 class='err'>Сесію отримано, але не збережено</h1>"
-            f"<p>{html.escape(str(exc))}</p>",
-            400,
-        )
+    domain_norm = domain.strip().lower()
+    email_v = (email or "").strip()
+    password_v = password
 
     _connect_jobs[job_id] = {
-        "status": "ok",
+        "status": "running",
         "chat_id": chat_id,
-        "message": saved_domain,
+        "stage": "Старт…",
+        "message": "",
+        "updated_at": time.time(),
     }
-    await _notify(
-        chat_id,
-        f"✅ Vinted ({saved_domain}) підключено через Connect. "
-        "Можете перевірити сесію в «Мої акаунти».",
-    )
-    return _page(
-        "Готово",
-        f"<h1 class='ok'>✅ Готово</h1>"
-        f"<p>Vinted <b>{html.escape(saved_domain)}</b> збережено зашифровано.</p>"
-        "<p>Закрийте вкладку і поверніться в Telegram.</p>",
-    )
+
+    async def _on_progress(msg: str) -> None:
+        job = _connect_jobs.get(job_id)
+        if job is not None:
+            job["stage"] = msg
+            job["updated_at"] = time.time()
+
+    async def _runner() -> None:
+        nonlocal password_v
+        try:
+            result = await capture_with_credentials(
+                domain=domain_norm,
+                email=email_v,
+                password=password_v,
+                mode="login",
+                on_progress=_on_progress,
+            )
+            password_v = ""
+            if not result.ok or not result.storage_state:
+                _connect_jobs[job_id] = {
+                    "status": "error",
+                    "chat_id": chat_id,
+                    "stage": "Помилка",
+                    "message": result.message,
+                    "updated_at": time.time(),
+                }
+                await _notify(
+                    chat_id, f"❌ Vinted Connect не вдалась: {result.message}"
+                )
+                return
+
+            await _on_progress("Збереження в Telegram…")
+            try:
+                saved_domain = sessions_db.import_storage_state_dict(
+                    chat_id,
+                    config.accounts_encryption_key,
+                    result.storage_state,
+                    db_path=config.accounts_db_path,
+                    preferred_domain=result.domain,
+                )
+            except (sessions_db.SessionImportError, ValueError) as exc:
+                _connect_jobs[job_id] = {
+                    "status": "error",
+                    "chat_id": chat_id,
+                    "stage": "Помилка",
+                    "message": str(exc),
+                    "updated_at": time.time(),
+                }
+                await _notify(chat_id, f"❌ Vinted: не збережено сесію: {exc}")
+                return
+
+            _connect_jobs[job_id] = {
+                "status": "ok",
+                "chat_id": chat_id,
+                "stage": "Готово",
+                "message": saved_domain,
+                "updated_at": time.time(),
+            }
+            await _notify(
+                chat_id,
+                f"✅ Vinted ({saved_domain}) підключено через Connect. "
+                "Можете перевірити сесію в «Мої акаунти».",
+            )
+        except Exception as exc:
+            logger.exception("Vinted connect job failed")
+            password_v = ""
+            _connect_jobs[job_id] = {
+                "status": "error",
+                "chat_id": chat_id,
+                "stage": "Помилка",
+                "message": f"Внутрішня помилка: {exc}",
+                "updated_at": time.time(),
+            }
+            await _notify(chat_id, f"❌ Vinted Connect: {exc}")
+
+    asyncio.create_task(_runner())
+    return _waiting_page(token)
 
 
 @app.get("/vinted/connect/status")

@@ -148,6 +148,28 @@ def test_parse_relative_listed_age():
     assert ts == now - 7200
     ts = parse_relative_listed_age("5 minutes ago", now=now)
     assert ts == now - 300
+    ts = parse_relative_listed_age("Uploaded 2 min ago", now=now)
+    assert ts == now - 120
+    ts = parse_relative_listed_age("Hochgeladen vor 5 Min", now=now)
+    assert ts == now - 300
+
+
+def test_uploaded_from_item_details_html():
+    import time
+
+    from vinted_parser import VintedParser
+
+    html = """
+    <div class="details-list--details">
+      <div><div><span>Brand</span><div><span>My Little Pony</span></div></div></div>
+      <div><div><span>Condition</span><div><span>Very good</span></div></div></div>
+      <div><div><span>Material</span><div><span>Cardboard</span></div></div></div>
+      <div><div><span>Uploaded</span><div><span>2 min ago</span></div></div></div>
+    </div>
+    """
+    patch = VintedParser._enrichment_from_item_html(html)
+    assert "created_at_ts" in patch
+    assert abs(patch["created_at_ts"] - (time.time() - 120)) < 5
 
 
 def test_is_api_shaped_raw():

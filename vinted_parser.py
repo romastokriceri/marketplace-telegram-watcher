@@ -64,17 +64,40 @@ def is_api_shaped_raw(raw: dict) -> bool:
 
 
 def parse_relative_listed_age(text: str, *, now: float | None = None) -> float | None:
-    """«vor 3 Min» / «il y a 2 h» / «5 minutes ago» → unix ts публікації."""
+    """«vor 3 Min» / «Uploaded 2 min ago» / «il y a 2 h» → unix ts публікації."""
     if not text:
         return None
     raw = " ".join(str(text).split())
+    # Часто в UI: "Uploaded 2 min ago" / "Hochgeladen vor 3 Min." — зрізаємо префікс
+    low_full = raw.lower()
+    for prefix in (
+        "uploaded",
+        "hochgeladen",
+        "mis en ligne",
+        "mise en ligne",
+        "publicado",
+        "subido",
+        "caricato",
+        "dodano",
+        "wystawiono",
+        "ajouté",
+    ):
+        if low_full.startswith(prefix):
+            raw = raw[len(prefix) :].lstrip(" :·|-")
+            break
     patterns = (
         # DE: vor 3 Min / vor 2 Std / vor 1 Tag
         (r"vor\s+(\d+)\s*(minuten?|mins?|min\.?|stunden?|std\.?|tage?n?)\b", "de"),
         # FR: il y a 3 min / 2 h / 1 jour
         (r"il\s+y\s+a\s+(\d+)\s*(minutes?|mins?|min\.?|heures?|h|jours?|j)\b", "fr"),
-        # EN: 3 minutes ago / 2 hours ago
-        (r"(\d+)\s*(minutes?|mins?|hours?|hrs?|h|days?)\s+ago\b", "en"),
+        # ES: hace 3 min / hace 2 h
+        (r"hace\s+(\d+)\s*(minutos?|mins?|min\.?|horas?|h|días?|dias?)\b", "es"),
+        # IT: 3 min fa / 2 ore fa
+        (r"(\d+)\s*(minuti?|mins?|min\.?|ore?|h|giorni?)\s+fa\b", "it"),
+        # PL: 3 min temu / 2 godz. temu
+        (r"(\d+)\s*(minut[y]?|min\.?|godz\.?|h|dni)\s+temu\b", "pl"),
+        # EN: 3 minutes ago / 2 hours ago / 2 min ago
+        (r"(\d+)\s*(minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago\b", "en"),
         # UK short: 3m ago / 2h ago
         (r"(\d+)\s*([mhd])\s*ago\b", "en_short"),
     )
@@ -85,11 +108,55 @@ def parse_relative_listed_age(text: str, *, now: float | None = None) -> float |
             continue
         n = int(m.group(1))
         unit = m.group(2).lower().rstrip(".")
-        if unit in {"m", "min", "mins", "minute", "minutes", "minuten"}:
+        if unit in {
+            "m",
+            "min",
+            "mins",
+            "minute",
+            "minutes",
+            "minuten",
+            "minuto",
+            "minutos",
+            "minuti",
+            "minuto",
+            "minuty",
+            "minut",
+        }:
             delta = n * 60
-        elif unit in {"h", "std", "stunde", "stunden", "hour", "hours", "hrs", "heure", "heures"}:
+        elif unit in {
+            "h",
+            "std",
+            "stunde",
+            "stunden",
+            "hour",
+            "hours",
+            "hrs",
+            "heure",
+            "heures",
+            "hora",
+            "horas",
+            "ora",
+            "ore",
+            "godz",
+        }:
             delta = n * 3600
-        elif unit in {"d", "j", "tag", "tage", "tagen", "day", "days", "jour", "jours"}:
+        elif unit in {
+            "d",
+            "j",
+            "tag",
+            "tage",
+            "tagen",
+            "day",
+            "days",
+            "jour",
+            "jours",
+            "día",
+            "dias",
+            "días",
+            "giorno",
+            "giorni",
+            "dni",
+        }:
             delta = n * 86400
         else:
             continue
@@ -256,7 +323,8 @@ class VintedParser(Parser):
     # Soft-block HTML (0 ItemBox) — коротший стеля: інакше Mac уже 🟢,
     # а fr/uk ще «сплять» 15–30 хв і пости не йдуть.
     MAX_SOFT_BLOCK_COOLDOWN_SECONDS = 300.0
-    DEFAULT_SOFT_BLOCK_COOLDOWN_SECONDS = 60.0
+    # Було 60с → 30с: з живим residential ще коротше (див. _soft_cooldown_cap).
+    DEFAULT_SOFT_BLOCK_COOLDOWN_SECONDS = 30.0
     # Anti-bot / session dead: не «справжній» missing route.
     BLOCK_HTTP_STATUSES = frozenset({401, 403, 404, 407, 451, 503})
     # 09.2026: /api/v2/catalog/items часто віддає 404 HTML, тоді як
@@ -587,17 +655,41 @@ class VintedParser(Parser):
         session.headers["Referer"] = f"https://www.{host}/catalog"
         session.headers["Origin"] = f"https://www.{host}"
 
-    def _cooldown_cap_seconds(self) -> float:
-        """З Mac/preferred не тримати домен 15–30 хв — інакше пости «замирають»."""
-        hard = self.MAX_403_COOLDOWN_SECONDS
+    def _has_residential_egress(self) -> bool:
+        """Живий Mac або ready≥1 у пулі — можна коротші cooldown."""
         try:
-            from vinted_proxy_pool import preferred_proxy_url
+            from vinted_proxy_pool import get_pool, preferred_proxy_url
 
+            st = get_pool().status()
+            if st.get("preferred_alive"):
+                return True
+            if int(st.get("ready") or 0) > 0:
+                return True
+            # Mac у .env навіть якщо зараз down — старий soft-cap для hard 403
             if preferred_proxy_url():
-                return min(hard, self.MAX_SOFT_BLOCK_COOLDOWN_SECONDS)
+                return True
         except Exception:
             pass
+        return False
+
+    def _cooldown_cap_seconds(self) -> float:
+        """З residential не тримати домен 15–30 хв — інакше пости «замирають»."""
+        hard = self.MAX_403_COOLDOWN_SECONDS
+        if self._has_residential_egress():
+            return min(hard, self.MAX_SOFT_BLOCK_COOLDOWN_SECONDS)
         return hard
+
+    def _soft_cooldown_cap(self) -> float:
+        """Живий пул/Mac → soft-block макс ~20с замість хвилин."""
+        if self._has_residential_egress():
+            try:
+                return float(
+                    os.getenv("VINTED_SOFT_BLOCK_ALIVE_CAP_SECONDS", "20").strip()
+                    or "20"
+                )
+            except ValueError:
+                return 20.0
+        return self.MAX_SOFT_BLOCK_COOLDOWN_SECONDS
 
     def _apply_block_cooldown(
         self, domain: str, status: int, *, base_seconds: float | None = None
@@ -631,18 +723,7 @@ class VintedParser(Parser):
         streak = self._block_streak.get(domain, 0) + 1
         self._block_streak[domain] = streak
         base = self.DEFAULT_SOFT_BLOCK_COOLDOWN_SECONDS
-        wait = min(
-            base * (2 ** (streak - 1)),
-            self.MAX_SOFT_BLOCK_COOLDOWN_SECONDS,
-        )
-        # Mac у .env — не тримати fr/uk хвилинами: tunnel часто вже ок
-        try:
-            from vinted_proxy_pool import preferred_proxy_url
-
-            if preferred_proxy_url():
-                wait = min(wait, 45.0)
-        except Exception:
-            pass
+        wait = min(base * (2 ** (streak - 1)), self._soft_cooldown_cap())
         self._blocked_until[domain] = time.monotonic() + wait
         self._drop_session(domain)
         if wait >= getattr(self, "reseed_after_cooldown_seconds", 120.0):
@@ -1181,6 +1262,8 @@ class VintedParser(Parser):
                 )
                 if items:
                     self._clear_block_streak(domain)
+                    if hasattr(self, "_soft_rotate_tried"):
+                        self._soft_rotate_tried.pop(domain, None)
                     return items
 
         marker_count = body.count("product-item-id-")
@@ -1206,6 +1289,44 @@ class VintedParser(Parser):
             catalog_url,
         )
         if soft_block:
+            # Один раз: mark_bad поточного + новий проксі, без довгого cooldown
+            if not hasattr(self, "_soft_rotate_tried"):
+                self._soft_rotate_tried = {}
+            if not self._soft_rotate_tried.get(domain):
+                self._soft_rotate_tried[domain] = True
+                self._mark_proxy_bad(domain, seconds=180.0)
+                self._drop_session(domain)
+                logger.info(
+                    "Vinted %s soft-block: rotate proxy once before cooldown",
+                    domain,
+                )
+                try:
+                    session = self._get_session(domain)
+                    response = self._session_get(
+                        session,
+                        catalog_url,
+                        headers=headers,
+                        timeout=45,
+                        allow_redirects=True,
+                    )
+                    body2 = getattr(response, "text", None) or ""
+                    items2 = self._parse_catalog_body(
+                        body2,
+                        host=host,
+                        domain=domain,
+                        catalog_url=catalog_url,
+                        source="curl_rotate",
+                    )
+                    if items2:
+                        self._clear_block_streak(domain)
+                        self._soft_rotate_tried.pop(domain, None)
+                        return items2
+                except Exception:
+                    logger.debug(
+                        "Vinted %s soft-block rotate retry failed",
+                        domain,
+                        exc_info=True,
+                    )
             self._apply_soft_block_cooldown(domain, status or 0)
             self._log_block_error(
                 domain,
@@ -1363,6 +1484,18 @@ class VintedParser(Parser):
             )
             return ""
 
+        # Короткий бюджет: раніше 60+20+4с тримало domain lock і душило пости.
+        try:
+            goto_ms = int(os.getenv("VINTED_PLAYWRIGHT_GOTO_MS", "15000").strip() or "15000")
+        except ValueError:
+            goto_ms = 15_000
+        try:
+            sel_ms = int(
+                os.getenv("VINTED_PLAYWRIGHT_SELECTOR_MS", "8000").strip() or "8000"
+            )
+        except ValueError:
+            sel_ms = 8_000
+
         locale = {
             "de": "de-DE",
             "fr": "fr-FR",
@@ -1386,13 +1519,15 @@ class VintedParser(Parser):
                     viewport={"width": 1365, "height": 900},
                 )
                 page = context.new_page()
-                page.goto(catalog_url, wait_until="domcontentloaded", timeout=60_000)
+                page.goto(
+                    catalog_url, wait_until="domcontentloaded", timeout=goto_ms
+                )
                 try:
                     page.wait_for_selector(
-                        '[data-testid^="product-item-id-"]', timeout=20_000
+                        '[data-testid^="product-item-id-"]', timeout=sel_ms
                     )
                 except Exception:
-                    page.wait_for_timeout(4000)
+                    page.wait_for_timeout(800)
                 html = page.content()
                 context.close()
                 browser.close()
@@ -1789,6 +1924,7 @@ class VintedParser(Parser):
 
         Увімкнено за замовчуванням (VINTED_HTML_ENRICH=1). Не чіпає лоти,
         у яких метадані вже є (API / embedded JSON).
+        Якщо є published_at — seller не блокує постинг (VINTED_HTML_ENRICH_NEED_SELLER=0).
         """
         if item.platform != "vinted":
             return item
@@ -1796,7 +1932,8 @@ class VintedParser(Parser):
             return item
         has_pub = item.published_at_ts is not None
         has_seller = bool(item.seller_meta)
-        if has_pub and has_seller:
+        need_seller = _env_truthy("VINTED_HTML_ENRICH_NEED_SELLER", "0")
+        if has_pub and (has_seller or not need_seller):
             return item
         try:
             return await asyncio.to_thread(self._enrich_item_sync, item)
@@ -1819,7 +1956,7 @@ class VintedParser(Parser):
         host = self._host_for(domain)
         item_id = item.item_id
 
-        # 1) details API
+        # 1) details API (короткий timeout — не гальмувати TG drip)
         details_url = f"https://www.{host}/api/v2/items/{item_id}/details"
         try:
             resp = self._session_get(
@@ -1831,7 +1968,7 @@ class VintedParser(Parser):
                     "Referer": item.url or f"https://www.{host}/items/{item_id}",
                     "X-Requested-With": "XMLHttpRequest",
                 },
-                timeout=20,
+                timeout=8,
             )
             if self._http_status(resp) == 200:
                 data = resp.json()
@@ -1852,7 +1989,7 @@ class VintedParser(Parser):
                     "Referer": f"https://www.{host}/",
                     "Sec-Fetch-Site": "same-origin",
                 },
-                timeout=30,
+                timeout=12,
                 allow_redirects=True,
             )
             if self._http_status(resp) != 200:
@@ -1883,7 +2020,10 @@ class VintedParser(Parser):
 
     @classmethod
     def _enrichment_from_item_html(cls, html: str) -> dict:
-        """Витягує created_at / user з HTML сторінки товару."""
+        """Витягує created_at / user з HTML сторінки товару.
+
+        Також «Uploaded 2 min ago» у details-list (sidebar) — без крихкого nth-child.
+        """
         patch: dict = {}
         if not html:
             return patch
@@ -1903,6 +2043,12 @@ class VintedParser(Parser):
                 ts = cls._coerce_ts(m.group(1))
                 if ts:
                     patch["created_at_ts"] = ts
+
+        # UI details-list: Uploaded / Hochgeladen / Mis en ligne …
+        if "created_at_ts" not in patch:
+            ts = cls._uploaded_relative_from_item_html(html)
+            if ts:
+                patch["created_at_ts"] = ts
 
         # user fragment
         um = re.search(
@@ -1939,6 +2085,71 @@ class VintedParser(Parser):
                         if ts:
                             patch["created_at_ts"] = ts
         return patch
+
+    @classmethod
+    def _uploaded_relative_from_item_html(cls, html: str) -> float | None:
+        """Sidebar «Uploaded · 2 min ago» / details-list row → unix ts."""
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+        except Exception:
+            soup = None
+
+        label_re = re.compile(
+            r"^(uploaded|hochgeladen|mis en ligne|mise en ligne|"
+            r"publicado|subido|caricato|dodano|wystawiono)\b",
+            re.I,
+        )
+
+        if soup is not None:
+            # 1) будь-який span/div з повним «Uploaded 2 min ago»
+            for el in soup.find_all(["span", "div", "time", "p"]):
+                text = el.get_text(" ", strip=True)
+                if not text or len(text) > 80:
+                    continue
+                if label_re.search(text) or re.search(
+                    r"\b\d+\s*(min|mins?|minutes?|h|hours?)\s+ago\b", text, re.I
+                ):
+                    ts = parse_relative_listed_age(text)
+                    if ts:
+                        return ts
+
+            # 2) рядок details-list: label + сусіднє значення
+            for el in soup.find_all(string=label_re):
+                parent = el.parent
+                if parent is None:
+                    continue
+                row = parent
+                for _ in range(4):
+                    if row is None:
+                        break
+                    # сусідні spans у тому ж row
+                    texts = [
+                        t.get_text(" ", strip=True)
+                        for t in row.find_all(["span", "div", "time"])
+                        if t.get_text(" ", strip=True)
+                    ]
+                    joined = " · ".join(texts[:6])
+                    ts = parse_relative_listed_age(joined)
+                    if ts:
+                        return ts
+                    row = row.parent
+
+        # Regex fallback без DOM (крихкий nth-child не потрібен)
+        m = re.search(
+            r"(?:Uploaded|Hochgeladen|Mis en ligne|Subido|Caricato|Dodano)"
+            r"[\s·:\-]*"
+            r"(\d+\s*(?:minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago"
+            r"|vor\s+\d+\s*\w+"
+            r"|il\s+y\s+a\s+\d+\s*\w+"
+            r"|hace\s+\d+\s*\w+"
+            r"|\d+\s*\w+\s+fa"
+            r"|\d+\s*\w+\s+temu)",
+            html,
+            re.I,
+        )
+        if m:
+            return parse_relative_listed_age(m.group(0))
+        return None
 
     def probe_transport_sync(
         self,

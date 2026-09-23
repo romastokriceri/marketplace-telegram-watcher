@@ -13,13 +13,17 @@ Datadome: Connect з «голого» DC IP сервера майже завжд
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+ProgressCb = Callable[[str], Awaitable[None] | None]
 
 DOMAIN_HOSTS = {
     "de": "vinted.de",
@@ -56,6 +60,18 @@ _CAPTCHA_HINT = (
     "Mac вимкнений → /vinted_proxies має показати ready ≥ 1 з твоїх 2 IP, "
     "потім нове посилання: Мої акаунти → Підключити Vinted → Увійти."
 )
+
+
+async def _emit_progress(on_progress: ProgressCb | None, message: str) -> None:
+    """Повідомити клієнта Connect про етап (не валить логін при збої callback)."""
+    if not on_progress or not message:
+        return
+    try:
+        maybe = on_progress(message)
+        if inspect.isawaitable(maybe):
+            await maybe
+    except Exception:
+        logger.debug("Connect progress callback failed: %s", message, exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -731,6 +747,7 @@ async def capture_with_credentials(
     headless: bool | None = None,
     proxy_url: str | None = None,
     mode: str = "login",
+    on_progress: ProgressCb | None = None,
     _proxy_attempt: int = 0,
 ) -> CaptureResult:
     """Логін або реєстрація email/password у Chromium → storage_state.
@@ -738,6 +755,7 @@ async def capture_with_credentials(
     mode=login — лише вхід (без кліків Sign up).
     mode=register — створення акаунта (окремий шлях).
     proxy_url: якщо None — береться з пулу/Mac (див. _resolve_connect_proxy).
+    on_progress: текст етапу для UI клієнта Connect.
     """
     domain = (domain or "de").strip().lower()
     mode_norm = (mode or "login").strip().lower()
@@ -754,6 +772,7 @@ async def capture_with_credentials(
     if headless is None:
         headless = not _truthy("VINTED_CONNECT_HEADED", "0")
 
+    await _emit_progress(on_progress, "Підготовка проксі…")
     if proxy_url is None:
         proxy_url = _resolve_connect_proxy()
 
@@ -794,6 +813,7 @@ async def capture_with_credentials(
             "Підніми Mac-тунель або VINTED_PROXY_LIST_URL."
         )
 
+    await _emit_progress(on_progress, "Запуск браузера…")
     async with async_playwright() as p:
         browser = await p.chromium.launch(**launch_kwargs)
         context = await browser.new_context(
@@ -825,6 +845,7 @@ async def capture_with_credentials(
                     f"https://www.{host}/member/signup/select_type?ref_url=%2F",
                     f"https://www.{host}/",
                 )
+            await _emit_progress(on_progress, f"Відкриття Vinted ({domain})…")
             navigated = False
             for url in start_urls:
                 try:
@@ -843,9 +864,11 @@ async def capture_with_credentials(
                 )
 
             await page.wait_for_timeout(800)
+            await _emit_progress(on_progress, "Cookies і вибір країни…")
             await _dismiss_gate_modals(page, domain)
 
             # session-refresh / CF / Datadome — чекаємо саме auth UI
+            await _emit_progress(on_progress, "Очікування перевірки безпеки…")
             if not await _wait_out_human_check(page, domain=domain, max_s=40.0):
                 await _dump_debug(page, domain, "captcha_early")
                 still_refresh = await _page_is_session_refresh(page)
@@ -885,6 +908,10 @@ async def capture_with_credentials(
                             _proxy_attempt + 1,
                             max_retries,
                         )
+                        await _emit_progress(
+                            on_progress,
+                            f"Інший проксі, повтор ({_proxy_attempt + 1})…",
+                        )
                         return await capture_with_credentials(
                             domain=domain,
                             email=email,
@@ -892,6 +919,7 @@ async def capture_with_credentials(
                             headless=headless,
                             proxy_url=next_proxy,
                             mode=mode_norm,
+                            on_progress=on_progress,
                             _proxy_attempt=_proxy_attempt + 1,
                         )
                 if still_refresh:
@@ -908,6 +936,7 @@ async def capture_with_credentials(
             await _dismiss_gate_modals(page, domain)
 
             # DE модалка: реєстрація зверху, «Einloggen» знизу для існуючого акаунта
+            await _emit_progress(on_progress, "Відкриття форми входу…")
             if not await _email_field_visible(page):
                 if mode_norm == "login":
                     switched = await _click_by_text_fuzzy(
@@ -998,6 +1027,7 @@ async def capture_with_credentials(
                         + extra,
                     )
 
+            await _emit_progress(on_progress, "Введення email…")
             email_filled = await _fill_first(
                 page,
                 (
@@ -1060,6 +1090,7 @@ async def capture_with_credentials(
                     timeout=3_000,
                 )
 
+            await _emit_progress(on_progress, "Введення пароля…")
             pwd_filled = await _fill_first(
                 page,
                 (
@@ -1088,6 +1119,7 @@ async def capture_with_credentials(
                     + (f" Screenshot: {dump}." if dump else ""),
                 )
 
+            await _emit_progress(on_progress, "Натискання «Увійти»…")
             await _click_first(
                 page,
                 (
@@ -1102,6 +1134,7 @@ async def capture_with_credentials(
                 ),
             )
 
+            await _emit_progress(on_progress, "Очікування входу…")
             logged_in = False
             deadline = time.monotonic() + LOGIN_TIMEOUT_MS / 1000.0
             while time.monotonic() < deadline:
@@ -1172,6 +1205,7 @@ async def capture_with_credentials(
                     "Якщо Datadome — живий Mac-тунель і нове посилання.",
                 )
 
+            await _emit_progress(on_progress, "Збереження сесії…")
             state = await context.storage_state()
             await browser.close()
             return CaptureResult(True, state, domain, "ok")

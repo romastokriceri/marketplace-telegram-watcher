@@ -286,3 +286,44 @@ async def test_post_cooldown_reseed_skips_backlog(monkeypatch, tmp_path):
     parser.fetch = AsyncMock(return_value=[_item("c")])
     await scheduler._run_watch(_watch())
     post.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_post_cooldown_reseed_keeps_fresh(monkeypatch, tmp_path):
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 0}
+    )
+    scheduler = Scheduler(config)
+    monkeypatch.setenv("VINTED_RESEED_FRESH_SECONDS", "180")
+
+    class FakeParser:
+        def consume_reseed_pending(self, domain: str) -> bool:
+            return True
+
+        fetch = AsyncMock(
+            return_value=[
+                _item("old", published_at_ts=time.time() - 600),
+                _item("new", published_at_ts=time.time() - 30),
+            ]
+        )
+
+    scheduler.parsers["vinted"] = FakeParser()
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_found_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_posted_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    post.assert_awaited()
+    assert post.await_args.args[0].item_id == "new"
+    # old seeded (+ possibly new after successful post)
+    assert mark.await_count >= 1
