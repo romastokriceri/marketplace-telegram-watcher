@@ -79,6 +79,29 @@ def _resolve_prep_chat_id(
     )
 
 
+def _prefs_status_block(
+    config: Config, buyer_chat_id: int, intent: purchase_intents.PurchaseIntent
+) -> str:
+    try:
+        import checkout_prefs
+        from vinted_actor import _domain_from_item_url
+
+        domain = _domain_from_item_url(intent.url)
+        if not domain or not config.accounts_encryption_key:
+            return ""
+        prefs = checkout_prefs.get_prefs(
+            buyer_chat_id,
+            domain,
+            config.accounts_encryption_key,
+            config.checkout_prefs_db_path,
+        )
+        summary = checkout_prefs.format_summary(prefs)
+        return f"\n\n📦 Оплата/доставка:\n{html.escape(summary)}"
+    except Exception:
+        logger.debug("prefs status for intent failed", exc_info=True)
+        return ""
+
+
 async def _run_vinted_prep(
     context: ContextTypes.DEFAULT_TYPE,
     *,
@@ -109,6 +132,7 @@ async def _run_vinted_prep(
         config.accounts_encryption_key,
         config.accounts_db_path,
         headless=True,
+        prefs_db_path=config.checkout_prefs_db_path,
     )
 
     if result.ok and result.checkout_url:
@@ -232,14 +256,16 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.answer("Готую checkout…")
         status_chat = requester
         status_msg_id: int | None = None
+        prefs_block = _prefs_status_block(config, buyer_chat, intent)
         try:
             status = await context.bot.send_message(
                 chat_id=requester,
                 text=(
                     f"⏳ Готую оплату на Vinted…\n"
                     f"{intent.title or intent.item_id}\n"
-                    "Бот відкриє лот сесією покупця (OWNER з .env, якщо є) "
-                    "через Mac/residential і натисне Pay."
+                    "Бот відкриє лот сесією покупця через Mac/residential, "
+                    "підставить оплату/доставку з налаштувань і натисне Pay."
+                    f"{prefs_block}"
                 ),
             )
             status_msg_id = status.message_id
@@ -252,7 +278,7 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 pass
             status = await context.bot.send_message(
                 chat_id=status_chat,
-                text="⏳ Готую оплату на Vinted…",
+                text=f"⏳ Готую оплату на Vinted…{prefs_block}",
                 message_thread_id=getattr(query.message, "message_thread_id", None),
             )
             status_msg_id = status.message_id
@@ -288,9 +314,10 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     intent_id, requester, config.purchase_intents_db_path
                 )
                 await query.answer("Готую checkout…")
+                prefs_block = _prefs_status_block(config, buyer_chat, intent)
                 status = await context.bot.send_message(
                     chat_id=requester,
-                    text="⏳ Готую оплату на Vinted…",
+                    text=f"⏳ Готую оплату на Vinted…{prefs_block}",
                 )
                 await _run_vinted_prep(
                     context,
@@ -345,7 +372,9 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 if buyer_chat is None:
                     await query.edit_message_text(f"❌ {buyer_err}")
                     return
-                await query.edit_message_text("⏳ Готую оплату на Vinted…")
+                await query.edit_message_text(
+                    f"⏳ Готую оплату на Vinted…{_prefs_status_block(config, buyer_chat, intent)}"
+                )
                 await _run_vinted_prep(
                     context,
                     chat_id=buyer_chat,

@@ -23,7 +23,9 @@ SNIPE_OUTCOMES = ("fired", "failed", "cancelled")
 
 
 def init_stats_db(db_path: str = DEFAULT_STATS_DB_PATH) -> None:
-    with sqlite3.connect(db_path) as conn:
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS requests (
@@ -57,7 +59,8 @@ def init_stats_db(db_path: str = DEFAULT_STATS_DB_PATH) -> None:
 
 def record_request(platform: str, db_path: str = DEFAULT_STATS_DB_PATH) -> None:
     init_stats_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("INSERT INTO requests (platform) VALUES (?)", (platform,))
         conn.commit()
 
@@ -122,7 +125,8 @@ def record_event(
     db_path: str = DEFAULT_STATS_DB_PATH,
 ) -> None:
     init_stats_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute(
             "INSERT INTO events (event_type, platform, detail) VALUES (?, ?, ?)",
             (event_type, platform, detail),
@@ -347,6 +351,18 @@ def last_item_posted_at(db_path: str = DEFAULT_STATS_DB_PATH) -> datetime | None
     return last_event_at(EVENT_ITEM_POSTED, db_path)
 
 
+def _local_midnight_utc_str(tz_name: str = "Europe/Berlin") -> str:
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = timezone.utc
+    now_local = datetime.now(tz)
+    start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def counts_since_local_midnight(
     event_type: str,
     db_path: str = DEFAULT_STATS_DB_PATH,
@@ -356,15 +372,7 @@ def counts_since_local_midnight(
 ) -> dict[str, int]:
     """Події з локальної півночі (календарний день)."""
     init_stats_db(db_path)
-    try:
-        from zoneinfo import ZoneInfo
-
-        tz = ZoneInfo(tz_name)
-    except Exception:
-        tz = timezone.utc
-    now_local = datetime.now(tz)
-    start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
-    start_utc = start_local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    start_utc = _local_midnight_utc_str(tz_name)
     if detail is None:
         sql = """
             SELECT platform, COUNT(*)
@@ -382,9 +390,38 @@ def counts_since_local_midnight(
             GROUP BY platform
             """
         params = (event_type, detail, start_utc)
-    with sqlite3.connect(db_path) as conn:
+    with sqlite3.connect(db_path, timeout=30) as conn:
         rows = conn.execute(sql, params).fetchall()
     return {platform: int(count) for platform, count in rows}
+
+
+def dedupe_counts_since_local_midnight(
+    dedupe_db_path: str,
+    *,
+    tz_name: str = "Europe/Berlin",
+    platforms: tuple[str, ...] = ("ebay", "vinted", "kleinanzeigen"),
+) -> dict[str, int]:
+    """Унікальні item_id у dedupe з локальної півночі — надійніше за events
+    під високим RPM (events раніше губились без WAL/busy_timeout)."""
+    start_utc = _local_midnight_utc_str(tz_name)
+    out = {p: 0 for p in platforms}
+    try:
+        with sqlite3.connect(dedupe_db_path, timeout=30) as conn:
+            rows = conn.execute(
+                """
+                SELECT platform, COUNT(*)
+                FROM posted_items
+                WHERE datetime(posted_at) >= datetime(?)
+                GROUP BY platform
+                """,
+                (start_utc,),
+            ).fetchall()
+    except sqlite3.Error:
+        return out
+    for platform, count in rows:
+        if platform in out:
+            out[platform] = int(count)
+    return out
 
 
 def daily_summary(
@@ -394,8 +431,14 @@ def daily_summary(
     *,
     rate_window_minutes: float = 60.0,
     tz_name: str = "Europe/Berlin",
+    dedupe_db_path: str | None = None,
+    hide_kleinanzeigen: bool = True,
 ) -> dict:
-    """Агрегати для /stats."""
+    """Агрегати для /stats.
+
+    hide_kleinanzeigen=True (дефолт): у відповіді KA завжди 0 і не світиться
+    власниці як активна платформа.
+    """
     found = counts_per_platform(EVENT_ITEM_FOUND, since_hours, db_path)
     posted = counts_per_platform(EVENT_ITEM_POSTED, since_hours, db_path)
     posted_hour = counts_per_platform(EVENT_ITEM_POSTED, 1.0, db_path)
@@ -421,8 +464,15 @@ def daily_summary(
     )
     window = max(1.0, float(rate_window_minutes))
 
+    display_platforms = tuple(p for p in platforms if p != "kleinanzeigen")
+    if not hide_kleinanzeigen:
+        display_platforms = platforms
+
     def _fill(d: dict[str, int]) -> dict[str, int]:
-        return {p: d.get(p, 0) for p in platforms}
+        filled = {p: int(d.get(p, 0)) for p in platforms}
+        if hide_kleinanzeigen:
+            filled["kleinanzeigen"] = 0
+        return filled
 
     filtered_merged: dict[str, int] = {}
     for p in platforms:
@@ -431,19 +481,44 @@ def daily_summary(
         else:
             filtered_merged[p] = ai_today.get(p, 0)
 
-    return {
-        "requests_per_minute": {p: requests_per_minute(p, db_path) for p in platforms},
+    dedupe_today = {p: 0 for p in platforms}
+    if dedupe_db_path:
+        dedupe_today = dedupe_counts_since_local_midnight(
+            dedupe_db_path, tz_name=tz_name, platforms=platforms
+        )
+    # «Сьогодні» для власників: max(events posted, dedupe) — dedupe не губить
+    # записи під навантаженням і включає те, що вже пішло в чат.
+    today_best: dict[str, int] = {}
+    for p in platforms:
+        today_best[p] = max(int(posted_today.get(p, 0)), int(dedupe_today.get(p, 0)))
+
+    result = {
+        "requests_per_minute": {
+            p: (0 if (hide_kleinanzeigen and p == "kleinanzeigen") else requests_per_minute(p, db_path))
+            for p in platforms
+        },
         "avg_rpm_hour": {
-            p: avg_requests_per_minute(p, minutes=window, db_path=db_path)
+            p: (
+                0.0
+                if (hide_kleinanzeigen and p == "kleinanzeigen")
+                else avg_requests_per_minute(p, minutes=window, db_path=db_path)
+            )
             for p in platforms
         },
         "requests_last_hour": {
-            p: requests_in_window(p, minutes=window, db_path=db_path) for p in platforms
+            p: (
+                0
+                if (hide_kleinanzeigen and p == "kleinanzeigen")
+                else requests_in_window(p, minutes=window, db_path=db_path)
+            )
+            for p in platforms
         },
         "items_found": _fill(found),
         "items_posted": _fill(posted),
         "items_posted_hour": _fill(posted_hour),
         "items_posted_today": _fill(posted_today),
+        "items_dedupe_today": _fill(dedupe_today),
+        "items_today": _fill(today_best),
         "items_ai_filtered": _fill(ai_filtered),
         "items_filtered_today": _fill(filtered_merged),
         "ebay_auctions_posted": int(auctions.get("ebay", 0)),
@@ -453,4 +528,7 @@ def daily_summary(
         "errors": error_counts(since_hours, db_path),
         "rate_window_minutes": window,
         "stats_day_tz": tz_name,
+        "display_platforms": display_platforms,
+        "hide_kleinanzeigen": hide_kleinanzeigen,
     }
+    return result

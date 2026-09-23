@@ -320,8 +320,9 @@ async def prepare_checkout(
     domain: str | None = None,
     headless: bool = True,
     click_pay: bool | None = None,
+    prefs_db_path: str | None = None,
 ) -> PrepareCheckoutResult:
-    """Лот → Buy → екран Pay; опційно клік Pay (після Confirm у Telegram)."""
+    """Лот → Buy → prefs autofill → екран Pay; опційно клік Pay."""
     if click_pay is None:
         click_pay = checkout_click_pay_enabled()
 
@@ -550,8 +551,49 @@ async def prepare_checkout(
                         ),
                     )
 
+                # Prefs autofill (адреса / pickup / картка) перед Pay
+                prefs_note = ""
+                allow_pay = True
+                try:
+                    import checkout_prefs
+                    from vinted_checkout_apply import apply_checkout_prefs
+
+                    prefs_path = prefs_db_path or checkout_prefs.DEFAULT_DB_PATH
+                    prefs = checkout_prefs.get_prefs(
+                        chat_id, target.domain, encryption_key, prefs_path
+                    )
+                    if prefs is not None and not prefs.is_empty():
+                        applied = await apply_checkout_prefs(page, prefs)
+                        prefs_note = applied.message
+                        if not applied.ok:
+                            allow_pay = False
+                            return PrepareCheckoutResult(
+                                True,
+                                target.domain,
+                                page.url,
+                                applied.message
+                                + " Checkout відкрито — виправте prefs або оплатіть вручну.",
+                                pay_sel,
+                                paid=False,
+                            )
+                        # після заповнення форми Pay може з’явитись знову
+                        pay_sel = (
+                            await _wait_first_visible(
+                                page,
+                                checkout_sel.PAY_SCREEN_SELECTORS,
+                                timeout_ms=STEP_TIMEOUT_MS,
+                            )
+                            or pay_sel
+                        )
+                        checkout_url = page.url
+                except Exception as prefs_exc:
+                    logger.warning(
+                        "checkout prefs apply failed: %s", prefs_exc, exc_info=True
+                    )
+                    prefs_note = f"prefs skip: {prefs_exc}"
+
                 paid = False
-                if click_pay:
+                if click_pay and allow_pay:
                     clicked = await _click_first(
                         page, [pay_sel], timeout_ms=STEP_TIMEOUT_MS
                     )
@@ -566,7 +608,8 @@ async def prepare_checkout(
                             False,
                             target.domain,
                             checkout_url,
-                            "Екран Pay є, але клік по кнопці не вдався.",
+                            "Екран Pay є, але клік по кнопці не вдався."
+                            + (f" ({prefs_note})" if prefs_note else ""),
                             pay_sel,
                         )
                     # Дати UI час підтвердити / 3DS / success
@@ -586,6 +629,8 @@ async def prepare_checkout(
                         "Checkout підготовлено. Відкрийте лот у додатку Vinted "
                         "(той самий акаунт) і натисніть «Оплатити»."
                     )
+                if prefs_note:
+                    message = f"{message}\n({prefs_note})"
 
                 sessions_db.set_session_status(
                     chat_id,

@@ -659,6 +659,15 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
                 )
             ]
         )
+    if active:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "📦 Оплата і доставка",
+                    callback_data="account:checkout",
+                )
+            ]
+        )
     return InlineKeyboardMarkup(rows)
 
 
@@ -760,6 +769,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     awaiting = context.user_data.get("awaiting")
+    if isinstance(awaiting, str) and awaiting.startswith("checkout:"):
+        await _handle_checkout_prefs_text(update, context, awaiting)
+        return
     if awaiting == "ebay_keyword":
         await _handle_ebay_keyword(update, context, text)
         return
@@ -1287,6 +1299,314 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return
 
+    if data == "account:checkout" or data.startswith("account:checkout:"):
+        await _checkout_prefs_callback(update, context, user)
+        return
+
+
+# ---------- checkout prefs (оплата / доставка) ----------
+
+_CHECKOUT_FIELD_PROMPTS: dict[str, str] = {
+    "recipient_name": "Введіть ПІБ отримувача (як на Vinted):",
+    "address_line": "Введіть адресу (вулиця, будинок, suite):",
+    "postal_code": "Введіть поштовий індекс:",
+    "city": "Введіть місто:",
+    "phone": "Введіть телефон (+33…):",
+    "payment_last4": "Введіть останні 4 цифри картки на Vinted (або «-» щоб лишити як є):",
+    "carrier_hint": "Підказка перевізника (Colissimo, Chronopost, Mondial Relay…) або «-»:",
+    "pickup_point_hint": "Назва/адреса пункту видачі для пошуку на checkout або «-»:",
+}
+
+
+def _checkout_domain_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup:
+    sessions = [
+        s
+        for s in sessions_db.list_sessions(
+            chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+        )
+        if s.status == sessions_db.STATUS_ACTIVE
+    ]
+    rows = [
+        [
+            InlineKeyboardButton(
+                f"🌍 {s.domain.upper()}",
+                callback_data=f"account:checkout:dom:{s.domain}",
+            )
+        ]
+        for s in sessions
+    ]
+    rows.append(
+        [InlineKeyboardButton("« Назад", callback_data="account:checkout:back")]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def _checkout_prefs_keyboard(domain: str) -> InlineKeyboardMarkup:
+    d = domain
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🏠 Home delivery",
+                    callback_data=f"account:checkout:delivery:{d}:home",
+                ),
+                InlineKeyboardButton(
+                    "📦 Pickup point",
+                    callback_data=f"account:checkout:delivery:{d}:pickup",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "✏️ Отримувач",
+                    callback_data=f"account:checkout:edit:{d}:recipient_name",
+                ),
+                InlineKeyboardButton(
+                    "✏️ Адреса",
+                    callback_data=f"account:checkout:edit:{d}:address_line",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "✏️ Індекс",
+                    callback_data=f"account:checkout:edit:{d}:postal_code",
+                ),
+                InlineKeyboardButton(
+                    "✏️ Місто",
+                    callback_data=f"account:checkout:edit:{d}:city",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "✏️ Телефон",
+                    callback_data=f"account:checkout:edit:{d}:phone",
+                ),
+                InlineKeyboardButton(
+                    "💳 Картка (last4)",
+                    callback_data=f"account:checkout:edit:{d}:payment_last4",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "🚚 Перевізник",
+                    callback_data=f"account:checkout:edit:{d}:carrier_hint",
+                ),
+                InlineKeyboardButton(
+                    "📍 Пункт",
+                    callback_data=f"account:checkout:edit:{d}:pickup_point_hint",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "🗑 Очистити",
+                    callback_data=f"account:checkout:clear:{d}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "« Регіони", callback_data="account:checkout"
+                ),
+                InlineKeyboardButton(
+                    "« Акаунти", callback_data="account:checkout:back"
+                ),
+            ],
+        ]
+    )
+
+
+def _checkout_prefs_text(
+    chat_id: int, domain: str, config: Config
+) -> str:
+    import checkout_prefs
+
+    prefs = None
+    if config.accounts_encryption_key:
+        prefs = checkout_prefs.get_prefs(
+            chat_id,
+            domain,
+            config.accounts_encryption_key,
+            config.checkout_prefs_db_path,
+        )
+    flags = checkout_prefs.completeness_flags(prefs)
+    badges = (
+        f"{'✅' if flags['address'] else '⬜'} адреса · "
+        f"{'✅' if flags['phone'] else '⬜'} телефон · "
+        f"{'✅' if flags['card'] else '⬜'} картка · "
+        f"{'✅' if flags['delivery'] else '⬜'} доставка"
+    )
+    summary = checkout_prefs.format_summary(prefs)
+    return (
+        f"📦 <b>Оплата і доставка · {html.escape(domain.upper())}</b>\n\n"
+        f"{badges}\n\n"
+        f"<pre>{html.escape(summary)}</pre>\n\n"
+        "Ці дані бот підставить на Vinted checkout перед Pay. "
+        "Картку вказуйте лише last4 (вже збережену на акаунті)."
+    )
+
+
+async def _checkout_prefs_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: access.AccessUser,
+) -> None:
+    import checkout_prefs
+
+    query = update.callback_query
+    config: Config = context.application.bot_data["config"]
+    chat_id = user.chat_id
+    data = query.data or ""
+
+    if data == "account:checkout:back":
+        await _edit_accounts_menu(query, chat_id, config, accounts_menu_text(config))
+        return
+
+    if data == "account:checkout":
+        sessions = [
+            s
+            for s in sessions_db.list_sessions(
+                chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+            )
+            if s.status == sessions_db.STATUS_ACTIVE
+        ]
+        if not sessions:
+            await _safe_edit_message_text(
+                query,
+                "Спочатку підключіть Vinted (регіон FR/DE/…).",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("« Назад", callback_data="account:checkout:back")]]
+                ),
+            )
+            return
+        if len(sessions) == 1:
+            domain = sessions[0].domain
+            await _safe_edit_message_text(
+                query,
+                _checkout_prefs_text(chat_id, domain, config),
+                parse_mode="HTML",
+                reply_markup=_checkout_prefs_keyboard(domain),
+            )
+            return
+        await _safe_edit_message_text(
+            query,
+            "Оберіть регіон Vinted-акаунта (як FR / GB у кабінеті):",
+            reply_markup=_checkout_domain_keyboard(chat_id, config),
+        )
+        return
+
+    parts = data.split(":")
+    # account:checkout:dom:fr
+    if len(parts) >= 4 and parts[2] == "dom":
+        domain = parts[3]
+        await _safe_edit_message_text(
+            query,
+            _checkout_prefs_text(chat_id, domain, config),
+            parse_mode="HTML",
+            reply_markup=_checkout_prefs_keyboard(domain),
+        )
+        return
+
+    # account:checkout:delivery:fr:home
+    if len(parts) >= 5 and parts[2] == "delivery":
+        domain, method = parts[3], parts[4]
+        if not config.accounts_encryption_key:
+            await query.answer("Немає ACCOUNTS_ENCRYPTION_KEY", show_alert=True)
+            return
+        checkout_prefs.upsert_prefs(
+            chat_id,
+            domain,
+            config.accounts_encryption_key,
+            delivery_method=method,
+            db_path=config.checkout_prefs_db_path,
+        )
+        await _safe_edit_message_text(
+            query,
+            _checkout_prefs_text(chat_id, domain, config),
+            parse_mode="HTML",
+            reply_markup=_checkout_prefs_keyboard(domain),
+        )
+        return
+
+    # account:checkout:clear:fr
+    if len(parts) >= 4 and parts[2] == "clear":
+        domain = parts[3]
+        checkout_prefs.clear_prefs(chat_id, domain, config.checkout_prefs_db_path)
+        await _safe_edit_message_text(
+            query,
+            _checkout_prefs_text(chat_id, domain, config),
+            parse_mode="HTML",
+            reply_markup=_checkout_prefs_keyboard(domain),
+        )
+        return
+
+    # account:checkout:edit:fr:recipient_name
+    if len(parts) >= 5 and parts[2] == "edit":
+        domain, field = parts[3], parts[4]
+        if field not in _CHECKOUT_FIELD_PROMPTS:
+            await query.answer("Невідоме поле", show_alert=True)
+            return
+        context.user_data["awaiting"] = f"checkout:{domain}:{field}"
+        await query.message.reply_text(_CHECKOUT_FIELD_PROMPTS[field])
+        return
+
+
+async def _handle_checkout_prefs_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    awaiting: str,
+) -> None:
+    import checkout_prefs
+
+    config: Config = context.application.bot_data["config"]
+    # awaiting = checkout:{domain}:{field}
+    parts = awaiting.split(":", 2)
+    if len(parts) != 3:
+        context.user_data["awaiting"] = None
+        return
+    _, domain, field = parts
+    raw = (update.effective_message.text or "").strip()
+    if not config.accounts_encryption_key:
+        await update.effective_message.reply_text(
+            "❌ ACCOUNTS_ENCRYPTION_KEY не заданий на сервері."
+        )
+        context.user_data["awaiting"] = None
+        return
+
+    kwargs: dict = {}
+    if raw in {"-", "—", "skip", "пропустити"}:
+        if field == "payment_last4":
+            kwargs["payment_last4"] = ""
+        elif field in {"carrier_hint", "pickup_point_hint"}:
+            kwargs[field] = ""
+        else:
+            await update.effective_message.reply_text(
+                "Для цього поля потрібне значення (або змініть інше поле)."
+            )
+            return
+    else:
+        if field == "payment_last4":
+            digits = "".join(c for c in raw if c.isdigit())
+            if len(digits) < 4:
+                await update.effective_message.reply_text(
+                    "Потрібно щонайменше 4 цифри картки."
+                )
+                return
+            kwargs["payment_last4"] = digits
+        else:
+            kwargs[field] = raw
+
+    checkout_prefs.upsert_prefs(
+        update.effective_chat.id,
+        domain,
+        config.accounts_encryption_key,
+        db_path=config.checkout_prefs_db_path,
+        **kwargs,
+    )
+    context.user_data["awaiting"] = None
+    await update.effective_message.reply_text(
+        _checkout_prefs_text(update.effective_chat.id, domain, config),
+        parse_mode="HTML",
+        reply_markup=_checkout_prefs_keyboard(domain),
+    )
+
 
 # ---------- адмінка: користувачі ----------
 
@@ -1335,7 +1655,12 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if action == "stats":
         import stats as stats_module
 
-        summary = stats_module.daily_summary(db_path=config.stats_db_path)
+        summary = stats_module.daily_summary(
+            db_path=config.stats_db_path,
+            dedupe_db_path=config.dedupe_db_path,
+            tz_name=config.timezone,
+            hide_kleinanzeigen=True,
+        )
         await query.edit_message_text(_format_stats_html(summary), parse_mode="HTML")
         return
 
@@ -1877,7 +2202,7 @@ def _format_stats_html(summary: dict) -> str:
     found = summary["items_found"]
     posted = summary["items_posted"]
     posted_h = summary["items_posted_hour"]
-    posted_today = summary.get("items_posted_today") or {}
+    today = summary.get("items_today") or summary.get("items_posted_today") or {}
     filtered_today = summary.get("items_filtered_today") or {}
     ai_filtered = summary["items_ai_filtered"]
     snipes = summary["snipe_outcomes"]
@@ -1886,39 +2211,43 @@ def _format_stats_html(summary: dict) -> str:
     auctions_today = summary.get("ebay_auctions_today", 0)
     window = int(summary.get("rate_window_minutes", 60))
     day_tz = summary.get("stats_day_tz") or "Europe/Berlin"
+    platforms = tuple(summary.get("display_platforms") or ("ebay", "vinted"))
+
+    labels = {"ebay": "eBay", "vinted": "Vinted", "kleinanzeigen": "KA"}
 
     def _rpm(p: str) -> str:
         return f"{avg.get(p, 0.0):.2f}/хв ({req_h.get(p, 0)} за {window}хв)"
 
     def _plat(d: dict) -> str:
-        return (
-            f"eBay {d.get('ebay', 0)} · Vinted {d.get('vinted', 0)} · "
-            f"KA {d.get('kleinanzeigen', 0)}"
-        )
+        parts = [f"{labels.get(p, p)} {d.get(p, 0)}" for p in platforms]
+        return " · ".join(parts)
 
     lines = [
         f"📊 <b>Середня швидкість (останні {window} хв)</b>",
-        f"eBay: {_rpm('ebay')}",
-        f"Vinted: {_rpm('vinted')}",
-        f"Kleinanzeigen: {_rpm('kleinanzeigen')}",
-        "",
-        f"<b>Пости за {window} хв</b>",
-        _plat(posted_h),
-        f"з них eBay аукціони: {auctions_h}",
-        "",
-        f"<b>Сьогодні ({day_tz})</b>",
-        f"Опубліковано: {_plat(posted_today)}",
-        f"Відфільтровано: {_plat(filtered_today)}",
-        f"eBay аукціони сьогодні: {auctions_today}",
-        "",
-        "<b>За 24 год</b>",
-        f"Знайдено: {_plat(found)}",
-        f"Опубліковано: {_plat(posted)}",
-        f"з них eBay аукціони: {auctions}",
-        f"AI відсіяло: {_plat(ai_filtered)}",
-        f"Снайпи: fired {snipes.get('fired', 0)} · failed {snipes.get('failed', 0)} · "
-        f"cancelled {snipes.get('cancelled', 0)}",
     ]
+    for p in platforms:
+        lines.append(f"{labels.get(p, p)}: {_rpm(p)}")
+    lines.extend(
+        [
+            "",
+            f"<b>Пости за {window} хв</b>",
+            _plat(posted_h),
+            f"з них eBay аукціони: {auctions_h}",
+            "",
+            f"<b>Сьогодні ({day_tz})</b>",
+            f"Всього оголошень: {_plat(today)}",
+            f"Відфільтровано: {_plat(filtered_today)}",
+            f"eBay аукціони сьогодні: {auctions_today}",
+            "",
+            "<b>За 24 год</b>",
+            f"Знайдено: {_plat(found)}",
+            f"Опубліковано: {_plat(posted)}",
+            f"з них eBay аукціони: {auctions}",
+            f"AI відсіяло: {_plat(ai_filtered)}",
+            f"Снайпи: fired {snipes.get('fired', 0)} · failed {snipes.get('failed', 0)} · "
+            f"cancelled {snipes.get('cancelled', 0)}",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -1929,19 +2258,13 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     config: Config = context.application.bot_data["config"]
     import stats as stats_module
 
-    summary = stats_module.daily_summary(db_path=config.stats_db_path)
+    summary = stats_module.daily_summary(
+        db_path=config.stats_db_path,
+        dedupe_db_path=config.dedupe_db_path,
+        tz_name=config.timezone,
+        hide_kleinanzeigen=True,
+    )
     text = _format_stats_html(summary)
-
-    dedupe_path = config.dedupe_db_path
-    try:
-        with sqlite3.connect(dedupe_path) as conn:
-            total = conn.execute("SELECT COUNT(*) FROM posted_items").fetchone()[0]
-            today = conn.execute(
-                "SELECT COUNT(*) FROM posted_items WHERE date(posted_at) = date('now')"
-            ).fetchone()[0]
-        text = f"{text}\n\nDedupe сьогодні: {today} · всього: {total}"
-    except sqlite3.OperationalError:
-        pass
 
     await update.effective_message.reply_text(text, parse_mode="HTML")
 
@@ -2039,11 +2362,13 @@ def build_application(config: Config) -> Application:
     accounts_db.init_db(config.accounts_db_path)
     sessions_db.init_db(config.accounts_db_path)
     ai_filter_prefs.init_db(config.ai_filter_prefs_db_path)
+    import checkout_prefs
     import snipes_db
     import purchase_intents
     import purchase_handlers
     import snipe_handlers
 
+    checkout_prefs.init_db(config.checkout_prefs_db_path)
     snipes_db.init_db(config.snipes_db_path)
     purchase_intents.init_db(config.purchase_intents_db_path)
 

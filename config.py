@@ -45,6 +45,7 @@ class Config:
     snipes_db_path: str
     snipe_default_fire_offset_ms: int  # за скільки мс до кінця лоту стріляти
     purchase_intents_db_path: str  # confirm-to-pay заявки (без автооплати)
+    checkout_prefs_db_path: str  # адреса / доставка / last4 для autofill
     ebay_daily_budget: int
     ebay_poll_seconds: int
     vinted_poll_seconds: int
@@ -125,6 +126,9 @@ def load_config() -> Config:
         snipe_default_fire_offset_ms=int(os.getenv("SNIPE_DEFAULT_FIRE_OFFSET_MS", "120000")),
         purchase_intents_db_path=os.getenv(
             "PURCHASE_INTENTS_DB_PATH", "data/purchase_intents.db"
+        ),
+        checkout_prefs_db_path=os.getenv(
+            "CHECKOUT_PREFS_DB_PATH", "data/checkout_prefs.db"
         ),
         ebay_daily_budget=int(os.getenv("EBAY_DAILY_BUDGET", "4800")),
         ebay_poll_seconds=int(os.getenv("EBAY_POLL_SECONDS", "300")),

@@ -58,6 +58,7 @@ def make_config(tmp_path) -> Config:
         snipes_db_path=str(tmp_path / "snipes.db"),
         snipe_default_fire_offset_ms=3000,
         purchase_intents_db_path=str(tmp_path / "purchase_intents.db"),
+        checkout_prefs_db_path=str(tmp_path / "checkout_prefs.db"),
         ebay_daily_budget=4800,
         ebay_poll_seconds=300,
         vinted_poll_seconds=300,
