@@ -1306,118 +1306,228 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 # ---------- checkout prefs (оплата / доставка) ----------
 
+DOMAIN_FLAGS = {
+    "fr": "🇫🇷",
+    "de": "🇩🇪",
+    "uk": "🇬🇧",
+    "us": "🇺🇸",
+    "es": "🇪🇸",
+    "it": "🇮🇹",
+    "pl": "🇵🇱",
+}
+
+_CHECKOUT_FIELD_LABELS: dict[str, str] = {
+    "recipient_name": "Отримувач",
+    "address_line": "Адреса",
+    "postal_code": "Індекс",
+    "city": "Місто",
+    "phone": "Телефон",
+    "payment_last4": "Картка",
+    "carrier_hint": "Перевізник",
+    "pickup_point_hint": "Пункт видачі",
+}
+
 _CHECKOUT_FIELD_PROMPTS: dict[str, str] = {
-    "recipient_name": "Введіть ПІБ отримувача (як на Vinted):",
-    "address_line": "Введіть адресу (вулиця, будинок, suite):",
-    "postal_code": "Введіть поштовий індекс:",
-    "city": "Введіть місто:",
-    "phone": "Введіть телефон (+33…):",
-    "payment_last4": "Введіть останні 4 цифри картки на Vinted (або «-» щоб лишити як є):",
-    "carrier_hint": "Підказка перевізника (Colissimo, Chronopost, Mondial Relay…) або «-»:",
-    "pickup_point_hint": "Назва/адреса пункту видачі для пошуку на checkout або «-»:",
+    "recipient_name": "ПІБ отримувача:",
+    "address_line": "Адреса (вулиця, будинок, suite):",
+    "postal_code": "Поштовий індекс:",
+    "city": "Місто:",
+    "phone": "Телефон (+33…):",
+    "payment_last4": "Останні 4 цифри картки на Vinted:",
+    "carrier_hint": "Перевізник (Chronopost, Colissimo, Mondial Relay…):",
+    "pickup_point_hint": "Назва або адреса пункту видачі:",
 }
 
 
-def _checkout_domain_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup:
-    sessions = [
-        s
+def _active_vinted_domains(chat_id: int, config: Config) -> list[str]:
+    return [
+        s.domain
         for s in sessions_db.list_sessions(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
         if s.status == sessions_db.STATUS_ACTIVE
+        and s.domain
+        and s.domain != sessions_db.DOMAIN_PENDING
     ]
-    rows = [
-        [
-            InlineKeyboardButton(
-                f"🌍 {s.domain.upper()}",
-                callback_data=f"account:checkout:dom:{s.domain}",
+
+
+def _checkout_regions_text(chat_id: int, config: Config) -> str:
+    domains = _active_vinted_domains(chat_id, config)
+    if not domains:
+        return (
+            "📦 <b>Оплата і доставка</b>\n\n"
+            "Немає підключених регіонів Vinted.\n"
+            "Спочатку: Мої акаунти → Підключити Vinted."
+        )
+    import checkout_prefs
+
+    lines = [
+        "📦 <b>Оплата і доставка</b>\n",
+        "Оберіть регіон (лише підключені сесії).",
+        "Після вибору бот підтягне дані з акаунта Vinted через Playwright.\n",
+    ]
+    for d in domains:
+        flag = DOMAIN_FLAGS.get(d, "🌍")
+        prefs = None
+        if config.accounts_encryption_key:
+            prefs = checkout_prefs.get_prefs(
+                chat_id,
+                d,
+                config.accounts_encryption_key,
+                config.checkout_prefs_db_path,
             )
-        ]
-        for s in sessions
-    ]
+        status = (
+            "заповнено" if prefs and not prefs.is_empty() else "порожньо / підтягнемо"
+        )
+        lines.append(f"• {flag} <b>{d.upper()}</b> — {status}")
+    return "\n".join(lines)
+
+
+def _checkout_domain_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup:
+    """Окрема кнопка-карта на кожен підключений регіон."""
+    domains = _active_vinted_domains(chat_id, config)
+    import checkout_prefs
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for d in domains:
+        flag = DOMAIN_FLAGS.get(d, "🌍")
+        mark = ""
+        if config.accounts_encryption_key:
+            prefs = checkout_prefs.get_prefs(
+                chat_id,
+                d,
+                config.accounts_encryption_key,
+                config.checkout_prefs_db_path,
+            )
+            if prefs and not prefs.is_empty():
+                mark = " ✅"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{flag} {d.upper()}{mark}",
+                    callback_data=f"account:checkout:dom:{d}",
+                )
+            ]
+        )
     rows.append(
-        [InlineKeyboardButton("« Назад", callback_data="account:checkout:back")]
+        [InlineKeyboardButton("« Мої акаунти", callback_data="account:checkout:back")]
     )
     return InlineKeyboardMarkup(rows)
 
 
-def _checkout_prefs_keyboard(domain: str) -> InlineKeyboardMarkup:
-    d = domain
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "🏠 Home delivery",
-                    callback_data=f"account:checkout:delivery:{d}:home",
-                ),
-                InlineKeyboardButton(
-                    "📦 Pickup point",
-                    callback_data=f"account:checkout:delivery:{d}:pickup",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "✏️ Отримувач",
-                    callback_data=f"account:checkout:edit:{d}:recipient_name",
-                ),
-                InlineKeyboardButton(
-                    "✏️ Адреса",
-                    callback_data=f"account:checkout:edit:{d}:address_line",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "✏️ Індекс",
-                    callback_data=f"account:checkout:edit:{d}:postal_code",
-                ),
-                InlineKeyboardButton(
-                    "✏️ Місто",
-                    callback_data=f"account:checkout:edit:{d}:city",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "✏️ Телефон",
-                    callback_data=f"account:checkout:edit:{d}:phone",
-                ),
-                InlineKeyboardButton(
-                    "💳 Картка (last4)",
-                    callback_data=f"account:checkout:edit:{d}:payment_last4",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "🚚 Перевізник",
-                    callback_data=f"account:checkout:edit:{d}:carrier_hint",
-                ),
-                InlineKeyboardButton(
-                    "📍 Пункт",
-                    callback_data=f"account:checkout:edit:{d}:pickup_point_hint",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "🗑 Очистити",
-                    callback_data=f"account:checkout:clear:{d}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "« Регіони", callback_data="account:checkout"
-                ),
-                InlineKeyboardButton(
-                    "« Акаунти", callback_data="account:checkout:back"
-                ),
-            ],
-        ]
-    )
+def _btn_field_label(label: str, value: str, *, max_len: int = 22) -> str:
+    v = (value or "").strip()
+    if not v:
+        return f"{label}: —"
+    if len(v) > max_len:
+        v = v[: max_len - 1] + "…"
+    return f"{label}: {v}"
 
 
-def _checkout_prefs_text(
+def _checkout_prefs_keyboard(
     chat_id: int, domain: str, config: Config
-) -> str:
+) -> InlineKeyboardMarkup:
     import checkout_prefs
 
+    d = domain
+    prefs = None
+    if config.accounts_encryption_key:
+        prefs = checkout_prefs.get_prefs(
+            chat_id,
+            d,
+            config.accounts_encryption_key,
+            config.checkout_prefs_db_path,
+        )
+
+    def _val(field: str) -> str:
+        if prefs is None:
+            return ""
+        raw = str(getattr(prefs, field, "") or "").strip()
+        if field == "payment_last4" and raw:
+            return f"****{raw}"
+        return raw
+
+    method = (prefs.delivery_method if prefs else "") or ""
+    home_mark = "✅ " if method == checkout_prefs.DELIVERY_HOME else ""
+    pick_mark = "✅ " if method == checkout_prefs.DELIVERY_PICKUP else ""
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                f"{home_mark}🏠 Home delivery",
+                callback_data=f"account:checkout:delivery:{d}:home",
+            ),
+            InlineKeyboardButton(
+                f"{pick_mark}📦 Pickup point",
+                callback_data=f"account:checkout:delivery:{d}:pickup",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                _btn_field_label("👤", _val("recipient_name")),
+                callback_data=f"account:checkout:edit:{d}:recipient_name",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                _btn_field_label("🏠", _val("address_line"), max_len=28),
+                callback_data=f"account:checkout:edit:{d}:address_line",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                _btn_field_label("📮", _val("postal_code"), max_len=12),
+                callback_data=f"account:checkout:edit:{d}:postal_code",
+            ),
+            InlineKeyboardButton(
+                _btn_field_label("🏙", _val("city"), max_len=14),
+                callback_data=f"account:checkout:edit:{d}:city",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                _btn_field_label("📞", _val("phone"), max_len=18),
+                callback_data=f"account:checkout:edit:{d}:phone",
+            ),
+            InlineKeyboardButton(
+                _btn_field_label("💳", _val("payment_last4"), max_len=10),
+                callback_data=f"account:checkout:edit:{d}:payment_last4",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                _btn_field_label("🚚", _val("carrier_hint"), max_len=14),
+                callback_data=f"account:checkout:edit:{d}:carrier_hint",
+            ),
+            InlineKeyboardButton(
+                _btn_field_label("📍", _val("pickup_point_hint"), max_len=14),
+                callback_data=f"account:checkout:edit:{d}:pickup_point_hint",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "🔄 Оновити з Vinted",
+                callback_data=f"account:checkout:sync:{d}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🗑 Очистити поля",
+                callback_data=f"account:checkout:clear:{d}",
+            )
+        ],
+        [
+            InlineKeyboardButton("« Регіони", callback_data="account:checkout"),
+            InlineKeyboardButton("« Акаунти", callback_data="account:checkout:back"),
+        ],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def _checkout_prefs_text(chat_id: int, domain: str, config: Config) -> str:
+    import checkout_prefs
+
+    flag = DOMAIN_FLAGS.get(domain, "🌍")
     prefs = None
     if config.accounts_encryption_key:
         prefs = checkout_prefs.get_prefs(
@@ -1427,19 +1537,98 @@ def _checkout_prefs_text(
             config.checkout_prefs_db_path,
         )
     flags = checkout_prefs.completeness_flags(prefs)
+    has_addr = bool(prefs and (prefs.recipient_name or prefs.address_line))
+    has_card = bool(prefs and prefs.payment_last4)
+    has_point = bool(
+        prefs
+        and (
+            prefs.delivery_method != checkout_prefs.DELIVERY_PICKUP
+            or prefs.pickup_point_hint
+        )
+    )
     badges = (
-        f"{'✅' if flags['address'] else '⬜'} адреса · "
-        f"{'✅' if flags['phone'] else '⬜'} телефон · "
-        f"{'✅' if flags['card'] else '⬜'} картка · "
-        f"{'✅' if flags['delivery'] else '⬜'} доставка"
+        f"{'✅' if flags['delivery'] else '⬜'} спосіб · "
+        f"{'✅' if has_addr else '⬜'} адреса · "
+        f"{'✅' if has_card else '⬜'} картка · "
+        f"{'✅' if has_point else '⬜'} пункт"
     )
     summary = checkout_prefs.format_summary(prefs)
     return (
-        f"📦 <b>Оплата і доставка · {html.escape(domain.upper())}</b>\n\n"
+        f"📦 <b>Оплата і доставка · {flag} {html.escape(domain.upper())}</b>\n\n"
         f"{badges}\n\n"
         f"<pre>{html.escape(summary)}</pre>\n\n"
-        "Ці дані бот підставить на Vinted checkout перед Pay. "
-        "Картку вказуйте лише last4 (вже збережену на акаунті)."
+        "Натисніть поле, щоб змінити. Порожнє «—» = треба ввести "
+        "(на Vinted теж не знайшли).\n"
+        "🔄 підтягує знову з акаунта через Playwright."
+    )
+
+
+async def _sync_checkout_from_vinted(
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    chat_id: int,
+    domain: str,
+    config: Config,
+) -> None:
+    import checkout_prefs
+    from vinted_account_scrape import apply_scrape_to_prefs, scrape_account_prefs
+
+    await _safe_edit_message_text(
+        query,
+        f"⏳ Підтягую адресу/оплату з Vinted ({domain.upper()})…\n"
+        "Це Playwright + сесія; зачекайте ~15–40 с.",
+    )
+    if not config.accounts_encryption_key:
+        await _safe_edit_message_text(
+            query,
+            "❌ Немає ACCOUNTS_ENCRYPTION_KEY.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("« Регіони", callback_data="account:checkout")]]
+            ),
+        )
+        return
+
+    result = await scrape_account_prefs(
+        chat_id,
+        domain,
+        config.accounts_encryption_key,
+        config.accounts_db_path,
+        headless=True,
+    )
+    note = result.message
+    if result.ok and result.scraped is not None:
+        apply_scrape_to_prefs(
+            chat_id,
+            domain,
+            config.accounts_encryption_key,
+            result.scraped,
+            db_path=config.checkout_prefs_db_path,
+            overwrite=True,
+        )
+        prefs = checkout_prefs.get_prefs(
+            chat_id,
+            domain,
+            config.accounts_encryption_key,
+            config.checkout_prefs_db_path,
+        )
+        if prefs and not prefs.delivery_method:
+            checkout_prefs.upsert_prefs(
+                chat_id,
+                domain,
+                config.accounts_encryption_key,
+                delivery_method=checkout_prefs.DELIVERY_HOME,
+                db_path=config.checkout_prefs_db_path,
+            )
+
+    text = _checkout_prefs_text(chat_id, domain, config)
+    if note:
+        text = f"{text}\n\n<i>{html.escape(note)}</i>"
+    await _safe_edit_message_text(
+        query,
+        text,
+        parse_mode="HTML",
+        reply_markup=_checkout_prefs_keyboard(chat_id, domain, config),
     )
 
 
@@ -1460,51 +1649,47 @@ async def _checkout_prefs_callback(
         return
 
     if data == "account:checkout":
-        sessions = [
-            s
-            for s in sessions_db.list_sessions(
-                chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
+        domains = _active_vinted_domains(chat_id, config)
+        kb = (
+            _checkout_domain_keyboard(chat_id, config)
+            if domains
+            else InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "« Мої акаунти",
+                            callback_data="account:checkout:back",
+                        )
+                    ]
+                ]
             )
-            if s.status == sessions_db.STATUS_ACTIVE
-        ]
-        if not sessions:
-            await _safe_edit_message_text(
-                query,
-                "Спочатку підключіть Vinted (регіон FR/DE/…).",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("« Назад", callback_data="account:checkout:back")]]
-                ),
-            )
-            return
-        if len(sessions) == 1:
-            domain = sessions[0].domain
-            await _safe_edit_message_text(
-                query,
-                _checkout_prefs_text(chat_id, domain, config),
-                parse_mode="HTML",
-                reply_markup=_checkout_prefs_keyboard(domain),
-            )
-            return
+        )
         await _safe_edit_message_text(
             query,
-            "Оберіть регіон Vinted-акаунта (як FR / GB у кабінеті):",
-            reply_markup=_checkout_domain_keyboard(chat_id, config),
+            _checkout_regions_text(chat_id, config),
+            parse_mode="HTML",
+            reply_markup=kb,
         )
         return
 
     parts = data.split(":")
-    # account:checkout:dom:fr
     if len(parts) >= 4 and parts[2] == "dom":
         domain = parts[3]
-        await _safe_edit_message_text(
-            query,
-            _checkout_prefs_text(chat_id, domain, config),
-            parse_mode="HTML",
-            reply_markup=_checkout_prefs_keyboard(domain),
+        if domain not in _active_vinted_domains(chat_id, config):
+            await query.answer("Регіон не підключено", show_alert=True)
+            return
+        await _sync_checkout_from_vinted(
+            query, context, chat_id=chat_id, domain=domain, config=config
         )
         return
 
-    # account:checkout:delivery:fr:home
+    if len(parts) >= 4 and parts[2] == "sync":
+        domain = parts[3]
+        await _sync_checkout_from_vinted(
+            query, context, chat_id=chat_id, domain=domain, config=config
+        )
+        return
+
     if len(parts) >= 5 and parts[2] == "delivery":
         domain, method = parts[3], parts[4]
         if not config.accounts_encryption_key:
@@ -1521,11 +1706,10 @@ async def _checkout_prefs_callback(
             query,
             _checkout_prefs_text(chat_id, domain, config),
             parse_mode="HTML",
-            reply_markup=_checkout_prefs_keyboard(domain),
+            reply_markup=_checkout_prefs_keyboard(chat_id, domain, config),
         )
         return
 
-    # account:checkout:clear:fr
     if len(parts) >= 4 and parts[2] == "clear":
         domain = parts[3]
         checkout_prefs.clear_prefs(chat_id, domain, config.checkout_prefs_db_path)
@@ -1533,18 +1717,33 @@ async def _checkout_prefs_callback(
             query,
             _checkout_prefs_text(chat_id, domain, config),
             parse_mode="HTML",
-            reply_markup=_checkout_prefs_keyboard(domain),
+            reply_markup=_checkout_prefs_keyboard(chat_id, domain, config),
         )
         return
 
-    # account:checkout:edit:fr:recipient_name
     if len(parts) >= 5 and parts[2] == "edit":
         domain, field = parts[3], parts[4]
         if field not in _CHECKOUT_FIELD_PROMPTS:
             await query.answer("Невідоме поле", show_alert=True)
             return
+        prefs = None
+        if config.accounts_encryption_key:
+            prefs = checkout_prefs.get_prefs(
+                chat_id,
+                domain,
+                config.accounts_encryption_key,
+                config.checkout_prefs_db_path,
+            )
+        current = checkout_prefs.field_display_value(prefs, field)
+        label = _CHECKOUT_FIELD_LABELS.get(field, field)
         context.user_data["awaiting"] = f"checkout:{domain}:{field}"
-        await query.message.reply_text(_CHECKOUT_FIELD_PROMPTS[field])
+        await query.message.reply_text(
+            f"<b>{html.escape(label)}</b>\n"
+            f"{_CHECKOUT_FIELD_PROMPTS[field]}\n\n"
+            f"Зараз: <code>{html.escape(current)}</code>\n"
+            f"Надішліть нове значення або <code>-</code> щоб очистити.",
+            parse_mode="HTML",
+        )
         return
 
 
@@ -1556,7 +1755,6 @@ async def _handle_checkout_prefs_text(
     import checkout_prefs
 
     config: Config = context.application.bot_data["config"]
-    # awaiting = checkout:{domain}:{field}
     parts = awaiting.split(":", 2)
     if len(parts) != 3:
         context.user_data["awaiting"] = None
@@ -1571,16 +1769,8 @@ async def _handle_checkout_prefs_text(
         return
 
     kwargs: dict = {}
-    if raw in {"-", "—", "skip", "пропустити"}:
-        if field == "payment_last4":
-            kwargs["payment_last4"] = ""
-        elif field in {"carrier_hint", "pickup_point_hint"}:
-            kwargs[field] = ""
-        else:
-            await update.effective_message.reply_text(
-                "Для цього поля потрібне значення (або змініть інше поле)."
-            )
-            return
+    if raw in {"-", "—", "skip", "пропустити", "очистити"}:
+        kwargs[field] = ""
     else:
         if field == "payment_last4":
             digits = "".join(c for c in raw if c.isdigit())
@@ -1604,7 +1794,9 @@ async def _handle_checkout_prefs_text(
     await update.effective_message.reply_text(
         _checkout_prefs_text(update.effective_chat.id, domain, config),
         parse_mode="HTML",
-        reply_markup=_checkout_prefs_keyboard(domain),
+        reply_markup=_checkout_prefs_keyboard(
+            update.effective_chat.id, domain, config
+        ),
     )
 
 

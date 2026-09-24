@@ -136,7 +136,7 @@ async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> App
         )
         notes.append("address:ok" if filled_any else "address:поля не знайдено")
 
-    # 3) Pickup point
+    # 3) Pickup point — лише якщо є підказка; інакше лишаємо вибір з акаунта
     if prefs.delivery_method == checkout_prefs.DELIVERY_PICKUP:
         hint = " ".join(
             p
@@ -145,7 +145,6 @@ async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> App
         ).strip()
         if hint:
             await _fill_first(page, checkout_sel.PICKUP_SEARCH_SELECTORS, hint)
-            # клік по рядку зі збігом
             needles = [
                 n
                 for n in (
@@ -158,7 +157,6 @@ async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> App
             ]
             matched = await _click_containing_text(page, needles, timeout_ms=3_000)
             if not matched and prefs.pickup_point_hint.strip():
-                # fallback: будь-який видимий пункт зі списку
                 matched = await _click_first_visible(
                     page,
                     [
@@ -170,17 +168,15 @@ async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> App
                     timeout_ms=2_000,
                 )
             if not matched:
-                return ApplyPrefsResult(
-                    False,
-                    "Не знайдено пункт видачі за підказкою "
-                    f"«{prefs.pickup_point_hint or hint}». Pay не натиснуто.",
+                # Не валимо Pay: на акаунті вже може бути збережений пункт
+                notes.append(
+                    f"pickup:підказка «{prefs.pickup_point_hint or hint}» "
+                    "не знайдена — лишаю як у Vinted"
                 )
-            notes.append("pickup_point:ok")
+            else:
+                notes.append("pickup_point:ok")
         else:
-            return ApplyPrefsResult(
-                False,
-                "Для Pickup point задайте назву/адресу пункту в «Оплата і доставка».",
-            )
+            notes.append("pickup:з акаунта Vinted (підказку не задано)")
 
     # 4) Payment card by last4
     if prefs.has_payment():

@@ -64,7 +64,8 @@ def test_prefs_partial_update(tmp_path):
 def test_prefs_clear_and_summary(tmp_path):
     key = _key()
     db = str(tmp_path / "prefs.db")
-    assert "не задано" in checkout_prefs.format_summary(None)
+    empty = checkout_prefs.format_summary(None).lower()
+    assert "vinted" in empty or "немає" in empty or "нема" in empty or "підтягнути" in empty
     checkout_prefs.upsert_prefs(
         7,
         "fr",
@@ -83,10 +84,24 @@ def test_prefs_clear_and_summary(tmp_path):
     assert "Home" in summary
     flags = checkout_prefs.completeness_flags(prefs)
     assert flags["card"] is True
-    assert flags["address"] is False  # no full address line
+    assert flags["address"] is True
+    assert flags["delivery"] is True
 
     checkout_prefs.clear_prefs(7, "fr", db)
     assert checkout_prefs.get_prefs(7, "fr", key, db) is None
+
+
+def test_pickup_without_hint_still_complete():
+    prefs = checkout_prefs.CheckoutPrefs(
+        chat_id=1,
+        domain="fr",
+        delivery_method=checkout_prefs.DELIVERY_PICKUP,
+    )
+    flags = checkout_prefs.completeness_flags(prefs)
+    assert flags["delivery"] is True
+    summary = checkout_prefs.format_summary(prefs)
+    assert "Pickup" in summary or "pickup" in summary.lower()
+    assert "—" in summary
 
 
 def test_normalize_last4_from_masked():
@@ -115,13 +130,48 @@ def test_selectors_lists_nonempty():
 
 
 @pytest.mark.asyncio
-async def test_apply_checkout_prefs_empty_ok():
+async def test_apply_pickup_without_hint_uses_account():
     from vinted_checkout_apply import apply_checkout_prefs
 
-    prefs = checkout_prefs.CheckoutPrefs(chat_id=1, domain="fr")
-    result = await apply_checkout_prefs(None, prefs)
+    class _Loc:
+        async def is_visible(self, timeout=0):
+            return False
+
+        async def click(self, timeout=0):
+            return None
+
+        async def fill(self, *_a, **_k):
+            return None
+
+        async def inner_text(self, timeout=0):
+            return ""
+
+        @property
+        def first(self):
+            return self
+
+        def nth(self, _i):
+            return self
+
+        async def count(self):
+            return 0
+
+    class _Page:
+        def locator(self, *_a, **_k):
+            return _Loc()
+
+        def get_by_text(self, *_a, **_k):
+            return _Loc()
+
+    prefs = checkout_prefs.CheckoutPrefs(
+        chat_id=1,
+        domain="fr",
+        delivery_method=checkout_prefs.DELIVERY_PICKUP,
+        payment_last4="",  # з акаунта
+    )
+    result = await apply_checkout_prefs(_Page(), prefs)
     assert result.ok is True
-    assert "порожн" in result.message.lower() or "empty" in result.message.lower() or "дефолт" in result.message.lower()
+    assert "акаунт" in result.message.lower() or "vinted" in result.message.lower()
 
 
 @pytest.mark.asyncio

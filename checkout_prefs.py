@@ -264,50 +264,65 @@ def list_domains(chat_id: int, db_path: str = DEFAULT_DB_PATH) -> list[str]:
 
 
 def format_summary(prefs: CheckoutPrefs | None, *, html: bool = False) -> str:
-    """Короткий текст для DM / меню (без повного телефону в групі — повний у DM ок)."""
+    """Короткий текст для DM / меню."""
     if prefs is None or prefs.is_empty():
-        return "не задано (будуть дефолти Vinted-акаунта)"
+        return "полів ще немає — натисніть регіон, щоб підтягнути з Vinted"
 
     delivery = (
         "Pickup point"
         if prefs.delivery_method == DELIVERY_PICKUP
         else "Home delivery"
+        if prefs.delivery_method == DELIVERY_HOME
+        else "—"
     )
-    last4 = f"****{prefs.payment_last4}" if prefs.payment_last4 else "як у Vinted"
+    last4 = f"****{prefs.payment_last4}" if prefs.payment_last4 else "—"
     city_line = " ".join(
         p for p in (prefs.postal_code.strip(), prefs.city.strip()) if p
     ) or "—"
-    name = prefs.recipient_name.strip() or "—"
     lines = [
         f"Регіон: {prefs.domain.upper()}",
-        f"Отримувач: {name}",
+        f"Отримувач: {prefs.recipient_name.strip() or '—'}",
+        f"Адреса: {prefs.address_line.strip() or '—'}",
         f"Місто: {city_line}",
         f"Доставка: {delivery}",
         f"Картка: {last4}",
+        f"Телефон: {prefs.phone.strip() or '—'}",
     ]
-    if prefs.delivery_method == DELIVERY_PICKUP and prefs.pickup_point_hint:
-        lines.append(f"Пункт: {prefs.pickup_point_hint.strip()}")
+    if prefs.delivery_method == DELIVERY_PICKUP:
+        lines.append(f"Пункт: {prefs.pickup_point_hint.strip() or '—'}")
     if prefs.carrier_hint.strip():
         lines.append(f"Перевізник: {prefs.carrier_hint.strip()}")
-    text = "\n".join(lines)
-    return text
+    return "\n".join(lines)
 
 
 def completeness_flags(prefs: CheckoutPrefs | None) -> dict[str, bool]:
+    """Порожнє поле = ОК на checkout з Vinted-акаунта (✅).
+
+    Обов'язково лише вибір home/pickup. Пункт/адреса/картка — опційні
+    оверрайди; якщо вже збережені в акаунті, у боті вводити не треба.
+    """
     if prefs is None:
         return {
-            "address": False,
-            "phone": False,
-            "card": False,
+            "address": True,
+            "phone": True,
+            "card": True,
             "delivery": False,
         }
     return {
-        "address": prefs.has_shipping(),
-        "phone": bool(prefs.phone.strip()),
-        "card": prefs.has_payment(),
-        "delivery": prefs.delivery_method in DELIVERY_METHODS
-        and (
-            prefs.delivery_method == DELIVERY_HOME
-            or bool(prefs.pickup_point_hint.strip())
-        ),
+        "address": True,
+        "phone": True,
+        "card": True,
+        "delivery": prefs.delivery_method in DELIVERY_METHODS,
     }
+
+
+def field_display_value(prefs: CheckoutPrefs | None, field: str) -> str:
+    """Поточне значення поля для підказки в wizard."""
+    if prefs is None:
+        return "—"
+    raw = str(getattr(prefs, field, "") or "").strip()
+    if field == "payment_last4" and raw:
+        return f"****{raw}"
+    if raw:
+        return raw
+    return "—"

@@ -415,12 +415,12 @@ class Scheduler:
             max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
             now_ts = time.time()
             # Vinted: якщо є published_at — ріжемо по віку. Без ts після enrich
-            # раніше fail-closed душив УСІ html_itembox пости (API 404).
-            # Backlog ловить startup/morning/reseed; без ts — постимо (newest_first).
+            # за замовчуванням fail-closed (VINTED_MAX_AGE_REQUIRE_TS=1), інакше
+            # після cooldown у чат летять лоти без «Виставлено: N хв» уже застарілі.
             require_ts = False
             if group.platform == "vinted" and max_age_s > 0:
                 require_ts = os.getenv(
-                    "VINTED_MAX_AGE_REQUIRE_TS", "0"
+                    "VINTED_MAX_AGE_REQUIRE_TS", "1"
                 ).strip().lower() in {"1", "true", "yes", "on"}
 
             for item in items:
@@ -437,35 +437,12 @@ class Scheduler:
                             )
 
                     # 2) max-age AFTER enrich
-                    pub = getattr(item, "published_at_ts", None)
-                    if max_age_s > 0:
-                        if pub is not None:
-                            age = now_ts - float(pub)
-                            if age > max_age_s:
-                                logger.info(
-                                    "Skip stale %s %s: age %.0fs > max %ss",
-                                    item.platform,
-                                    item.item_id,
-                                    age,
-                                    max_age_s,
-                                )
-                                await self.dedupe.mark_posted(item)
-                                await stats.record_item_filtered_async(
-                                    item.platform, "age", self.config.stats_db_path
-                                )
-                                continue
-                        elif require_ts:
-                            logger.info(
-                                "Skip %s %s: no published_at_ts after enrich "
-                                "(fail-closed max-age)",
-                                item.platform,
-                                item.item_id,
-                            )
-                            await self.dedupe.mark_posted(item)
-                            await stats.record_item_filtered_async(
-                                item.platform, "age", self.config.stats_db_path
-                            )
-                            continue
+                    if self._should_skip_stale(item, now_ts=now_ts, require_ts=require_ts):
+                        await self.dedupe.mark_posted(item)
+                        await stats.record_item_filtered_async(
+                            item.platform, "age", self.config.stats_db_path
+                        )
+                        continue
 
                     await stats.record_item_found_async(
                         item.platform, self.config.stats_db_path
@@ -560,6 +537,21 @@ class Scheduler:
             await stats.record_item_filtered_async(
                 item.platform, filter_reason, self.config.stats_db_path
             )
+
+        # AI 429/504 може тримати лот хвилинами — повторна перевірка віку
+        # ПЕРЕД відправкою в TG (інакше «свіжий» стає годинним у чаті).
+        require_ts = False
+        max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
+        if item.platform == "vinted" and max_age_s > 0:
+            require_ts = os.getenv(
+                "VINTED_MAX_AGE_REQUIRE_TS", "1"
+            ).strip().lower() in {"1", "true", "yes", "on"}
+        if self._should_skip_stale(item, now_ts=time.time(), require_ts=require_ts):
+            await stats.record_item_filtered_async(
+                item.platform, "age", self.config.stats_db_path
+            )
+            return False, False
+
         posted_any = False
 
         for watch in group.watches:
@@ -579,6 +571,39 @@ class Scheduler:
             posted_any = posted_any or posted
 
         return posted_any, relevant
+
+    def _should_skip_stale(
+        self,
+        item: Item,
+        *,
+        now_ts: float,
+        require_ts: bool,
+    ) -> bool:
+        """True = не постити (застарілий або немає ts при fail-closed)."""
+        max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
+        if max_age_s <= 0:
+            return False
+        pub = getattr(item, "published_at_ts", None)
+        if pub is not None:
+            age = now_ts - float(pub)
+            if age > max_age_s:
+                logger.info(
+                    "Skip stale %s %s: age %.0fs > max %ss",
+                    item.platform,
+                    item.item_id,
+                    age,
+                    max_age_s,
+                )
+                return True
+            return False
+        if require_ts:
+            logger.info(
+                "Skip %s %s: no published_at_ts after enrich (fail-closed max-age)",
+                item.platform,
+                item.item_id,
+            )
+            return True
+        return False
 
     def _post_destination(
         self, watch: Watch, platform: str, relevant: bool, item: Item | None = None

@@ -11,7 +11,7 @@ import pytest
 
 from base import Item
 from db import Watch
-from scheduler import Scheduler
+from scheduler import Scheduler, WatchGroup
 import test_smoke
 
 
@@ -152,8 +152,8 @@ async def test_max_age_after_enrich_catches_html_stale(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_vinted_no_ts_after_enrich_still_posts_by_default(monkeypatch, tmp_path):
-    """Без VINTED_MAX_AGE_REQUIRE_TS=1 html без ts не блокуємо (API 404 шлях)."""
+async def test_vinted_no_ts_after_enrich_skipped_by_default(monkeypatch, tmp_path):
+    """Дефолт VINTED_MAX_AGE_REQUIRE_TS=1: html без ts не постимо."""
     config = make_config(tmp_path)
     config = type(config)(
         **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 5}
@@ -179,10 +179,50 @@ async def test_vinted_no_ts_after_enrich_still_posts_by_default(monkeypatch, tmp
     monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
     monkeypatch.setattr("scheduler.stats.record_item_found_async", AsyncMock())
     monkeypatch.setattr("scheduler.stats.record_item_posted_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_filtered_async", AsyncMock())
     monkeypatch.delenv("VINTED_MAX_AGE_REQUIRE_TS", raising=False)
 
     await scheduler._run_watch(_watch())
-    post.assert_awaited()
+    post.assert_not_awaited()
+    mark.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stale_after_slow_ai_skipped_before_post(monkeypatch, tmp_path):
+    """Лот був свіжий на enrich, але AI затримав — перед TG знову age-check."""
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{
+            **config.__dict__,
+            "startup_seed_dedupe": False,
+            "item_max_age_minutes": 5,
+            "ai_filter_enabled": True,
+        }
+    )
+    scheduler = Scheduler(config)
+    # свіжий на момент «знайшли»
+    item = _item("late", published_at_ts=time.time() - 60)
+
+    async def slow_relevant(*_a, **_k):
+        # симулюємо, що до посту лоту вже >5 хв
+        item.published_at_ts = time.time() - 600
+        return True, None
+
+    scheduler._is_relevant = slow_relevant  # type: ignore[method-assign]
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    filt = AsyncMock()
+    monkeypatch.setattr("scheduler.stats.record_item_filtered_async", filt)
+
+    group = WatchGroup(platform="vinted", params={}, watches=[_watch()])
+    posted, relevant = await scheduler._post_to_group_owners(item, group)
+    assert posted is False
+    assert relevant is False
+    post.assert_not_awaited()
+    filt.assert_awaited()
 
 
 @pytest.mark.asyncio

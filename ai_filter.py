@@ -1,6 +1,9 @@
 import logging
+import os
 import re
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -245,18 +248,53 @@ def _banned_category(title: str) -> str | None:
     return None
 
 
-# Free спочатку; платну VL — через OPENROUTER_MODELS коли є баланс.
+# Free першими (ранковий burst) → найдешевші paid VL з ротацією по latency.
+# Після 429 на будь-якій :free — увесь free-пул до наступного DAY_START_HOUR,
+# щоб не чекати 20с на мертві free перед кожним лотом.
 DEFAULT_MODELS: tuple[str, ...] = (
     "google/gemma-4-31b-it:free",
     "openrouter/free",
-    "qwen/qwen3-vl-8b-instruct",
+    "qwen/qwen3.7-flash",  # ~$0.03/$0.13 /1M, ~0.7s — primary paid
+    "google/gemini-2.5-flash-lite",  # ~$0.10/$0.40, ~0.5s — fast backup
+    "qwen/qwen3-vl-8b-instruct",  # ~$0.12/$0.46 — третій запас
 )
 
-RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+# Paid 429: короткий skip + зсув ротації на наступну (у тому ж запиті continue вже миттєвий).
+PAID_RATE_LIMIT_COOLDOWN_SECONDS = 15.0
+RATE_LIMIT_COOLDOWN_SECONDS = PAID_RATE_LIMIT_COOLDOWN_SECONDS  # alias
 FORBIDDEN_COOLDOWN_SECONDS = 90.0
-CONNECTION_ERROR_COOLDOWN_SECONDS = 20.0
+CONNECTION_ERROR_COOLDOWN_SECONDS = 15.0
 MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 300.0
 PAYMENT_REQUIRED_COOLDOWN_SECONDS = 600.0
+# Мінімум, якщо до ранкового reset менше хвилини (щоб не флапати).
+FREE_EXHAUSTED_MIN_SECONDS = 3600.0
+
+
+def _is_free_model(model: str) -> bool:
+    name = (model or "").strip().lower()
+    return name.endswith(":free") or name == "openrouter/free"
+
+
+def _free_exhausted_cooldown_seconds() -> float:
+    """Скільки сек тримати free вимкненими після 429 (до наступного ранку)."""
+    hour = int(os.getenv("DAY_START_HOUR", "8"))
+    tz_name = os.getenv("TIMEZONE", "Europe/Berlin")
+    try:
+        from datetime import timezone as _tz
+
+        if tz_name.upper() in ("UTC", "GMT"):
+            tz = _tz.utc
+        else:
+            tz = ZoneInfo(tz_name)
+        now = datetime.now(tz)
+        reset = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if now >= reset:
+            reset += timedelta(days=1)
+        wait = (reset - now).total_seconds()
+        return max(FREE_EXHAUSTED_MIN_SECONDS, wait)
+    except Exception:
+        # Windows без tzdata / дивний TZ — фіксоване вікно 6 год.
+        return max(FREE_EXHAUSTED_MIN_SECONDS, 6 * 3600.0)
 
 SYSTEM_PROMPT = (
     "Ти фільтр релевантності оголошень для маркетплейс-моніторингу "
@@ -363,13 +401,46 @@ class AiFilter:
     def _set_cooldown(self, model: str, seconds: float) -> None:
         self._cooldown_until[model] = time.monotonic() + seconds
 
+    def _demote_all_free(self, seconds: float) -> None:
+        """Після 429 на free — вимкнути весь free-пул до ранкового reset."""
+        for m in self.models:
+            if _is_free_model(m):
+                self._set_cooldown(m, seconds)
+        logger.warning(
+            "AI filter: free pool exhausted — paid-only for %.0fs "
+            "(until next DAY_START_HOUR)",
+            seconds,
+        )
+
+    def _on_rate_limited(self, model: str) -> float:
+        """Cooldown після 429; для free — довгий demote усього пулу."""
+        if _is_free_model(model):
+            seconds = _free_exhausted_cooldown_seconds()
+            self._demote_all_free(seconds)
+            return seconds
+        self._set_cooldown(model, PAID_RATE_LIMIT_COOLDOWN_SECONDS)
+        # Наступні лоти стартують з іншої paid, не чекаючи відігріву цієї.
+        try:
+            idx = self.models.index(model)
+            self._rotation_start = (idx + 1) % len(self.models)
+        except ValueError:
+            pass
+        return PAID_RATE_LIMIT_COOLDOWN_SECONDS
+
     def _ordered_models(self) -> list[str]:
+        """Ready першими; cooling лише якщо ready порожній (fail-open шлях)."""
         now = time.monotonic()
         n = len(self.models)
         rotated = [self.models[(self._rotation_start + i) % n] for i in range(n)]
         ready = [m for m in rotated if self._cooldown_until.get(m, 0.0) <= now]
-        cooling = [m for m in rotated if m not in ready]
-        return ready + cooling
+        if ready:
+            return ready
+        # Усі в cooldown — все одно спробувати (швидкий 429 → next / fail-open),
+        # від найраніше «відігрітої».
+        return sorted(
+            rotated,
+            key=lambda m: self._cooldown_until.get(m, 0.0),
+        )
 
     async def is_relevant(
         self, keywords: list[str], title: str, image_url: str | None = None
@@ -409,11 +480,11 @@ class AiFilter:
                     model, messages, max_tokens=5, temperature=0
                 )
             except _RateLimited:
-                self._set_cooldown(model, RATE_LIMIT_COOLDOWN_SECONDS)
+                cd = self._on_rate_limited(model)
                 logger.warning(
                     "AI filter: %s rate-limited (429), cooldown %.0fs, trying next model",
                     model,
-                    RATE_LIMIT_COOLDOWN_SECONDS,
+                    cd,
                 )
                 continue
             except _Forbidden:
@@ -531,11 +602,11 @@ class AiFilter:
                     model, messages, max_tokens=max_tokens, temperature=temperature
                 )
             except _RateLimited:
-                self._set_cooldown(model, RATE_LIMIT_COOLDOWN_SECONDS)
+                cd = self._on_rate_limited(model)
                 logger.warning(
                     "AI filter: %s rate-limited (429), cooldown %.0fs, trying next model",
                     model,
-                    RATE_LIMIT_COOLDOWN_SECONDS,
+                    cd,
                 )
                 continue
             except _Forbidden:
