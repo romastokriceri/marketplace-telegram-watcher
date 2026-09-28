@@ -26,6 +26,11 @@ class Item:
     published_at_ts: float | None = None
     # Ключі user.* з catalog-item (діагностика фільтра вік/відгуки).
     seller_meta: dict = field(default_factory=dict)
+    # eBay AUCTION (Browse summary) — для caption / підказки ставки.
+    bid_count: int | None = None
+    buy_it_now_price: float | None = None
+    minimum_to_bid: float | None = None
+    auction_end_ts: float | None = None
 
 
 class Parser(ABC):

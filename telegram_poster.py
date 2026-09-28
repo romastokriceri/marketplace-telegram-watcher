@@ -198,20 +198,45 @@ def build_caption(item: Item, tag: str | None = None) -> str:
     is_auction = (item.platform or "").lower() == "ebay" and listing == "AUCTION"
 
     if is_auction:
-        from ebay_parser import normalize_ebay_item_id
+        from ebay_parser import normalize_ebay_item_id, suggest_auction_max_bids
+        from ebay_trading import bid_increment
 
         snipe_id = normalize_ebay_item_id(item.item_id) or item.item_id or "ITEM_ID"
+        cur = (item.currency or "").strip()
+        bids = item.bid_count if item.bid_count is not None else 0
+        min_bid = item.minimum_to_bid
+        if min_bid is None and item.price > 0:
+            min_bid = (
+                round(item.price, 2)
+                if bids <= 0
+                else round(item.price + bid_increment(item.price), 2)
+            )
+        step = bid_increment(min_bid or item.price or 1.0)
+        lines.append("🔨 eBay AUCTION")
+        lines.append(item.title)
+        lines.append(f"Поточна ставка: {price}" + (f" ({bids} ставок)" if bids else " (ще без ставок)"))
+        if min_bid is not None:
+            lines.append(f"Мін. наступна ставка: {min_bid:.2f} {cur} (крок ≈ {step:.2f})")
+        if item.buy_it_now_price is not None and item.buy_it_now_price > 0:
+            lines.append(f"Buy It Now (викуп): {item.buy_it_now_price:.2f} {cur}")
+        if item.auction_end_ts:
+            from datetime import datetime, timezone
+
+            end = datetime.fromtimestamp(item.auction_end_ts, tz=timezone.utc)
+            lines.append(f"Кінець (UTC): {end.strftime('%d.%m %H:%M')}")
+        suggestions = suggest_auction_max_bids(
+            current_price=item.price or None,
+            minimum_to_bid=min_bid,
+            currency=cur,
+        )
+        if suggestions:
+            sug = " · ".join(f"{v:g}" for v in suggestions)
+            lines.append(f"Пропозиції макс.ліміту: {sug} {cur}")
         lines.extend(
             [
-                "🔨 eBay AUCTION",
-                item.title,
-                f"Current bid / price: {price}",
-                "«Зробити ставку» → вкажи макс. суму → бот стежить за ціною,",
-                "у останні ~2 хв поставить (не вище твого ліміту).",
-                "Якщо інші переб'ють ліміт — бот зупинить снайп і напише.",
-                "Або вручну: /snipe "
-                + snipe_id
-                + " <макс_ставка>",
+                "«Зробити ставку» → вкажи МАКС. ліміт → бот стежить,",
+                "у останні ~2 хв поставить (не вище ліміту). Статус прийде в особисті.",
+                f"Або: /snipe {snipe_id} <макс_ставка>",
             ]
         )
     else:
@@ -263,19 +288,15 @@ def build_vinted_buy_url(item: Item) -> str | None:
     return None
 
 
-# measured: 1–2 taps when already signed into eBay on that device —
-# xo?action=create → checkout / sign-in gate → payment step.
-# tested 2026-09-12 against known BIN deep-link pattern
-# pay.<site>/xo?action=create&item={id}&quantity=1 (legacy seller buttons);
-# fallback: listing?rt=nc (BIN-oriented item view).
-# ONLY for FIXED_PRICE (not AUCTION — bid ≠ buy).
-# TODO: login wall for signed-out users can exceed 2 taps (sign-in → 2FA →
-# checkout). No stable public Universal Link that skips auth. Official
-# Order API (buy.order) is the real 0-tap path once Limited Release is granted.
+# Buy Now: pay.ebay.*/xo?action=create часто дає «Something went wrong»
+# (rxo без повної сесії/shipping). Надійніше — сторінка лоту; юзер 1 тап Buy It Now.
 def build_ebay_buy_url(item: Item) -> str | None:
     if item.platform != "ebay":
         return None
     if (item.listing_type or "FIXED_PRICE").upper() == "AUCTION":
+        # Аукціон з BIN: ведемо на лот (там і ставка, і Buy It Now).
+        if item.buy_it_now_price and item.buy_it_now_price > 0 and _is_valid_item_url(item.url):
+            return item.url
         return None
     from ebay_parser import normalize_ebay_item_id
 
@@ -284,15 +305,9 @@ def build_ebay_buy_url(item: Item) -> str | None:
         return None
 
     if _is_valid_item_url(item.url):
-        host = urlparse(item.url).netloc.lower()
-        pay_host = _EBAY_PAY_HOST_BY_SITE.get(host)
-        if pay_host:
-            return (
-                f"https://{pay_host}/xo?action=create&item={legacy_id}&quantity=1"
-            )
-        return _with_query(item.url, rt="nc")
+        return item.url
 
-    return f"https://www.ebay.de/itm/{legacy_id}?rt=nc"
+    return f"https://www.ebay.de/itm/{legacy_id}"
 
 
 # measured: 2 taps — (1) open listing (2) «Nachricht schreiben» compose.
@@ -429,6 +444,18 @@ def build_keyboard(
         action = build_action_button(item, enabled=enable_buy_button)
         if action is not None:
             rows.append([action])
+        # Аукціон з Buy It Now — окрема кнопка на лот (xo deep-link ламається)
+        if (
+            is_auction
+            and buy_buttons_enabled(enable_buy_button)
+            and item.buy_it_now_price
+            and item.buy_it_now_price > 0
+        ):
+            bin_url = item.url if _is_valid_item_url(item.url) else None
+            if bin_url:
+                rows.append(
+                    [InlineKeyboardButton(text="🛒 Buy It Now (викуп)", url=bin_url)]
+                )
 
     if intent_id is not None and purchase_confirm_enabled():
         if not (platform == "vinted" and vinted_checkout_prep_enabled()):

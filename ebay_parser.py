@@ -34,6 +34,70 @@ def normalize_ebay_item_id(raw: str | None) -> str | None:
     return m.group(1) if m else None
 
 
+def _money_amount(raw: object) -> tuple[float | None, str]:
+    if not isinstance(raw, dict):
+        return None, ""
+    try:
+        return float(raw.get("value", 0)), str(raw.get("currency") or "")
+    except (TypeError, ValueError):
+        return None, ""
+
+
+def _parse_ebay_end_ts(raw: object) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def suggest_auction_max_bids(
+    *,
+    current_price: float | None,
+    minimum_to_bid: float | None,
+    currency: str = "EUR",
+) -> list[float]:
+    """Кілька розумних макс.лімітів з урахуванням кроку ставки."""
+    from ebay_trading import bid_increment
+
+    floor = minimum_to_bid
+    if floor is None and current_price is not None:
+        floor = round(current_price + bid_increment(current_price), 2)
+    if floor is None or floor <= 0:
+        return []
+    step = bid_increment(floor)
+    candidates = [
+        round(floor, 2),
+        round(floor + step, 2),
+        round(floor + 2 * step, 2),
+        round(floor + 5 * step, 2),
+    ]
+    # «круглі» суми трохи вище мінімуму
+    for nice in (10, 20, 25, 50, 75, 100, 150, 200, 250, 500, 1000):
+        if nice >= floor:
+            candidates.append(float(nice))
+            break
+    out: list[float] = []
+    seen: set[float] = set()
+    for v in candidates:
+        if v < floor - 1e-9:
+            continue
+        key = round(v, 2)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+        if len(out) >= 4:
+            break
+    return out
+
+
 def _upsize_ebay_image(url: str) -> str:
     if not url:
         return url
@@ -242,21 +306,45 @@ class EbayParser(Parser):
         skipped_bad_url = 0
         auction_count = 0
         for raw in raw_items:
-            price_raw = raw.get("price", {})
-            try:
-                price = float(price_raw.get("value", 0))
-            except (TypeError, ValueError):
-                price = 0.0
+            listing_type = self._resolve_listing_type(raw)
+            if listing_type == "AUCTION":
+                auction_count += 1
+                bid_price, bid_cur = _money_amount(raw.get("currentBidPrice"))
+                list_price, list_cur = _money_amount(raw.get("price"))
+                price = bid_price if bid_price is not None else (list_price or 0.0)
+                currency = bid_cur or list_cur or ""
+                bin_price, _bin_cur = _money_amount(raw.get("buyItNowPrice"))
+                try:
+                    bid_count = int(raw.get("bidCount") or 0)
+                except (TypeError, ValueError):
+                    bid_count = 0
+                from ebay_trading import bid_increment
+
+                if price > 0:
+                    if bid_count <= 0:
+                        minimum_to_bid = round(price, 2)
+                    else:
+                        minimum_to_bid = round(price + bid_increment(price), 2)
+                else:
+                    minimum_to_bid = None
+                auction_end_ts = _parse_ebay_end_ts(raw.get("itemEndDate"))
+            else:
+                price_raw = raw.get("price", {})
+                try:
+                    price = float(price_raw.get("value", 0))
+                except (TypeError, ValueError):
+                    price = 0.0
+                currency = str(price_raw.get("currency") or "")
+                bin_price = None
+                bid_count = None
+                minimum_to_bid = None
+                auction_end_ts = None
 
             raw_id = raw.get("legacyItemId") or raw.get("itemId", "")
             item_id = normalize_ebay_item_id(raw_id) or ""
             title = raw.get("title", "")
             image = raw.get("image") or {}
             image_url = _upsize_ebay_image(image.get("imageUrl", ""))
-            currency = price_raw.get("currency", "")
-            listing_type = self._resolve_listing_type(raw)
-            if listing_type == "AUCTION":
-                auction_count += 1
 
             if not item_id:
                 continue
@@ -280,6 +368,10 @@ class EbayParser(Parser):
                     url=url,
                     image_url=image_url,
                     listing_type=listing_type,
+                    bid_count=bid_count,
+                    buy_it_now_price=bin_price,
+                    minimum_to_bid=minimum_to_bid,
+                    auction_end_ts=auction_end_ts,
                 )
             )
 

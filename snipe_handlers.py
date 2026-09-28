@@ -199,7 +199,22 @@ async def _schedule_snipe_for_user(
         )
 
     warn = ""
-    if status.current_price is not None and max_bid <= status.current_price:
+    floor = status.minimum_to_bid
+    if floor is None and status.current_price is not None:
+        from ebay_trading import bid_increment
+
+        floor = (
+            status.current_price
+            if status.bid_count <= 0
+            else round(status.current_price + bid_increment(status.current_price), 2)
+        )
+    if floor is not None and max_bid + 1e-9 < floor:
+        warn = (
+            f"⚠️ Мін. ставка зараз {floor} {status.currency or currency} — "
+            f"ліміт {max_bid} {currency} її не перекриває. Снайп усе одно "
+            f"записано, але постріл скасується, якщо до кінця не наздоженеш.\n"
+        )
+    elif status.current_price is not None and max_bid <= status.current_price:
         warn = (
             f"⚠️ Поточна ціна вже {status.current_price} {status.currency} — "
             f"ліміт {max_bid} {currency} її не перекриває.\n"
@@ -217,16 +232,24 @@ async def _schedule_snipe_for_user(
         db_path=config.snipes_db_path,
     )
 
+    min_line = (
+        f"Мін. ставка: {floor} {status.currency or currency}\n"
+        if floor is not None
+        else ""
+    )
     return (
         f"{warn}"
-        f"🎯 Снайп #{snipe_id} заплановано\n"
+        f"✅ <b>Снайп #{snipe_id} активний</b> — бот стежить і пострілить сам.\n"
         f"Лот: {status.title or item_id}\n"
-        f"Поточна ціна: {status.current_price} {status.currency} ({status.bid_count} ставок)\n"
-        f"Твій ліміт: {max_bid} {currency}\n"
+        f"Поточна: {status.current_price} {status.currency} "
+        f"({status.bid_count} ставок)\n"
+        f"{min_line}"
+        f"Твій макс. ліміт: <b>{max_bid} {currency}</b>\n"
         f"Кінець: {_fmt_end_time(status.end_time)}\n"
-        f"Постріл за {config.snipe_default_fire_offset_ms / 1000:.0f}с до кінця "
-        f"(стеження за ціною вже активне).\n"
-        f"Скасувати: /cancel_snipe {snipe_id}"
+        f"Постріл за ~{config.snipe_default_fire_offset_ms / 1000:.0f}с до кінця.\n\n"
+        f"У особисті прийде: «вікно пострілу» → «ставку відправлено» → "
+        f"виграш/програш.\n"
+        f"Список: /snipes · скасувати: /cancel_snipe {snipe_id}"
     )
 
 
@@ -323,15 +346,65 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "owner_chat_id": owner_id,
     }
     cur = context.user_data[AWAITING_SNIPE_KEY]["currency"]
+
+    # Підтягнути живий стан лоту → мін.ставка + пропозиції
+    status_lines = ""
+    placeholder = "45.50"
+    try:
+        from ebay_token import ensure_fresh_token
+        from ebay_trading import get_item_status
+        from ebay_parser import suggest_auction_max_bids
+
+        token = await ensure_fresh_token(owner_id, config)
+        if token:
+            st = await get_item_status(
+                item_id, token, config.ebay_environment, marketplace=marketplace
+            )
+            floor = st.minimum_to_bid
+            if floor is None and st.current_price is not None:
+                from ebay_trading import bid_increment
+
+                floor = (
+                    st.current_price
+                    if st.bid_count <= 0
+                    else round(st.current_price + bid_increment(st.current_price), 2)
+                )
+            sug = suggest_auction_max_bids(
+                current_price=st.current_price,
+                minimum_to_bid=floor,
+                currency=st.currency or cur,
+            )
+            if sug:
+                placeholder = f"{sug[0]:g}"
+            status_lines = (
+                f"Зараз: <b>{st.current_price} {st.currency}</b> "
+                f"({st.bid_count} ставок)\n"
+                f"Мін. ставка: <b>{floor} {st.currency or cur}</b>\n"
+                f"Кінець: {_fmt_end_time(st.end_time)}\n"
+            )
+            if sug:
+                status_lines += (
+                    "Пропозиції макс.ліміту: "
+                    + " · ".join(f"<code>{v:g}</code>" for v in sug)
+                    + f" {st.currency or cur}\n"
+                )
+            if st.currency:
+                context.user_data[AWAITING_SNIPE_KEY]["currency"] = st.currency
+                cur = st.currency
+    except Exception:
+        logger.debug("snipe_ask live status failed", exc_info=True)
+
     await query.message.reply_text(
-        f"Яку <b>максимальну</b> суму готова поставити на лот "
+        f"Яку <b>максимальну</b> суму ставимо на "
         f"<code>{item_id}</code> ({marketplace.upper()}, {cur})?\n\n"
-        f"Бот стежитиме за ставками інших. Якщо ціна перевищить ліміт — "
-        f"зупинить снайп. Інакше в останні ~2 хв поставить ставку "
-        f"(eBay не спише більше, ніж потрібно для перемоги, у межах ліміту).\n\n"
-        f"Напиши лише число, напр. <code>45.50</code>",
+        f"{status_lines}"
+        f"Це стеля proxy-ставки: eBay візьме лише стільки, скільки треба ≤ ліміту.\n"
+        f"У кінці лоту в особисті прийде статус пострілу / виграш / програш.\n\n"
+        f"Напиши лише число, напр. <code>{placeholder}</code>",
         parse_mode="HTML",
-        reply_markup=ForceReply(selective=True, input_field_placeholder="45.50"),
+        reply_markup=ForceReply(
+            selective=True, input_field_placeholder=placeholder
+        ),
     )
 
 

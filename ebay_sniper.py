@@ -135,6 +135,14 @@ async def _monitor_until_fire_window(
         now = datetime.now(timezone.utc)
         fire_at = snipe.end_time_dt() - fire_offset
         if now >= fire_at:
+            await _notify_owner_and_admin(
+                config,
+                snipe.owner_chat_id,
+                f"⏳ <b>Вікно пострілу</b> снайп #{snipe.id}\n"
+                f"{snipe.title or snipe.item_id}\n"
+                f"Ліміт {snipe.max_bid:.2f} {snipe.currency} — зараз ставлю ставку "
+                f"на eBay (ще ~15с до ideal timing)…",
+            )
             return snipe
 
         token = await ensure_fresh_token(snipe.owner_chat_id, config)
@@ -318,11 +326,12 @@ async def _fire_trend_bid(snipe: snipes_db.Snipe, config: Config) -> None:
     await _notify_owner_and_admin(
         config,
         snipe.owner_chat_id,
-        f"🎯 Ставку відправлено (снайп #{snipe.id})\n"
+        f"🎯 <b>Ставку ПРИЙНЯТО eBay</b> (снайп #{snipe.id})\n"
         f"Лот: {status.title or snipe.item_id}\n"
-        f"Було ≈ {cur} {currency}, ліміт {place_amount:.2f} {currency}\n"
-        f"eBay сам підніме лише до потрібного рівня (не вище ліміту).\n"
-        f"Чекаю результат після кінця лоту…",
+        f"Було ≈ {cur} {currency}, твій MaxBid {place_amount:.2f} {currency}\n"
+        f"Ack: {result.ack}\n"
+        f"eBay proxy підніме лише до потрібного рівня ≤ ліміту.\n"
+        f"Чекаю кінець лоту → напишу виграш або програш…",
     )
     await _resolve_outcome(snipe, config, token, my_hint=result.high_bidder_user_id)
 

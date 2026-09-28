@@ -35,10 +35,41 @@ def test_vinted_buy_url_uses_item_page():
     assert "Придбати зараз" in btn.text
 
 
-def test_ebay_buy_url_xo_for_fixed_price_de():
+def test_ebay_buy_url_listing_not_xo():
+    """xo deep-link ламається («Something went wrong») — ведемо на лот."""
     item = _item()
     url = build_ebay_buy_url(item)
-    assert url == "https://pay.ebay.de/xo?action=create&item=123456789012&quantity=1"
+    assert url == "https://www.ebay.de/itm/123456789012"
+    assert "xo?" not in url
+    assert "pay.ebay" not in url
+
+
+def test_auction_caption_has_min_bid_and_suggestions():
+    from telegram_poster import build_caption
+
+    item = _item(
+        listing_type="AUCTION",
+        price=10.0,
+        currency="USD",
+        url="https://www.ebay.com/itm/123456789012",
+        bid_count=3,
+        minimum_to_bid=11.0,
+        buy_it_now_price=50.0,
+        auction_end_ts=1_800_000_000.0,
+    )
+    cap = build_caption(item, tag="млп")
+    assert "Мін. наступна ставка" in cap
+    assert "Buy It Now" in cap
+    assert "Пропозиції макс.ліміту" in cap
+    assert "Поточна ставка" in cap
+
+
+def test_suggest_auction_max_bids():
+    from ebay_parser import suggest_auction_max_bids
+
+    sug = suggest_auction_max_bids(current_price=10.0, minimum_to_bid=11.0)
+    assert sug
+    assert sug[0] >= 11.0
 
 
 def test_ebay_buy_url_hidden_for_auction():
