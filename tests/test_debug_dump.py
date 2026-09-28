@@ -123,7 +123,26 @@ def test_append_jsonl_and_event(tmp_path, monkeypatch):
     assert list((tmp_path / "events").glob("*.jsonl"))
 
 
-def test_vinted_published_at_and_seller_meta():
+def test_vinted_published_at_prefers_created_over_older_photo():
+    """Фото часто старше за publish — UI каже «щойно», ми раніше брали photo → «9 хв»."""
+    created = 1_700_000_600.0
+    photo_older = 1_700_000_000.0  # на 10 хв раніше
+    raw = {
+        "id": 99,
+        "title": "t",
+        "url": "https://www.vinted.de/items/99",
+        "price": {"amount": "10", "currency_code": "EUR"},
+        "created_at_ts": created,
+        "photo": {"high_resolution": {"timestamp": photo_older}, "url": "u"},
+        "user": {"id": 1, "login": "u", "feedback_count": 0},
+    }
+    item = VintedParser._parse_item(VintedParser.__new__(VintedParser), raw)
+    assert item is not None
+    assert item.published_at_ts == created
+    assert item.seller_meta.get("feedback_count") == 0
+
+
+def test_vinted_published_at_photo_fallback_when_no_created():
     raw = {
         "id": 99,
         "title": "t",
@@ -135,7 +154,6 @@ def test_vinted_published_at_and_seller_meta():
     item = VintedParser._parse_item(VintedParser.__new__(VintedParser), raw)
     assert item is not None
     assert item.published_at_ts == 1700000000.0
-    assert item.seller_meta.get("feedback_count") == 0
 
 
 def test_vinted_published_at_from_iso_created_at():
@@ -144,7 +162,10 @@ def test_vinted_published_at_from_iso_created_at():
         "title": "t",
         "url": "https://www.vinted.de/items/100",
         "price": {"amount": "5", "currency_code": "EUR"},
-        "photo": {"url": "u"},
+        "photo": {
+            "url": "u",
+            "high_resolution": {"timestamp": 1_600_000_000},  # старіше фото
+        },
         "created_at": "2024-06-01T12:00:00Z",
     }
     item = VintedParser._parse_item(VintedParser.__new__(VintedParser), raw)

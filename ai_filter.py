@@ -248,13 +248,9 @@ def _banned_category(title: str) -> str | None:
     return None
 
 
-# Free першими (ранковий burst) → найдешевші paid VL з ротацією по latency.
-# Після 429 на будь-якій :free — увесь free-пул до наступного DAY_START_HOUR,
-# щоб не чекати 20с на мертві free перед кожним лотом.
+# Лише платні VL — стабільні відповіді без ранкового free-burst.
 DEFAULT_MODELS: tuple[str, ...] = (
-    "google/gemma-4-31b-it:free",
-    "openrouter/free",
-    "qwen/qwen3.7-flash",  # ~$0.03/$0.13 /1M, ~0.7s — primary paid
+    "qwen/qwen3.7-flash",  # ~$0.03/$0.13 /1M, ~0.7s — primary
     "google/gemini-2.5-flash-lite",  # ~$0.10/$0.40, ~0.5s — fast backup
     "qwen/qwen3-vl-8b-instruct",  # ~$0.12/$0.46 — третій запас
 )
@@ -266,7 +262,7 @@ FORBIDDEN_COOLDOWN_SECONDS = 90.0
 CONNECTION_ERROR_COOLDOWN_SECONDS = 15.0
 MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 300.0
 PAYMENT_REQUIRED_COOLDOWN_SECONDS = 600.0
-# Мінімум, якщо до ранкового reset менше хвилини (щоб не флапати).
+# Якщо в OPENROUTER_MODELS хтось знову додасть :free — demote після 429.
 FREE_EXHAUSTED_MIN_SECONDS = 3600.0
 
 

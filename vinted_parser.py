@@ -24,7 +24,7 @@ from bs4 import BeautifulSoup
 from requests.exceptions import RequestException
 
 from base import Item, Parser
-from vinted_extractors import extract_field, get_path
+from vinted_extractors import extract_field
 
 
 logger = logging.getLogger(__name__)
@@ -279,6 +279,16 @@ def _impersonate() -> str | None:
 
 def _playwright_catalog_enabled() -> bool:
     return os.getenv("VINTED_PLAYWRIGHT_CATALOG", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _api_catalog_enabled() -> bool:
+    """VINTED_API_CATALOG=0 — одразу HTML/Playwright (коли JSON API стабільно 401/404)."""
+    return os.getenv("VINTED_API_CATALOG", "1").strip().lower() in {
         "1",
         "true",
         "yes",
@@ -955,9 +965,15 @@ class VintedParser(Parser):
         # Як у браузері: спочатку document /catalog (cookies), потім XHR API.
         self._warm_catalog_page(domain, params)
 
-        items = self._try_catalog_apis(domain, params)
-        if items is not None:
-            return items
+        if _api_catalog_enabled():
+            items = self._try_catalog_apis(domain, params)
+            if items is not None:
+                return items
+        else:
+            logger.info(
+                "Vinted %s: VINTED_API_CATALOG=0 — skip JSON API, HTML/Playwright",
+                domain,
+            )
 
         return self._fetch_catalog_html_locked(params, domain)
 
@@ -1806,27 +1822,28 @@ class VintedParser(Parser):
 
     @classmethod
     def _published_at_ts(cls, raw: dict) -> float | None:
-        """Час виставлення лоту з catalog JSON (не HTML «X хв тому»).
+        """Час виставлення лоту з catalog/detail JSON.
 
-        Надійні поля з /api/v2/catalog/items:
-          - photo.high_resolution.timestamp  (unix, часто найточніше)
-          - created_at_ts / created_at_ts на item
-          - created_at (ISO рядок, якщо є)
-        На сторінці товару UI показує відносний час з цих самих даних;
-        парсити видимий текст («vor 3 Min.») не потрібно.
+        Пріоритет:
+          1) created_at_ts / created_at — час публікації (те, що UI Vinted
+             показує як «щойно» / «N хв»).
+          2) photo.*timestamp — лише fallback: фото часто вантажать РАНІШЕ
+             за publish → завищений вік → фальшиві «9 хв» і Skip stale
+             при ITEM_MAX_AGE_MINUTES=5.
         """
-        candidates: list = []
+        for key in ("created_at_ts", "created_at"):
+            ts = cls._coerce_ts(raw.get(key))
+            if ts is not None:
+                return ts
+
         photo = raw.get("photo")
         if isinstance(photo, dict):
             hr = photo.get("high_resolution")
             if isinstance(hr, dict):
-                candidates.append(hr.get("timestamp"))
-            candidates.append(photo.get("timestamp"))
-        for key in ("created_at_ts", "created_at"):
-            candidates.append(raw.get(key))
-        candidates.append(get_path(raw, "photo.high_resolution.timestamp"))
-        for value in candidates:
-            ts = cls._coerce_ts(value)
+                ts = cls._coerce_ts(hr.get("timestamp"))
+                if ts is not None:
+                    return ts
+            ts = cls._coerce_ts(photo.get("timestamp"))
             if ts is not None:
                 return ts
         return None
