@@ -40,6 +40,23 @@ def test_false_reject_examples_are_allow_listed():
         assert text_verdict(title, keywords) is not False, title
 
 
+def test_merch_false_pass_blocked():
+    """Шапка LPS / гаманець MH — не фігурки (2026-09-29 false pass)."""
+    bonnet = (
+        "Bonnet Little Petshop neuf, Marque: Littlest Pet Shop, "
+        "État: Neuf avec étiquette, Taille: Universel"
+    )
+    wallet = (
+        "Portafoglio della moster high, Marque: Monster High, État: Très bon état"
+    )
+    assert _clearly_allowed_collectible(bonnet) is False
+    assert _clearly_allowed_collectible(wallet) is False
+    assert _banned_category(bonnet) == "шапки"
+    assert _banned_category(wallet) == "сумки"
+    assert text_verdict(bonnet, ["littlest", "pet", "shop"]) is False
+    assert text_verdict(wallet, ["monster", "high"]) is False
+
+
 def test_human_clothes_still_banned():
     assert _banned_category("Kids jeans size 128 blue denim") == "одяг"
     assert _clearly_allowed_collectible("Random plastic toy lot") is False

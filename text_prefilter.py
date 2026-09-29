@@ -76,7 +76,8 @@ BLOCKLIST_WORD_BOUNDARIES: list[str] = [
 ]
 
 # Одяг/мерч з принтом персонажа — false_pass: "Süßes T-shirt my little pony",
-# "Plush Shoulder Bag Fluttershy". Hard-reject на text-етапі.
+# "Plush Shoulder Bag Fluttershy", шапка/гаманець LPS/MH.
+# Hard-reject на text-етапі (навіть якщо всі keywords у назві).
 MERCH_BLOCKLIST_WORDS: list[str] = [
     "t-shirt",
     "tshirt",
@@ -88,6 +89,22 @@ MERCH_BLOCKLIST_WORDS: list[str] = [
     "umbrella",
     "phone case",
     "hulle",
+    "bonnet",
+    "beanie",
+    "casquette",
+    "mutze",
+    "muetze",
+    "muts",
+    "wallet",
+    "portafoglio",
+    "portefeuille",
+    "porte-monnaie",
+    "porte monnaie",
+    "portemonnaie",
+    "geldborse",
+    "geldboerse",
+    "purse",
+    "handbag",
 ]
 
 # Класичні / антикварні / звичайні дитячі ляльки (не fashion-line типу MH/Bratz).

@@ -93,6 +93,23 @@ BANNED_KEYWORDS: dict[str, tuple[str, ...]] = {
         "purse",
         "wallet",
         "geldbörse",
+        "geldboerse",
+        "portafoglio",
+        "portefeuille",
+        "porte-monnaie",
+        "porte monnaie",
+        "portemonnaie",
+    ),
+    # Шапки/головні убори з логотипом бренду — мерч, не фігурка.
+    "шапки": (
+        "bonnet",
+        "beanie",
+        "casquette",
+        "mütze",
+        "muetze",
+        "muts",
+        "baseball cap",
+        "snapback",
     ),
     # Дозволена ЛИШЕ Switch; решта консолей/ігор Nintendo — бан.
     "нінтендо_не_switch": (
@@ -251,6 +268,7 @@ def _banned_category(title: str) -> str | None:
 
 # Очевидні колекційні лоти дозволених брендів — без AI (моделі часто
 # хибно ріжуть через "Clothes" / "non officiel" / G4 vs G5).
+# НЕ allow-list-ити голий бренд / neuf / шапки / гаманці (мерч).
 _ALLOW_BRAND_RE = re.compile(
     r"\b(?:"
     r"monster\s+high|ever\s+after\s+high|bratz|"
@@ -262,9 +280,9 @@ _ALLOW_BRAND_RE = re.compile(
 _ALLOW_FIGURE_HINT_RE = re.compile(
     r"\b(?:"
     r"doll|dolls|figurine|figure|figures|figur|figuren|"
-    r"pony|ponies|pet\s+shop|cutie\s+mark|"
-    r"nib|nrfb|neuve?|neuf|hybrids?|freaky\s+fusion|"
-    r"boyz|babyz"
+    r"pony|ponies|cutie\s+mark|"
+    r"nib|nrfb|hybrids?|freaky\s+fusion|"
+    r"boyz|babyz|lot\s+de|lots?\s+de|lot\s+of|bundle"
     r")\b",
     re.IGNORECASE,
 )
@@ -278,6 +296,19 @@ _ALLOW_CHARACTER_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+# Мерч/аксесуари з логотипом — ніколи не skip-AI allow-list.
+_MERCH_VETO_RE = re.compile(
+    r"(?:"
+    r"\bbonnet\b|\bbeanie\b|\bcasquette\b|\bm[uü]tze\b|\bmuts\b|"
+    r"\bhat\b|\bcaps?\b|"
+    r"\bwallet\b|\bportafoglio\b|\bportefeuille\b|porte-?monnaie|"
+    r"\bgeldb[oö]rse\b|\bpurse\b|\bhandbag\b|"
+    r"\bt-?shirt\b|\bhoodie\b|\bpullover\b|\bsweatshirt\b|"
+    r"shoulder\s+bag|\bbackpack\b|\brucksack\b|"
+    r"\bumbrella\b|phone\s+case"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _clearly_allowed_collectible(title: str) -> bool:
@@ -285,12 +316,11 @@ def _clearly_allowed_collectible(title: str) -> bool:
     t = (title or "").strip()
     if not t:
         return False
+    if _MERCH_VETO_RE.search(t):
+        return False
     if _ALLOW_CHARACTER_RE.search(t):
         return True
     if _ALLOW_BRAND_RE.search(t) and _ALLOW_FIGURE_HINT_RE.search(t):
-        return True
-    # «Marque: Littlest Pet Shop» навіть без слова doll/figure
-    if re.search(r"littlest\s+pet\s+shop", t, re.IGNORECASE):
         return True
     return False
 
