@@ -311,6 +311,14 @@ class Scheduler:
 
         return should_skip_seller(item.platform, getattr(item, "seller_meta", None))
 
+    async def _seed_dedupe_items(self, items: list) -> None:
+        many = getattr(self.dedupe, "mark_posted_many", None)
+        if many is not None:
+            await many(items)
+            return
+        for item in items:
+            await self.dedupe.mark_posted(item)
+
     async def _run_group(self, group: WatchGroup) -> None:
         parser = self.parsers.get(group.platform)
         if parser is None:
@@ -342,8 +350,7 @@ class Scheduler:
                     if w.id not in self._startup_seeded_watches
                 ]
                 if seed_ids:
-                    for item in items:
-                        await self.dedupe.mark_posted(item)
+                    await self._seed_dedupe_items(items)
                     for wid in seed_ids:
                         self._startup_seeded_watches.add(wid)
                     logger.info(
@@ -360,8 +367,7 @@ class Scheduler:
                 w.id for w in group.watches if w.id in self._morning_seed_watches
             ]
             if morning_ids:
-                for item in items:
-                    await self.dedupe.mark_posted(item)
+                await self._seed_dedupe_items(items)
                 for wid in morning_ids:
                     self._morning_seed_watches.discard(wid)
                 logger.info(
@@ -386,7 +392,7 @@ class Scheduler:
                     fresh_s = 120.0
                 now_seed = time.time()
                 keep: list = []
-                seeded = 0
+                seed_old: list = []
                 for item in items:
                     pub = getattr(item, "published_at_ts", None)
                     if (
@@ -396,12 +402,13 @@ class Scheduler:
                     ):
                         keep.append(item)
                         continue
-                    await self.dedupe.mark_posted(item)
-                    seeded += 1
+                    seed_old.append(item)
+                if seed_old:
+                    await self._seed_dedupe_items(seed_old)
                 logger.info(
                     "Post-cooldown reseed: seeded %d, keep fresh %d %s "
                     "(domain=%s fresh≤%.0fs watches=%s)",
-                    seeded,
+                    len(seed_old),
                     len(keep),
                     group.platform,
                     domain,
@@ -435,6 +442,26 @@ class Scheduler:
                                 item.platform,
                                 item.item_id,
                             )
+
+                    # HTML-only (VINTED_API_CATALOG=0): details API теж 404 →
+                    # без ts fail-closed вбиває всі «нові» лоти. Новий у dedupe
+                    # + newest catalog → вважаємо свіжим (first-seen).
+                    if (
+                        group.platform == "vinted"
+                        and getattr(item, "published_at_ts", None) is None
+                        and os.getenv("VINTED_API_CATALOG", "1").strip().lower()
+                        in {"0", "false", "no", "off"}
+                        and os.getenv("VINTED_HTML_ASSUME_FRESH", "1")
+                        .strip()
+                        .lower()
+                        in {"1", "true", "yes", "on"}
+                    ):
+                        item.published_at_ts = time.time()
+                        logger.info(
+                            "Vinted %s: no published_at after enrich — "
+                            "assume fresh (HTML-only mode)",
+                            item.item_id,
+                        )
 
                     # 2) max-age AFTER enrich
                     if self._should_skip_stale(item, now_ts=now_ts, require_ts=require_ts):
@@ -494,12 +521,15 @@ class Scheduler:
                 "RequestsError",
                 "RequestException",
                 "ConnectionError",
+                "OperationalError",
             } or "ConnectError" in msg or "All connection attempts failed" in msg or (
                 "curl: (7)" in msg.lower()
                 or "curl: (" in msg.lower()
                 or "connect tunnel failed" in msg.lower()
                 or "response 402" in msg.lower()
                 or "could not connect to server" in msg.lower()
+                or "database is locked" in msg.lower()
+                or "getaddrinfo failed" in msg.lower()
             )
             # httpx / curl_cffi обгортки
             mod = type(exc).__module__ or ""

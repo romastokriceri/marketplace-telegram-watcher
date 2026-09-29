@@ -181,6 +181,7 @@ async def test_vinted_no_ts_after_enrich_skipped_by_default(monkeypatch, tmp_pat
     monkeypatch.setattr("scheduler.stats.record_item_posted_async", AsyncMock())
     monkeypatch.setattr("scheduler.stats.record_item_filtered_async", AsyncMock())
     monkeypatch.delenv("VINTED_MAX_AGE_REQUIRE_TS", raising=False)
+    monkeypatch.setenv("VINTED_API_CATALOG", "1")
 
     await scheduler._run_watch(_watch())
     post.assert_not_awaited()
@@ -226,6 +227,44 @@ async def test_stale_after_slow_ai_skipped_before_post(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_vinted_html_only_no_ts_assumes_fresh(monkeypatch, tmp_path):
+    """VINTED_API_CATALOG=0 + no ts after enrich → first-seen, не fail-closed."""
+    config = make_config(tmp_path)
+    config = type(config)(
+        **{**config.__dict__, "startup_seed_dedupe": False, "item_max_age_minutes": 5}
+    )
+    scheduler = Scheduler(config)
+    monkeypatch.setenv("VINTED_API_CATALOG", "0")
+    monkeypatch.setenv("VINTED_HTML_ASSUME_FRESH", "1")
+    monkeypatch.setenv("VINTED_MAX_AGE_REQUIRE_TS", "1")
+
+    async def enrich(item):
+        return item
+
+    scheduler.parsers["vinted"] = SimpleNamespace(
+        fetch=AsyncMock(return_value=[_item("htmlfresh")]),
+        fetch_detail=enrich,
+    )
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr("scheduler.post_item", post)
+    monkeypatch.setattr(
+        "scheduler.access.get_user", lambda *a, **k: SimpleNamespace(active=True)
+    )
+    mark = AsyncMock()
+    scheduler.dedupe = SimpleNamespace(
+        is_new=AsyncMock(return_value=True), mark_posted=mark
+    )
+    monkeypatch.setattr("scheduler.stats.record_request_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_found_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_posted_async", AsyncMock())
+    monkeypatch.setattr("scheduler.stats.record_item_filtered_async", AsyncMock())
+
+    await scheduler._run_watch(_watch())
+    post.assert_awaited()
+    mark.assert_awaited()
+
+
+@pytest.mark.asyncio
 async def test_vinted_no_ts_require_ts_skips(monkeypatch, tmp_path):
     config = make_config(tmp_path)
     config = type(config)(
@@ -233,6 +272,7 @@ async def test_vinted_no_ts_require_ts_skips(monkeypatch, tmp_path):
     )
     scheduler = Scheduler(config)
     monkeypatch.setenv("VINTED_MAX_AGE_REQUIRE_TS", "1")
+    monkeypatch.setenv("VINTED_API_CATALOG", "1")  # API mode → no assume-fresh
 
     async def enrich(item):
         return item
