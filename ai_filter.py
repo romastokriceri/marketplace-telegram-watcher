@@ -229,7 +229,8 @@ _DOLL_CONTEXT = _compile_keyword_pattern(
     (
         "doll", "dolls", "doll's", "puppen", "puppe", "poupée", "poupee",
         "barbie size", "monster high", "bratz", "ever after high",
-        "littlest pet shop", "my little pony", "mlp",
+        "littlest pet shop", "my little pony", "mlp", "cutie mark",
+        "freaky fusion", "equestria girls",
     )
 )
 
@@ -246,6 +247,52 @@ def _banned_category(title: str) -> str | None:
             continue
         return category
     return None
+
+
+# Очевидні колекційні лоти дозволених брендів — без AI (моделі часто
+# хибно ріжуть через "Clothes" / "non officiel" / G4 vs G5).
+_ALLOW_BRAND_RE = re.compile(
+    r"\b(?:"
+    r"monster\s+high|ever\s+after\s+high|bratz|"
+    r"littlest\s+pet\s+shop|\blps\b|"
+    r"my\s+little\s+pony|equestria\s+girls|\bmlp\b"
+    r")\b",
+    re.IGNORECASE,
+)
+_ALLOW_FIGURE_HINT_RE = re.compile(
+    r"\b(?:"
+    r"doll|dolls|figurine|figure|figures|figur|figuren|"
+    r"pony|ponies|pet\s+shop|cutie\s+mark|"
+    r"nib|nrfb|neuve?|neuf|hybrids?|freaky\s+fusion|"
+    r"boyz|babyz"
+    r")\b",
+    re.IGNORECASE,
+)
+_ALLOW_CHARACTER_RE = re.compile(
+    r"\b(?:"
+    r"sunset\s+shimmer|twilight\s+sparkle|rainbow\s+dash|"
+    r"pinkie\s+pie|fluttershy|applejack|"
+    r"cutie\s+mark\s+magic|"
+    r"avea\s+trotter|jackson\s+jekyll|draculaura|clawdeen|"
+    r"frankie\s+stein|lagoona"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _clearly_allowed_collectible(title: str) -> bool:
+    """True = однозначна фігурка/лялька дозволеного бренду за назвою."""
+    t = (title or "").strip()
+    if not t:
+        return False
+    if _ALLOW_CHARACTER_RE.search(t):
+        return True
+    if _ALLOW_BRAND_RE.search(t) and _ALLOW_FIGURE_HINT_RE.search(t):
+        return True
+    # «Marque: Littlest Pet Shop» навіть без слова doll/figure
+    if re.search(r"littlest\s+pet\s+shop", t, re.IGNORECASE):
+        return True
+    return False
 
 
 # Лише платні VL — стабільні відповіді без ранкового free-burst.
@@ -316,10 +363,18 @@ SYSTEM_PROMPT = (
     "назві є слово 'doll'.\n"
     "2b. Виняток усередині MLP: покоління G5 (перезапуск 2021 року і "
     "новіші, стиль 'A New Generation' / 'Make Your Mark') — 'ні'. Промо-"
-    "міні-поні з фастфуду (Happy Meal / McDonald's, Kinder) — 'ні'.\n"
+    "міні-поні з фастфуду (Happy Meal / McDonald's, Kinder) — 'ні'. "
+    "Якщо НЕ впевнений, G4 це чи G5 — відповідай 'так' (краще пропустити, "
+    "ніж відхилити класику на кшталт Sunset Shimmer / Cutie Mark Magic).\n"
     "2c. Великий міксований лот ('bundle', 'lot of 50 toys'), де серед "
     "іншого є фігурки дозволених брендів — 'так'.\n"
     "2d. Порожня коробка, блістер чи упаковка без самої фігурки — 'ні'.\n"
+    "2e. НЕ відхиляй через unofficial / non officiel / bootleg / réplique / "
+    "custom / knockoff: якщо на фото пластикові фігурки у стилі Littlest "
+    "Pet Shop / Monster High / Bratz / MLP — 'так'.\n"
+    "2f. У назві 'Removable Clothes' / 'Clothes' / 'Outfit' / 'Accessories' "
+    "разом із лялькою (Doll) дозволеного бренду — це комплектація ляльки, "
+    "НЕ одяг людини: 'так'.\n"
     "3. Nintendo Switch (консоль, ігри під Switch, аксесуари до Switch) — "
     "'так'. Будь-яка ІНША консоль/приставка Nintendo (Wii, Game & Watch, "
     "Game Boy, SNES/Super Nintendo, NES, GameCube, 3DS, N64 тощо) — "
@@ -348,7 +403,9 @@ SYSTEM_PROMPT = (
     "бренду (правило 2) або Nintendo Switch (правило 3) — 'так'. НЕ "
     "відхиляй через стан товару: брудне волосся іграшки, used/"
     "played-with, потерта фарба, неохайний фон, відсутність коробки чи "
-    "бірки — якщо на фото видно саме той товар.\n\n"
+    "бірки — якщо на фото видно саме той товар.\n"
+    "6. При сумніві між 'так' і 'ні' для дозволених брендів — відповідай "
+    "'так' (пропущений лот дорожчий за зайвий пост).\n\n"
     "Без пояснень і розділових знаків — лише 'так' або 'ні'."
 )
 
@@ -453,6 +510,13 @@ class AiFilter:
                 banned,
             )
             return False
+
+        if _clearly_allowed_collectible(title):
+            logger.info(
+                "AI filter: %r allow-listed by title (AI call skipped)",
+                title,
+            )
+            return True
 
         text = (
             f"Ключові слова пошуку: {' '.join(keywords)}\n"

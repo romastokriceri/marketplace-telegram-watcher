@@ -34,12 +34,21 @@ import unicodedata
 
 BLOCKLIST_WORDS: list[str] = [
     "scam",
+    "kinderwagen",
+]
+
+# Підрядки, які НЕ ріжемо, якщо в назві є контекст колекційної фігурки
+# (інакше "Doll Removable Clothes" / "Kinderspielzeug MLP" → False до AI).
+COLLECTIBLE_SOFT_BLOCK_SUBSTRINGS: list[str] = [
     "clothes",
     "clothing",
     "kleidung",
+]
+
+# Цілі слова: kids/kinder — soft при toy-context; інакше hard-reject.
+COLLECTIBLE_SOFT_BLOCK_WORDS: list[str] = [
     "kids",
     "kinder",
-    "kinderwagen",
 ]
 
 # Цілі слова (word-boundary) — trading cards + книги.
@@ -134,6 +143,12 @@ TOY_CONTEXT_WORDS: list[str] = [
     "bratz",
     "monster high",
     "doll",
+    "cutie mark",
+    "sunset shimmer",
+    "equestria",
+    "freaky fusion",
+    "ever after high",
+    "my little pony",
 ]
 
 # 11.09.2026: сигнали "це не окремий товар, а лот/бандл з десятків речей"
@@ -159,6 +174,11 @@ _QUANTITY_PATTERN = re.compile(
 _WORD_BOUNDARY_RES = {
     word: re.compile(rf"\b{re.escape(word)}\b")
     for word in BLOCKLIST_WORD_BOUNDARIES
+}
+
+_SOFT_WORD_RES = {
+    word: re.compile(rf"\b{re.escape(word)}\b")
+    for word in COLLECTIBLE_SOFT_BLOCK_WORDS
 }
 
 
@@ -193,13 +213,23 @@ def _has_junk_doll_signal(normalized_title: str) -> bool:
 
 
 def _blocklist_hit(normalized_title: str) -> bool:
+    toyish = _has_toy_context(normalized_title)
+
     if any(word in normalized_title for word in BLOCKLIST_WORDS):
         return True
+
+    for word in COLLECTIBLE_SOFT_BLOCK_SUBSTRINGS:
+        if word in normalized_title and not toyish:
+            return True
+
+    for word, pattern in _SOFT_WORD_RES.items():
+        if pattern.search(normalized_title) and not toyish:
+            return True
+
     if _has_merch_signal(normalized_title):
         return True
     if _has_junk_doll_signal(normalized_title):
         return True
-    toyish = _has_toy_context(normalized_title)
     for word, pattern in _WORD_BOUNDARY_RES.items():
         if not pattern.search(normalized_title):
             continue
@@ -208,7 +238,6 @@ def _blocklist_hit(normalized_title: str) -> bool:
             continue
         return True
     return False
-
 
 def text_verdict(title: str, keywords: list[str]) -> bool | None:
     """Шар 1 (евристика). Мета: зняти навантаження з AI.
@@ -238,9 +267,12 @@ def text_verdict(title: str, keywords: list[str]) -> bool | None:
             return None
         return True
 
-    # Жодного збігу при ≥2 keywords — не "спір", а поганий search-hit.
-    # Один короткий тег ("млп") без збігу → None (трансліт / CLIP / AI).
+    # Жодного збігу при ≥2 keywords — зазвичай reject.
+    # Але з toy-context («Ml sunset shimmer…» під watch my/little/pony) —
+    # віддаємо на AI/allow-list, не ріжемо в нуль.
     if not overlap and len(keyword_tokens) >= 2:
+        if _has_toy_context(normalized_title):
+            return None
         return False
 
     # Частковий збіг — найспірніші лоти → далі на CLIP/AI.

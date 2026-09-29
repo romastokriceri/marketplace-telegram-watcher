@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ai_filter import SYSTEM_PROMPT
+from ai_filter import SYSTEM_PROMPT, _banned_category, _clearly_allowed_collectible
 from text_prefilter import text_verdict
 
 
@@ -14,6 +14,40 @@ def test_mlp_title_not_blocklisted():
     assert text_verdict(title, ["млп"]) is None
     assert text_verdict(title, ["my", "little", "pony"]) is True
     assert text_verdict(title, ["sunset", "shimmer"]) is True
+
+
+def test_false_reject_examples_are_allow_listed():
+    """Реальні хибні AI FILTER: NOT PASSED від власника (2026-09-29)."""
+    cases = [
+        ("Ml sunset shimmer cutie mark magic", ["my", "little", "pony"]),
+        (
+            "Lots de pet shop non officiel, Marque: Littlest Pet Shop, État: Neuf sans étiquette",
+            ["littlest", "pet", "shop"],
+        ),
+        (
+            "Monster High Freaky Fusion Hybrids Avea Trotter 12in Doll Removable Clothes",
+            ["monster", "high"],
+        ),
+        (
+            "Monster High Freaky Fusion Jackson Jekyll 11in Doll Removable Clothes + Accs",
+            ["monster", "high"],
+        ),
+    ]
+    for title, keywords in cases:
+        assert _banned_category(title) is None, title
+        assert _clearly_allowed_collectible(title) is True, title
+        # text_prefilter не має різати через clothes/kinder до AI
+        assert text_verdict(title, keywords) is not False, title
+
+
+def test_human_clothes_still_banned():
+    assert _banned_category("Kids jeans size 128 blue denim") == "одяг"
+    assert _clearly_allowed_collectible("Random plastic toy lot") is False
+    # MLP + jeans: doll_context → keyword-бан одягу не ріже (йде на AI/фото)
+    assert _banned_category("My Little Pony kids jeans size 128") is None
+    # Без toy-context "clothes"/"kids" лишаються hard-reject на text
+    assert text_verdict("Nice clothes size M", ["clothes"]) is False
+    assert text_verdict("Kids scooter blue", ["scooter"]) is False
 
 
 def test_clip_hard_reject_rule_weak_positive_survives():
@@ -37,3 +71,5 @@ def test_ai_system_prompt_allows_used_toys():
     low = SYSTEM_PROMPT.lower()
     assert "стан" in low or "used" in low
     assert "pony" in low or "млп" in low
+    assert "non officiel" in low or "unofficial" in low
+    assert "removable clothes" in low

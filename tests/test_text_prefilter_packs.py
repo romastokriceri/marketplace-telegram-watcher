@@ -85,10 +85,10 @@ def test_fashion_collectible_doll_still_ok():
 
 
 def test_zero_overlap_multi_keywords_rejects_without_ai():
-    # Не спір: пошук "casio watch", назва про поні — без AI.
-    assert (
-        text_verdict("My Little Pony figure", ["casio", "watch"]) is False
-    )
+    # Не спір і без toy-context: пошук "casio watch", назва про посуд — без AI.
+    assert text_verdict("Vintage ceramic bowl blue", ["casio", "watch"]) is False
+    # Toy-context + нульовий overlap → None (AI), не silent reject
+    assert text_verdict("My Little Pony figure", ["casio", "watch"]) is None
 
 
 def test_partial_overlap_is_contested():
