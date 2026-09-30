@@ -311,6 +311,29 @@ async def _wait_first_visible(page, selectors: list[str], *, timeout_ms: int) ->
     return None
 
 
+def _is_checkout_url(url: str, item_url: str) -> bool:
+    """True only when Buy produced a navigable checkout URL.
+
+    Vinted can render a Pay button in a modal while the browser URL remains
+    the listing's ``/items/...`` URL. That state cannot be resumed by a
+    Telegram URL after the Playwright context closes, so it must not be
+    reported as a ready checkout link.
+    """
+    if not url or not url.strip():
+        return False
+    try:
+        current = urlparse(url)
+        original = urlparse(item_url)
+    except Exception:
+        return False
+    if current.netloc and original.netloc and current.netloc != original.netloc:
+        return True
+    path = (current.path or "").lower()
+    if any(part in path for part in ("/checkout", "/transaction", "/purchase", "/order")):
+        return True
+    return bool(current.query and current.path != original.path)
+
+
 async def prepare_checkout(
     chat_id: int,
     item_url: str,
@@ -549,6 +572,21 @@ async def prepare_checkout(
                             if pending
                             else ""
                         ),
+                    )
+
+                # A Pay selector alone is insufficient: Vinted may show it in
+                # an item-page modal. Once Playwright closes, an item URL
+                # cannot restore that modal, so never expose it as checkout.
+                if not _is_checkout_url(checkout_url, item_url):
+                    return PrepareCheckoutResult(
+                        False,
+                        target.domain,
+                        checkout_url,
+                        "Buy натиснуто, але Vinted не відкрив окремий checkout URL. "
+                        "Оплата залишилась у модальному вікні сторінки лоту; "
+                        "посилання на лот не буде видане як «Оплатити». "
+                        "Потрібна headed/persistent Playwright-сесія або оновлення checkout-селектора.",
+                        pay_sel,
                     )
 
                 # Prefs autofill (адреса / pickup / картка) перед Pay

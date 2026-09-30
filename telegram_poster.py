@@ -368,6 +368,10 @@ def build_action_button(
 
     platform = (item.platform or "").lower()
     if platform == "vinted":
+        # У checkout-prep режимі «Придбати» має бути callback до Playwright.
+        # Прямий URL на /items/... лише відкриває лот і маскує поломку intent-а.
+        if vinted_checkout_prep_enabled():
+            return None
         url = build_vinted_buy_url(item)
         if url:
             return InlineKeyboardButton(text="🛒 Придбати зараз", url=url)
@@ -573,6 +577,18 @@ async def post_item(
                 item.platform,
                 item.item_id,
             )
+
+    if (
+        (item.platform or "").lower() == "vinted"
+        and vinted_checkout_prep_enabled()
+        and intent_id is None
+    ):
+        logger.error(
+            "Vinted checkout button disabled for %s:%s: purchase intent was not created; "
+            "refusing direct listing URL",
+            item.platform,
+            item.item_id,
+        )
 
     bot = await _get_bot(bot_token)
     reply_markup = build_keyboard(

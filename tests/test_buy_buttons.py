@@ -23,16 +23,30 @@ def _item(**kwargs) -> Item:
     return Item(**base)
 
 
-def test_vinted_buy_url_uses_item_page():
+def test_vinted_buy_url_is_available_for_explicit_listing_link(monkeypatch):
+    # The low-level URL builder remains useful for the separate "Open item"
+    # button, while the actual Buy action uses checkout-prep by default.
     item = _item(
         platform="vinted",
         item_id="99",
         url="https://www.vinted.de/items/99",
     )
     assert build_vinted_buy_url(item) == "https://www.vinted.de/items/99"
+    monkeypatch.setenv("VINTED_CHECKOUT_PREP", "0")
     btn = build_action_button(item, enabled=True)
     assert btn is not None
     assert "Придбати зараз" in btn.text
+
+
+def test_vinted_checkout_prep_never_falls_back_to_listing_buy_url(monkeypatch):
+    monkeypatch.setenv("VINTED_CHECKOUT_PREP", "1")
+    item = _item(
+        platform="vinted",
+        item_id="99",
+        url="https://www.vinted.de/items/99",
+    )
+    btn = build_action_button(item, enabled=True)
+    assert btn is None
 
 
 def test_ebay_buy_url_listing_not_xo():

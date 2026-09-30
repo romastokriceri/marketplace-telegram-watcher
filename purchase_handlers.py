@@ -135,7 +135,16 @@ async def _run_vinted_prep(
         prefs_db_path=config.checkout_prefs_db_path,
     )
 
+    # Never present the listing URL as a payment URL. This is a second guard
+    # in the Telegram layer in case an actor/provider returns a false-positive
+    # result after rendering checkout in an item-page modal.
+    checkout_ready = False
     if result.ok and result.checkout_url:
+        from vinted_actor import _is_checkout_url
+
+        checkout_ready = _is_checkout_url(result.checkout_url, intent.url)
+
+    if checkout_ready:
         purchase_intents.mark_confirmed(intent.id, config.purchase_intents_db_path)
         if result.paid:
             text = (
@@ -180,9 +189,16 @@ async def _run_vinted_prep(
         return
 
     purchase_intents.mark_failed(intent.id, config.purchase_intents_db_path)
+    if result.ok and result.checkout_url and not checkout_ready:
+        result_message = (
+            "Playwright повідомив про checkout, але Vinted повернув URL сторінки лоту. "
+            "Безпечне посилання на оплату не створено. "
+        ) + result.message
+    else:
+        result_message = result.message
     fail = (
         f"❌ Не вдалось підготувати оплату #{intent.id}\n"
-        f"{html.escape(result.message)}\n\n"
+        f"{html.escape(result_message)}\n\n"
         "Мої акаунти → Підключити Vinted (сесія власниці / OWNER_CHAT_ID). "
         "Mac-тунель має бути живий."
     )

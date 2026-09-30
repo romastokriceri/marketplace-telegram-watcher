@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from vinted_actor import PrepareCheckoutResult, checkout_click_pay_enabled
+from vinted_actor import (
+    PrepareCheckoutResult,
+    _is_checkout_url,
+    checkout_click_pay_enabled,
+)
 from vinted_proxy_pool import playwright_proxy_config, resolve_browser_proxy
 
 
@@ -93,6 +97,12 @@ def test_prepare_checkout_result_paid_flag():
     )
     assert r.paid is True
     assert r.ok is True
+
+
+def test_item_url_is_not_checkout_url():
+    item = "https://www.vinted.de/items/123"
+    assert _is_checkout_url(item, item) is False
+    assert _is_checkout_url("https://www.vinted.de/checkout/123", item) is True
 
 
 def test_resolve_buyer_prefers_owner(tmp_path, monkeypatch):
