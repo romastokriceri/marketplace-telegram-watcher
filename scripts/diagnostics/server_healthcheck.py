@@ -80,7 +80,7 @@ def check_env() -> dict:
         }:
             _fail(f"{k}={shown}")
         elif not v and k == "VINTED_HTTP_PROXY":
-            _warn(f"{k} не заданий — Vinted з DC IP може ловити Datadome")
+            _ok(f"{k} порожній — використовується VINTED_PROXY_LIST_URL/pool")
         else:
             _ok(f"{k}={shown}")
     return out
@@ -181,8 +181,7 @@ def check_proxy(proxy_url: str) -> None:
     ok, err = check_tcp(host, port)
     if not ok:
         _fail(f"немає слухача {host}:{port} — {err}")
-        _info("На Mac має крутитись: ./scripts/mac_home_proxy.sh user@UA_SERVER")
-        _info("У .env сервера: VINTED_HTTP_PROXY=http://127.0.0.1:18080")
+        _info("Mac backup не запущений; перевіряється Webshare pool")
         return
     _ok(f"TCP {host}:{port} відкритий")
 

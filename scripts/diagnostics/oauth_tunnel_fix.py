@@ -193,6 +193,31 @@ def ensure_protocol_in_config(cfg: Path) -> None:
     _ok(f"у config.yml додано protocol: {TUNNEL_PROTOCOL}")
 
 
+def ensure_origin_in_config(cfg: Path) -> None:
+    """Keep the tunnel origin in sync with OAUTH_CALLBACK_PORT from .env."""
+    text = cfg.read_text(encoding="utf-8", errors="replace")
+    origin = f"http://127.0.0.1:{PORT}"
+    lines = text.splitlines(keepends=True)
+    changed = False
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("service: http://127.0.0.1:"):
+            ending = "\n" if line.endswith("\n") else ""
+            indent = line[: len(line) - len(line.lstrip())]
+            replacement = f"{indent}service: {origin}{ending}"
+            if line != replacement:
+                changed = True
+            out.append(replacement)
+        else:
+            out.append(line)
+    if changed:
+        cfg.write_text("".join(out), encoding="utf-8")
+        _ok(f"config.yml origin оновлено на {origin}")
+    else:
+        _ok(f"config.yml origin уже {origin}")
+
+
 def re_search_protocol(text: str) -> bool:
     for line in text.splitlines():
         if line.strip().startswith("protocol:"):
@@ -282,6 +307,7 @@ def ensure_cloudflared(bin_path: Path, *, force_restart: bool = False) -> bool:
         return False
     _ok(f"config: {cfg}")
     ensure_protocol_in_config(cfg)
+    ensure_origin_in_config(cfg)
 
     if force_restart and cloudflared_running():
         _warn("рестарт cloudflared з protocol=" + TUNNEL_PROTOCOL)
@@ -337,7 +363,7 @@ def main() -> int:
     if status in {"timeout", "error1033", "error524", "fail"}:
         _fail(f"{BASE_URL}/ → {detail}")
         if status == "error524":
-            _info("524 = тунель є, але origin :8443 не відповів вчасно.")
+            _info(f"524 = тунель є, але origin :{PORT} не відповів вчасно.")
             _info("Рестарт oauth_server (без редіректу на t.me)…")
             oauth_ok = ensure_oauth_server(py, force_restart=True)
         if status in {"timeout", "error1033"}:

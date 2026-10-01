@@ -39,19 +39,19 @@ STEP_TIMEOUT_MS = 25_000
 _NO_SESSION_HINT = (
     "Немає активної Vinted-сесії покупця. Власниця: Мої акаунти → "
     "Підключити Vinted (Connect) під своїм Telegram. "
-    "Перед логіном Mac/residential має бути живий."
+    "Перед логіном має бути живий residential Webshare-проксі з пулу."
 )
 _RELOGIN_HINT = (
     "Сесія невалідна або застаріла. Знову: Мої акаунти → Підключити Vinted "
-    "(нове Connect при живому Mac-тунелі)."
+    "(нове Connect через живий residential-проксі з пулу)."
 )
 _CAPTCHA_HINT = (
-    "Datadome під час checkout. Потрібен residential (Mac-тунель), "
-    "потім нове Connect і ще раз «Придбати»."
+    "Datadome під час checkout. Потрібен живий residential-проксі з Webshare-пулу; "
+    "Mac-тунель більше не є обов’язковим. Після зміни IP повторіть Connect і «Придбати»."
 )
 _NO_PROXY_HINT = (
-    "Немає живого Mac/residential проксі — checkout з DC IP майже завжди "
-    "падає на Datadome. Підніміть тунель і повторіть «Придбати»."
+    "Немає живого residential-проксі з Webshare-пулу — checkout з DC IP майже "
+    "завжди падає на Datadome. Додайте/оновіть пул і повторіть «Придбати»."
 )
 _DOMAIN_HINT = (
     "Немає Vinted-сесії для регіону «{prefer}» (є: {have}). "

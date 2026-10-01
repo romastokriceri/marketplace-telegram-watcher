@@ -34,6 +34,7 @@ def test_resolve_browser_proxy_pool_before_mac_backup(monkeypatch):
             return "http://u:p@9.9.9.9:1"
 
     monkeypatch.setattr("vinted_proxy_pool.get_pool", lambda: FakePool())
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", lambda url, timeout=2.0: True)
     assert resolve_browser_proxy() == "http://u:p@9.9.9.9:1"
 
 
@@ -48,6 +49,7 @@ def test_resolve_browser_proxy_mac_when_preferred_role(monkeypatch):
             return "http://127.0.0.1:18080"
 
     monkeypatch.setattr("vinted_proxy_pool.get_pool", lambda: FakePool())
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", lambda url, timeout=2.0: True)
     assert resolve_browser_proxy() == "http://127.0.0.1:18080"
 
 
@@ -61,6 +63,29 @@ def test_resolve_browser_proxy_dead_mac_uses_pool(monkeypatch):
             return "http://u:p@9.9.9.9:1"
 
     monkeypatch.setattr("vinted_proxy_pool.get_pool", lambda: FakePool())
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", lambda url, timeout=2.0: True)
+    assert resolve_browser_proxy() == "http://u:p@9.9.9.9:1"
+
+
+def test_resolve_browser_proxy_does_not_trust_dead_explicit_proxy(monkeypatch):
+    monkeypatch.setenv("VINTED_CONNECT_PROXY", "http://127.0.0.1:18080")
+    monkeypatch.setenv("VINTED_CONNECT_USE_PROXY", "1")
+
+    class FakePool:
+        def current(self):
+            return "http://u:p@9.9.9.9:1"
+
+        def mark_bad(self, url, seconds):
+            pass
+
+        def rotate(self):
+            return "http://u:p@9.9.9.9:1"
+
+    monkeypatch.setattr("vinted_proxy_pool.get_pool", lambda: FakePool())
+    monkeypatch.setattr(
+        "vinted_proxy_pool.probe_proxy",
+        lambda url, timeout=2.0: url != "http://127.0.0.1:18080",
+    )
     assert resolve_browser_proxy() == "http://u:p@9.9.9.9:1"
 
 

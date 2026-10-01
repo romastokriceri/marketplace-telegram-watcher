@@ -683,14 +683,28 @@ def resolve_browser_proxy(*, explicit_env: str = "VINTED_CONNECT_PROXY") -> str 
     """
     explicit = os.getenv(explicit_env, "").strip()
     if explicit:
-        return explicit
+        # Не даємо старому Mac/мертвому ручному proxy заблокувати Webshare
+        # pool. Explicit має пріоритет лише коли реально проходить CONNECT.
+        if probe_proxy(explicit, timeout=3.0):
+            return explicit
+        logger.warning(
+            "Explicit Vinted browser proxy is unavailable; falling back to pool: %s",
+            _redact(explicit),
+        )
     use = os.getenv("VINTED_CONNECT_USE_PROXY", "1").strip().lower()
     if use not in {"1", "true", "yes", "on"}:
         return None
     try:
-        url = get_pool().current()
-        if url:
+        pool = get_pool()
+        url = pool.current()
+        if url and probe_proxy(url, timeout=3.0):
             return url
+        if url:
+            pool.mark_bad(url, seconds=600.0)
+            # One immediate rotation avoids returning the same 402/dead IP.
+            rotated = pool.rotate()
+            if rotated and probe_proxy(rotated, timeout=3.0):
+                return rotated
         return None
     except Exception:
         logger.debug("Browser proxy pool unavailable", exc_info=True)

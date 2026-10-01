@@ -200,7 +200,7 @@ async def _run_vinted_prep(
         f"❌ Не вдалось підготувати оплату #{intent.id}\n"
         f"{html.escape(result_message)}\n\n"
         "Мої акаунти → Підключити Vinted (сесія власниці / OWNER_CHAT_ID). "
-        "Mac-тунель має бути живий."
+        "Потрібен живий Webshare residential-проксі; Mac-тунель не обов’язковий."
     )
     markup = None
     if intent.url:
