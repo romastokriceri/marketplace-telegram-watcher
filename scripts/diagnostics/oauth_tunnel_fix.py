@@ -134,7 +134,7 @@ def check_local_origin(timeout: float = 5.0) -> tuple[bool, str]:
 
 
 def check_public(timeout: float = 45.0) -> tuple[str, str]:
-    """Повертає (status, detail): ok | error1033 | error524 | timeout | fail."""
+    """Повертає (status, detail) для public URL та типових CF-помилок."""
     url = BASE_URL + "/"
     try:
         req = urllib.request.Request(
@@ -167,6 +167,8 @@ def check_public(timeout: float = 45.0) -> tuple[str, str]:
             pass
         if exc.code == 524 or "524" in body:
             return "error524", "HTTP 524 A Timeout Occurred (origin не відповів)"
+        if exc.code == 502 or "502" in body:
+            return "error502", "HTTP 502 Bad Gateway (тунель має старий/недоступний origin)"
         if exc.code == 1033 or "1033" in body or "Cloudflare Tunnel error" in body:
             return "error1033", f"HTTP {exc.code} Tunnel error"
         if 300 <= exc.code < 400:
@@ -360,14 +362,14 @@ def main() -> int:
         print("\nГотово. Реєстрація eBay / Vinted Connect знову через цей URL.")
         return 0 if oauth_ok and tunnel_ok else 1
 
-    if status in {"timeout", "error1033", "error524", "fail"}:
+    if status in {"timeout", "error1033", "error502", "error524", "fail"}:
         _fail(f"{BASE_URL}/ → {detail}")
         if status == "error524":
             _info(f"524 = тунель є, але origin :{PORT} не відповів вчасно.")
             _info("Рестарт oauth_server (без редіректу на t.me)…")
             oauth_ok = ensure_oauth_server(py, force_restart=True)
-        if status in {"timeout", "error1033"}:
-            _info("Рестарт тунелю з http2…")
+        if status in {"timeout", "error1033", "error502"}:
+            _info("502/1033/timeout: рестарт тунелю з оновленим origin та http2…")
             tunnel_ok = ensure_cloudflared(bin_path, force_restart=True)
         elif status == "error524":
             # часто досить оновити origin; тунель лишаємо, або легкий рестарт
