@@ -158,6 +158,8 @@ def check_public(timeout: float = 45.0) -> tuple[str, str]:
             return "timeout", reason
         if "1033" in reason:
             return "error1033", reason
+        if "bad gateway" in low or "502" in low:
+            return "error502", f"HTTP 502 Bad Gateway: {reason}"
         return "fail", reason
     except urllib.error.HTTPError as exc:
         body = ""
@@ -183,6 +185,8 @@ def check_public(timeout: float = 45.0) -> tuple[str, str]:
             return "timeout", msg
         if "1033" in msg:
             return "error1033", msg
+        if "bad gateway" in low or "502" in low:
+            return "error502", f"HTTP 502 Bad Gateway: {msg}"
         return "fail", msg
 
 
@@ -195,7 +199,7 @@ def ensure_protocol_in_config(cfg: Path) -> None:
     _ok(f"у config.yml додано protocol: {TUNNEL_PROTOCOL}")
 
 
-def ensure_origin_in_config(cfg: Path) -> None:
+def ensure_origin_in_config(cfg: Path) -> bool:
     """Keep the tunnel origin in sync with OAUTH_CALLBACK_PORT from .env."""
     text = cfg.read_text(encoding="utf-8", errors="replace")
     origin = f"http://127.0.0.1:{PORT}"
@@ -216,8 +220,10 @@ def ensure_origin_in_config(cfg: Path) -> None:
     if changed:
         cfg.write_text("".join(out), encoding="utf-8")
         _ok(f"config.yml origin оновлено на {origin}")
+        return True
     else:
         _ok(f"config.yml origin уже {origin}")
+        return False
 
 
 def re_search_protocol(text: str) -> bool:
@@ -309,9 +315,9 @@ def ensure_cloudflared(bin_path: Path, *, force_restart: bool = False) -> bool:
         return False
     _ok(f"config: {cfg}")
     ensure_protocol_in_config(cfg)
-    ensure_origin_in_config(cfg)
+    origin_changed = ensure_origin_in_config(cfg)
 
-    if force_restart and cloudflared_running():
+    if (force_restart or origin_changed) and cloudflared_running():
         _warn("рестарт cloudflared з protocol=" + TUNNEL_PROTOCOL)
         kill_cloudflared()
 
