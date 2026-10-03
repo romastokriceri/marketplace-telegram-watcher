@@ -1,9 +1,9 @@
-"""Custodial Vinted-сесія (Playwright): check + prepare_checkout (+ опційно Pay).
+"""Custodial Vinted-сесія (Playwright): check + prepare_checkout.
 
-Після Confirm / «Придбати» бот відкриває лот сесією клієнта через residential
-проксі (Mac preferred), тисне Buy → екран Pay. За замовчуванням також тисне
-Pay (VINTED_CHECKOUT_CLICK_PAY=1) — це не silent buy: людина вже підтвердила
-в Telegram. Без кліку Pay лишається URL для ручної оплати.
+Після «Придбати» бот відкриває лот сесією клієнта через residential-проксі,
+тисне Buy і залишає checkout у постійному браузері. Окрема Telegram-кнопка
+після перевірки суми запускає Pay; 3DS/банківське підтвердження лишається
+на стороні людини.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -39,7 +40,7 @@ STEP_TIMEOUT_MS = 25_000
 _NO_SESSION_HINT = (
     "Немає активної Vinted-сесії покупця. Власниця: Мої акаунти → "
     "Підключити Vinted (Connect) під своїм Telegram. "
-    "Перед логіном має бути живий residential Webshare-проксі з пулу."
+    "Перед логіном має бути живий residential-проксі з пулу."
 )
 _RELOGIN_HINT = (
     "Сесія невалідна або застаріла. Знову: Мої акаунти → Підключити Vinted "
@@ -129,6 +130,18 @@ class PrepareCheckoutResult:
     message: str
     pay_selector_found: str = ""
     paid: bool = False
+    persistent_browser: bool = False
+    checkout_id: str = ""
+
+
+@dataclass(frozen=True)
+class ConfirmPaymentResult:
+    ok: bool
+    message: str
+
+
+class _RetryCheckout(Exception):
+    """Restart checkout after the current browser/proxy has been closed."""
 
 
 def _env_truthy(name: str, default: str = "0") -> bool:
@@ -136,8 +149,8 @@ def _env_truthy(name: str, default: str = "0") -> bool:
 
 
 def checkout_click_pay_enabled() -> bool:
-    """Після Buy натиснути Pay у Playwright (юзер уже тапнув Придбати/Confirm)."""
-    return _env_truthy("VINTED_CHECKOUT_CLICK_PAY", "1")
+    """Застарілий прапорець: фінальний Pay тепер завжди ручний."""
+    return False
 
 
 def _domain_from_item_url(item_url: str) -> str | None:
@@ -166,6 +179,17 @@ def _resolve_actor_proxy() -> str | None:
     from vinted_proxy_pool import resolve_browser_proxy
 
     return resolve_browser_proxy()
+
+
+def _cooldown_proxy(proxy_url: str | None, *, seconds: float = 600.0) -> None:
+    if not proxy_url:
+        return
+    try:
+        from vinted_proxy_pool import get_pool
+
+        get_pool().mark_bad(proxy_url, seconds=seconds)
+    except Exception:
+        logger.debug("Could not cooldown Vinted proxy", exc_info=True)
 
 
 async def _page_looks_like_captcha(page) -> bool:
@@ -300,6 +324,37 @@ async def _click_first(page, selectors: list[str], *, timeout_ms: int) -> str | 
     return None
 
 
+async def _click_buy_and_follow_popup(
+    page, selectors: list[str], *, timeout_ms: int
+):
+    """Click Buy and continue in a popup/new tab when Vinted opens one."""
+    try:
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+    except ImportError:
+        PlaywrightTimeoutError = TimeoutError
+
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            await loc.wait_for(state="visible", timeout=timeout_ms)
+            try:
+                async with page.expect_popup(timeout=1_500) as popup_info:
+                    await loc.click(timeout=timeout_ms)
+                popup = await popup_info.value
+                try:
+                    await popup.wait_for_load_state("domcontentloaded", timeout=10_000)
+                except Exception:
+                    pass
+                popup.set_default_timeout(STEP_TIMEOUT_MS)
+                return popup, sel
+            except PlaywrightTimeoutError:
+                # Most Vinted builds navigate the current tab instead of a popup.
+                return page, sel
+        except Exception:
+            continue
+    return page, None
+
+
 async def _wait_first_visible(page, selectors: list[str], *, timeout_ms: int) -> str | None:
     per = max(2_000, timeout_ms // max(len(selectors), 1))
     for sel in selectors:
@@ -334,6 +389,299 @@ def _is_checkout_url(url: str, item_url: str) -> bool:
     return bool(current.query and current.path != original.path)
 
 
+async def _prepare_checkout_persistent(
+    *,
+    chat_id: int,
+    item_url: str,
+    encryption_key: str,
+    db_path: str,
+    domain: str,
+    storage_state: dict,
+    prefs_db_path: str | None,
+    checkout_id: str | None,
+    proxy_attempt: int,
+) -> PrepareCheckoutResult:
+    """Prepare Buy/Pay and leave the page alive for Telegram confirmation."""
+    from vinted_browser_manager import get_manager, profile_key
+
+    manager = get_manager()
+    browser_key = profile_key(chat_id, domain)
+    if manager.has_pending_for_profile(browser_key):
+        return PrepareCheckoutResult(
+            False,
+            domain,
+            "",
+            "Для цього Vinted-регіону вже відкритий checkout. "
+            "Підтвердіть або дочекайтеся завершення попередньої покупки.",
+        )
+
+    proxy_url = _resolve_actor_proxy()
+    if not proxy_url and not _env_truthy("VINTED_CHECKOUT_ALLOW_NO_PROXY", "0"):
+        return PrepareCheckoutResult(False, domain, "", _NO_PROXY_HINT)
+
+    proxy_conf = None
+    if proxy_url:
+        from vinted_proxy_pool import playwright_proxy_config
+
+        proxy_conf = playwright_proxy_config(proxy_url)
+
+    checkout_id = str(checkout_id or f"manual-{uuid.uuid4().hex}")
+    tmp_path: Path | None = None
+    profile = None
+    try:
+        tmp_path = _write_storage_state(storage_state)
+        profile, page = await manager.open_page(
+            chat_id=chat_id,
+            domain=domain,
+            storage_state_path=str(tmp_path),
+            proxy_config=proxy_conf,
+            proxy_url=proxy_url,
+        )
+        page.set_default_timeout(STEP_TIMEOUT_MS)
+        response = await page.goto(
+            item_url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS
+        )
+        response_status = getattr(response, "status", None)
+        if response_status in {401, 403} or await _page_looks_like_captcha(page):
+            failed_url = page.url
+            _cooldown_proxy(proxy_url)
+            await manager.discard_profile(browser_key)
+            if proxy_attempt < 1:
+                return await _prepare_checkout_persistent(
+                    chat_id=chat_id,
+                    item_url=item_url,
+                    encryption_key=encryption_key,
+                    db_path=db_path,
+                    domain=domain,
+                    storage_state=storage_state,
+                    prefs_db_path=prefs_db_path,
+                    checkout_id=checkout_id,
+                    proxy_attempt=proxy_attempt + 1,
+                )
+            return PrepareCheckoutResult(False, domain, failed_url, _CAPTCHA_HINT)
+
+        try:
+            from vinted_session_capture import _dismiss_gate_modals
+
+            await _dismiss_gate_modals(page, domain)
+        except Exception:
+            pass
+
+        page, bought = await _click_buy_and_follow_popup(
+            page, checkout_sel.BUY_BUTTON_SELECTORS, timeout_ms=STEP_TIMEOUT_MS
+        )
+        if not bought:
+            html = ""
+            try:
+                html = await page.content()
+            except Exception:
+                pass
+            pending = checkout_sel.propose_from_failure(
+                "buy", page.url, html[:80_000], list(checkout_sel.BUY_BUTTON_SELECTORS[:3])
+            )
+            extra = (
+                f" Proposal checkout selectors: /approve_extractor {pending.id}"
+                if pending
+                else ""
+            )
+            return PrepareCheckoutResult(
+                False,
+                domain,
+                page.url,
+                "Не знайдено кнопку Buy на сторінці лота. "
+                "Селектори застаріли, лот недоступний або сесія не залогінена."
+                + extra,
+            )
+
+        for mid in (
+            "button:has-text('Continue')",
+            "button:has-text('Weiter')",
+            "button:has-text('Continuer')",
+            "button:has-text('Confirm')",
+            "button:has-text('Bestätigen')",
+        ):
+            try:
+                loc = page.locator(mid).first
+                if await loc.is_visible(timeout=2_000):
+                    text = (await loc.inner_text()).strip().lower()
+                    if not any(p in text for p in ("pay", "zahl", "payer", "оплат")):
+                        await loc.click(timeout=3_000)
+            except Exception:
+                pass
+
+        pay_sel = await _wait_first_visible(
+            page, checkout_sel.PAY_SCREEN_SELECTORS, timeout_ms=STEP_TIMEOUT_MS
+        )
+        checkout_url = page.url
+        if not pay_sel:
+            html = ""
+            try:
+                html = await page.content()
+            except Exception:
+                pass
+            pending = checkout_sel.propose_from_failure(
+                "pay_screen",
+                checkout_url,
+                html[:80_000],
+                list(checkout_sel.PAY_SCREEN_SELECTORS[:3]),
+            )
+            extra = (
+                f" Proposal: /approve_extractor {pending.id}" if pending else ""
+            )
+            return PrepareCheckoutResult(
+                False,
+                domain,
+                checkout_url,
+                "Після Buy не знайдено екран Pay." + extra,
+            )
+
+        prefs_note = ""
+        prefs_need_manual_fix = False
+        try:
+            import checkout_prefs
+            from vinted_checkout_apply import apply_checkout_prefs
+
+            prefs_path = prefs_db_path or checkout_prefs.DEFAULT_DB_PATH
+            prefs = checkout_prefs.get_prefs(
+                chat_id, domain, encryption_key, prefs_path
+            )
+            if prefs is not None and not prefs.is_empty():
+                applied = await apply_checkout_prefs(page, prefs)
+                prefs_note = applied.message
+                if not applied.ok:
+                    prefs_need_manual_fix = True
+                else:
+                    pay_sel = (
+                        await _wait_first_visible(
+                            page,
+                            checkout_sel.PAY_SCREEN_SELECTORS,
+                            timeout_ms=STEP_TIMEOUT_MS,
+                        )
+                        or pay_sel
+                    )
+                checkout_url = page.url
+        except Exception as prefs_exc:
+            logger.warning("persistent checkout prefs apply failed: %s", prefs_exc)
+            prefs_note = f"prefs skip: {prefs_exc}"
+
+        manager.add_pending(
+            checkout_id=checkout_id,
+            profile=profile,
+            chat_id=chat_id,
+            domain=domain,
+            item_url=item_url,
+            page=page,
+            pay_selector=pay_sel,
+        )
+        sessions_db.set_session_status(
+            chat_id,
+            sessions_db.PLATFORM_VINTED,
+            domain,
+            sessions_db.STATUS_ACTIVE,
+            touch_validated=True,
+            db_path=db_path,
+        )
+        try:
+            new_state = await profile.context.storage_state()
+            sessions_db.import_storage_state_dict(
+                chat_id,
+                encryption_key,
+                new_state,
+                db_path=db_path,
+                preferred_domain=domain,
+            )
+        except Exception:
+            logger.debug("Could not refresh persistent storage_state", exc_info=True)
+
+        message = (
+            "Checkout відкритий у постійному Vinted-браузері. "
+            "Перевірте суму та доставку, потім натисніть «Підтвердити оплату»."
+        )
+        if prefs_need_manual_fix:
+            message = (
+                "Checkout відкритий, але частину даних доставки/оплати не вдалося "
+                "підставити автоматично. Виправте їх у браузері, перевірте суму "
+                "і лише потім натисніть «Підтвердити оплату»."
+            )
+        if prefs_note:
+            message += f"\n({prefs_note})"
+        return PrepareCheckoutResult(
+            True,
+            domain,
+            checkout_url,
+            message,
+            pay_sel,
+            persistent_browser=True,
+            checkout_id=checkout_id,
+        )
+    except Exception as exc:
+        logger.exception(
+            "persistent Vinted checkout failed chat_id=%s domain=%s url=%s",
+            chat_id,
+            domain,
+            item_url,
+        )
+        if profile is not None and not manager.has_pending_for_profile(browser_key):
+            await manager.discard_profile(browser_key)
+        return PrepareCheckoutResult(False, domain, "", f"Помилка постійного браузера: {exc}")
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+async def confirm_checkout_payment(
+    checkout_id: str,
+    *,
+    requester_chat_id: int,
+    item_url: str,
+) -> ConfirmPaymentResult:
+    """Click Pay in a parked checkout after a second Telegram confirmation."""
+    from vinted_browser_manager import get_manager
+
+    pending = get_manager().get_pending(checkout_id)
+    if pending is None:
+        return ConfirmPaymentResult(
+            False,
+            "Checkout вже закритий або протермінований. Натисніть «Придбати» ще раз.",
+        )
+    if pending.chat_id != int(requester_chat_id) or pending.item_url != item_url:
+        return ConfirmPaymentResult(False, "Checkout належить іншій сесії або іншому лоту.")
+
+    async with pending.pay_lock:
+        if pending.payment_clicked:
+            return ConfirmPaymentResult(False, "Оплату для цього checkout вже запускали.")
+        try:
+            if pending.page.is_closed():
+                return ConfirmPaymentResult(False, "Вікно checkout вже закрите.")
+            if await _page_looks_like_captcha(pending.page):
+                return ConfirmPaymentResult(False, _CAPTCHA_HINT)
+            clicked = await _click_first(
+                pending.page,
+                [pending.pay_selector, *checkout_sel.PAY_SCREEN_SELECTORS],
+                timeout_ms=STEP_TIMEOUT_MS,
+            )
+            if not clicked:
+                return ConfirmPaymentResult(
+                    False,
+                    "Кнопку Pay не вдалося натиснути. Перевірте checkout у браузері.",
+                )
+            pending.payment_clicked = True
+            return ConfirmPaymentResult(
+                True,
+                "Pay натиснуто у постійному браузері. Якщо Vinted показав 3DS або "
+                "підтвердження банку, завершіть його у відкритому вікні.",
+            )
+        except Exception as exc:
+            logger.exception("persistent Vinted Pay failed checkout_id=%s", checkout_id)
+            return ConfirmPaymentResult(False, f"Помилка натискання Pay: {exc}")
+
+
+async def cancel_checkout(checkout_id: str) -> None:
+    from vinted_browser_manager import get_manager
+
+    await get_manager().cancel_pending(checkout_id)
+
+
 async def prepare_checkout(
     chat_id: int,
     item_url: str,
@@ -344,10 +692,20 @@ async def prepare_checkout(
     headless: bool = True,
     click_pay: bool | None = None,
     prefs_db_path: str | None = None,
+    checkout_id: str | None = None,
+    _proxy_attempt: int = 0,
 ) -> PrepareCheckoutResult:
-    """Лот → Buy → prefs autofill → екран Pay; опційно клік Pay."""
-    if click_pay is None:
-        click_pay = checkout_click_pay_enabled()
+    """Лот → Buy → prefs autofill → екран Pay у постійному браузері.
+
+    A hard Datadome response invalidates the current proxy for a short period
+    and retries once through the next pool entry. The retry is raised out of
+    the browser context so the failed browser is always closed first.
+    """
+    if click_pay:
+        logger.warning(
+            "Ignoring click_pay=True: Pay requires the separate Telegram confirmation"
+        )
+    click_pay = False
 
     prefer = domain or _domain_from_item_url(item_url)
     sessions = [
@@ -382,6 +740,19 @@ async def prepare_checkout(
     if storage_state is None:
         return PrepareCheckoutResult(
             False, target.domain, "", "Не вдалось розшифрувати сесію."
+        )
+
+    if _env_truthy("VINTED_PERSISTENT_BROWSER", "1"):
+        return await _prepare_checkout_persistent(
+            chat_id=chat_id,
+            item_url=item_url,
+            encryption_key=encryption_key,
+            db_path=db_path,
+            domain=target.domain,
+            storage_state=storage_state,
+            prefs_db_path=prefs_db_path,
+            checkout_id=checkout_id,
+            proxy_attempt=_proxy_attempt,
         )
 
     try:
@@ -426,18 +797,25 @@ async def prepare_checkout(
                 page = await context.new_page()
                 page.set_default_timeout(STEP_TIMEOUT_MS)
 
-                await page.goto(
+                response = await page.goto(
                     item_url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS
                 )
 
-                if await _page_looks_like_captcha(page):
-                    if proxy_url:
-                        try:
-                            from vinted_proxy_pool import get_pool
+                # 401/403 from the origin is a proxy/session failure, not a
+                # selector problem. Rotate before spending time on the UI.
+                response_status = getattr(response, "status", None)
+                if response_status in {401, 403}:
+                    _cooldown_proxy(proxy_url)
+                    if _proxy_attempt < 1:
+                        raise _RetryCheckout()
+                    return PrepareCheckoutResult(
+                        False, target.domain, page.url, _CAPTCHA_HINT
+                    )
 
-                            get_pool().mark_bad(proxy_url, seconds=600.0)
-                        except Exception:
-                            pass
+                if await _page_looks_like_captcha(page):
+                    _cooldown_proxy(proxy_url)
+                    if _proxy_attempt < 1:
+                        raise _RetryCheckout()
                     return PrepareCheckoutResult(
                         False, target.domain, page.url, _CAPTCHA_HINT
                     )
@@ -469,7 +847,7 @@ async def prepare_checkout(
                             except Exception:
                                 pass
 
-                bought = await _click_first(
+                page, bought = await _click_buy_and_follow_popup(
                     page, checkout_sel.BUY_BUTTON_SELECTORS, timeout_ms=STEP_TIMEOUT_MS
                 )
                 if not bought:
@@ -479,6 +857,9 @@ async def prepare_checkout(
                     except Exception:
                         pass
                     if await _page_looks_like_captcha(page):
+                        _cooldown_proxy(proxy_url)
+                        if _proxy_attempt < 1:
+                            raise _RetryCheckout()
                         return PrepareCheckoutResult(
                             False, target.domain, page.url, _CAPTCHA_HINT
                         )
@@ -532,6 +913,13 @@ async def prepare_checkout(
                         html = await page.content()
                     except Exception:
                         pass
+                    if await _page_looks_like_captcha(page):
+                        _cooldown_proxy(proxy_url)
+                        if _proxy_attempt < 1:
+                            raise _RetryCheckout()
+                        return PrepareCheckoutResult(
+                            False, target.domain, checkout_url, _CAPTCHA_HINT
+                        )
                     pending = checkout_sel.propose_from_failure(
                         "pay_screen",
                         checkout_url,
@@ -630,43 +1018,13 @@ async def prepare_checkout(
                     )
                     prefs_note = f"prefs skip: {prefs_exc}"
 
+                # Never click Pay here. The URL is handed back only after the
+                # checkout screen is real; payment/3DS stays with the buyer.
                 paid = False
-                if click_pay and allow_pay:
-                    clicked = await _click_first(
-                        page, [pay_sel], timeout_ms=STEP_TIMEOUT_MS
-                    )
-                    if not clicked:
-                        clicked = await _click_first(
-                            page,
-                            checkout_sel.PAY_SCREEN_SELECTORS,
-                            timeout_ms=STEP_TIMEOUT_MS,
-                        )
-                    if not clicked:
-                        return PrepareCheckoutResult(
-                            False,
-                            target.domain,
-                            checkout_url,
-                            "Екран Pay є, але клік по кнопці не вдався."
-                            + (f" ({prefs_note})" if prefs_note else ""),
-                            pay_sel,
-                        )
-                    # Дати UI час підтвердити / 3DS / success
-                    try:
-                        await page.wait_for_timeout(3_000)
-                    except Exception:
-                        pass
-                    checkout_url = page.url
-                    paid = True
-                    message = (
-                        "Оплату ініційовано з вашого Vinted-акаунта (кнопка Pay натиснута). "
-                        "Перевірте статус у додатку Vinted / email — якщо банк просить 3DS, "
-                        "завершіть підтвердження там."
-                    )
-                else:
-                    message = (
-                        "Checkout підготовлено. Відкрийте лот у додатку Vinted "
-                        "(той самий акаунт) і натисніть «Оплатити»."
-                    )
+                message = (
+                    "Checkout підготовлено. Відкрийте checkout у тому ж "
+                    "Vinted-акаунті й натисніть «Оплатити»."
+                )
                 if prefs_note:
                     message = f"{message}\n({prefs_note})"
 
@@ -701,6 +1059,25 @@ async def prepare_checkout(
                 )
             finally:
                 await browser.close()
+    except _RetryCheckout:
+        if _proxy_attempt < 1:
+            logger.warning(
+                "Retrying Vinted checkout through the next proxy (attempt %s)",
+                _proxy_attempt + 2,
+            )
+            return await prepare_checkout(
+                chat_id,
+                item_url,
+                encryption_key,
+                db_path,
+                domain=domain,
+                headless=headless,
+                click_pay=False,
+                prefs_db_path=prefs_db_path,
+                checkout_id=checkout_id,
+                _proxy_attempt=_proxy_attempt + 1,
+            )
+        return PrepareCheckoutResult(False, target.domain, "", _CAPTCHA_HINT)
     except Exception as exc:
         logger.exception(
             "prepare_checkout failed chat_id=%s domain=%s url=%s",

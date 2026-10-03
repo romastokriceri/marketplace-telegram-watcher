@@ -1,4 +1,4 @@
-"""eBay Browse itemId v1|…|0 must not break snipe callback."""
+"""eBay Browse itemId parsing remains compatible after snipe UI removal."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def test_snipe_ask_regex_accepts_legacy_and_browse():
     assert SNIPE_ASK_RE.match("snipe:ask:v1|267790049515|0:us")  # not «Невідома»
 
 
-def test_auction_button_uses_legacy_id_not_browse():
+def test_auction_button_is_removed_from_telegram_ui():
     item = Item(
         platform="ebay",
         item_id="v1|267790049515|0",
@@ -41,9 +41,7 @@ def test_auction_button_uses_legacy_id_not_browse():
         listing_type="AUCTION",
     )
     btn = build_action_button(item, enabled=True)
-    assert btn is not None
-    assert btn.callback_data == "snipe:ask:267790049515:us"
-    assert SNIPE_ASK_RE.match(btn.callback_data)
+    assert btn is None
 
 
 def test_resolve_ebay_account_prefers_owner_over_group_id(tmp_path, monkeypatch):
@@ -82,7 +80,7 @@ def test_resolve_ebay_account_prefers_owner_over_group_id(tmp_path, monkeypatch)
     assert status2 == "ok" and cid2 == owner
 
 
-def test_auction_caption_manual_snipe_uses_digits():
+def test_auction_caption_does_not_expose_snipe():
     item = Item(
         platform="ebay",
         item_id="v1|267790049515|0",
@@ -94,5 +92,5 @@ def test_auction_caption_manual_snipe_uses_digits():
         listing_type="AUCTION",
     )
     cap = build_caption(item, tag="млп")
-    assert "/snipe 267790049515" in cap
+    assert "/snipe" not in cap
     assert "v1|" not in cap

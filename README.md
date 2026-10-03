@@ -23,10 +23,10 @@
 | AI-фільтр | глобальний `.env` + персональний `/ai_filter` і кнопка **AI-фільтр** у меню + `/ai_filter_tags` |
 | `/stats` | живі RPM за останню хвилину + summary за 24 год (`stats.daily_summary`) |
 | eBay OAuth | per-user токени в `accounts.db` (Fernet); RuName ≠ URL; `buy.order` за замовчуванням **не** в consent |
-| eBay sniping | `/snipe` / `/snipes` / `/cancel_snipe` зареєстровані; окремий `ebay_sniper.py`; SiteID з домену |
+| eBay | Лот відкривається вручну; sniping та автопокупка вимкнені |
 | Vinted session store | `sessions_db` + **Vinted Connect** (`/vinted/connect`); check/checkout у `vinted_actor.py` |
-| Confirm-to-pay | `purchase_intents` + **Придбати** → Playwright Buy/Pay (custodial + Mac proxy) |
-| Buy deep-link | **Придбати зараз** (Vinted / eBay BIN) і **Написати продавцю** (Kleinanzeigen); `ENABLE_BUY_BUTTON` |
+| Vinted checkout | `purchase_intents` + **Придбати** → persistent Playwright Buy/Pay; окреме підтвердження в Telegram |
+| Actions | **Придбати** лише для Vinted checkout; eBay відкриває лот, Kleinanzeigen відкриває контакт |
 | Діагностика | `debug_dumps/` (WARNING/ERROR + JSONL); `vinted_latency.jsonl` (published_at vs seen_at) |
 | Тести | OAuth scope/RuName, sessions, night pause, Trading mock/sandbox URL, buy buttons, intents |
 
@@ -133,10 +133,9 @@ Vinted Connect).
 
 ```powershell
 python oauth_server.py    # вже стартує з run.bat; можна й вручну
-python ebay_sniper.py     # час-критичний снайпінг
 ```
 
-Логи: `run.log`, `ebay_sniper.log`, плюс `debug_dumps/` (якщо
+Логи: `run.log`, плюс `debug_dumps/` (якщо
 `DEBUG_DUMP_ENABLED=1`).
 
 **Хмарний доступ до помилок** (без SSH): при `DEBUG_CLOUD_ALERTS=1` (дефолт)
@@ -162,11 +161,10 @@ compose-файли в `.gitignore`); на Windows-сервері — NSSM / Task
 /start [інвайт]     реєстрація; з кодом — клон активних watches інвайтера
 /whoami             chat_id
 /list /pause /resume /pause_tag /remove
-/stats              RPM зараз + found/posted/AI/snipes за 24 год
+/stats              RPM зараз + found/posted/AI за 24 год
 /ai_filter [on|off] персональний AI (кнопка «AI-фільтр» у меню теж)
 /ai_filter_tags     AI по окремих тегах
 /require_pets <id>  Kleinanzeigen: лише «тварини дозволені»
-/snipe /snipes /cancel_snipe
 /approve_extractor <id>   адмін: затвердити AI-пропозицію екстрактора
 /diagnose_extractors      адмін: одразу прогнати нічну діагностику (аліас /nightly)
 /register_topic …         адмін: прив’язка теми супергрупи
@@ -194,8 +192,8 @@ Watch також створюється вставкою URL пошуку (Vinte
 
 **Tap-count (після тапу в Telegram, орієнтовно):**
 
-- Vinted item page → Buy → checkout: **~2** тапи (немає стабільного checkout deep link).
-- eBay `pay.*./xo?action=create…`: **1–2** якщо вже залогінені; login wall може вийти за ліміт.
+- Vinted item page → Buy → checkout: **~2** тапи; фінальний Pay підтверджує людина.
+- eBay: відкривається сторінка лота, ставка та оплата виконуються вручну.
 - Kleinanzeigen: **~2** до форми повідомлення (не оплата).
 
 ---
@@ -209,16 +207,18 @@ Watch також створюється вставкою URL пошуку (Vinte
    відкриває лінк з бота, вводить email/пароль; Playwright знімає
    `storage_state` **через Mac/residential проксі**, бот шифрує в БД.
 3. `vinted_actor.check_session` / `prepare_checkout` — той самий проксі;
-   після «Придбати» Buy → Pay (`VINTED_CHECKOUT_CLICK_PAY=1`).
+   після «Придбати» Buy → checkout у постійному браузері; окреме підтвердження
+   в Telegram запускає Pay. 3DS/банківське підтвердження лишається людині.
 4. `purchase_intents` + Telegram Confirm / Cancel.
 
 ### Як підключити Vinted (для клієнта)
 
 ```text
-1. Оператор: Mac-тунель 🟢 (/vinted_proxies) + oauth_server.py
+1. Оператор: живий residential-проксі в пулі (/vinted_proxies) + oauth_server.py
 2. Telegram: Мої акаунти → Підключити Vinted → згода → Connect
 3. Email + пароль на сторінці → сесія в БД
-4. На лоті: «Придбати» → бот оплачує сесією клієнта (Pay у Playwright)
+4. На лоті: «Придбати» → бот сесією клієнта відкриває checkout/Pay
+5. Людина натискає фінальний Pay у своєму Vinted-акаунті
 ```
 
 Імпорт cookies вручну — лише ops-fallback, не для звичайних юзерів.
@@ -227,13 +227,9 @@ Watch також створюється вставкою URL пошуку (Vinte
 
 ## eBay Auction Sniping
 
-Окремий процес `ebay_sniper.py`: Trading API `GetItemStatus` / `PlaceOffer`,
-токен з `accounts.db`, SiteID з маркетплейсу посилання.
-
-- Постріл за `SNIPE_DEFAULT_FIRE_OFFSET_MS` до кінця лоту.
-- Ack = «ставку прийнято», не «виграв».
-- Помилки — власнику снайпу і `[admin]` у `OWNER_CHAT_ID`.
-- Mock-тести: `tests/test_ebay_trading.py`.
+Функціонал вимкнений: `ebay_sniper.py` не запускається, команди та кнопки
+ставки/автопокупки не реєструються. Історичні модулі та БД залишені лише для
+сумісності старих даних.
 
 ## Vinted: парсер і self-healing
 

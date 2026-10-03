@@ -1,8 +1,7 @@
-"""Confirm-to-pay Telegram UX + Vinted prepare_checkout (+ Pay після Confirm).
+"""Vinted checkout-prep Telegram UX.
 
 Vinted: buy:prep → Playwright (custodial session + residential proxy) →
-Buy → Pay (VINTED_CHECKOUT_CLICK_PAY=1 за замовчуванням).
-eBay confirm лишається scaffold без buy.order.
+Buy → persistent checkout. A second Telegram confirmation starts Pay.
 """
 
 from __future__ import annotations
@@ -39,12 +38,40 @@ def _confirm_keyboard(intent_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _pay_keyboard(checkout_url: str, item_url: str | None = None) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton("💳 Оплатити на Vinted", url=checkout_url)],
-    ]
-    if item_url and item_url != checkout_url:
-        rows.append([InlineKeyboardButton("Open item", url=item_url)])
+def _pay_keyboard(
+    checkout_url: str,
+    item_url: str | None = None,
+    *,
+    intent_id: int,
+    persistent_browser: bool,
+) -> InlineKeyboardMarkup:
+    open_url = checkout_url if checkout_url and checkout_url != item_url else item_url
+    rows = []
+    if open_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🌐 Відкрити checkout" if not persistent_browser else "🌐 Відкрити Vinted",
+                    url=open_url,
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "✅ Підтвердити оплату",
+                callback_data=f"buy:pay:{intent_id}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "❌ Скасувати checkout",
+                callback_data=f"buy:no:{intent_id}",
+            )
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -58,9 +85,9 @@ def _intent_summary(intent: purchase_intents.PurchaseIntent) -> str:
         f"Ціна: {html.escape(price)}\n"
         f"Продавець: {seller}\n"
         f"URL: {html.escape(intent.url)}\n\n"
-        "Після підтвердження бот відкриє лот <b>сесією покупця</b> "
-        "(зазвичай OWNER з .env) і натисне Pay, якщо увімкнено "
-        "<code>VINTED_CHECKOUT_CLICK_PAY</code>."
+        "Після підтвердження бот відкриє checkout <b>сесією покупця</b> "
+        "(зазвичай OWNER з .env). Після перевірки суми буде окреме "
+        "підтвердження оплати."
     )
 
 
@@ -132,7 +159,9 @@ async def _run_vinted_prep(
         config.accounts_encryption_key,
         config.accounts_db_path,
         headless=True,
+        click_pay=False,
         prefs_db_path=config.checkout_prefs_db_path,
+        checkout_id=str(intent.id),
     )
 
     # Never present the listing URL as a payment URL. This is a second guard
@@ -142,30 +171,25 @@ async def _run_vinted_prep(
     if result.ok and result.checkout_url:
         from vinted_actor import _is_checkout_url
 
-        checkout_ready = _is_checkout_url(result.checkout_url, intent.url)
+        checkout_ready = _is_checkout_url(result.checkout_url, intent.url) or (
+            result.persistent_browser and result.checkout_id == str(intent.id)
+        )
 
     if checkout_ready:
         purchase_intents.mark_confirmed(intent.id, config.purchase_intents_db_path)
-        if result.paid:
-            text = (
-                f"✅ Оплату запущено · {html.escape(intent.title or intent.item_id)}\n"
-                f"{intent.price:g} {html.escape(intent.currency)}\n\n"
-                f"{html.escape(result.message)}\n\n"
-                "Перевірте Vinted / банк (3DS). Бот уже натиснув Pay сесією покупця."
-            )
-            markup = None
-            if intent.url:
-                markup = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("Open item", url=intent.url)]]
-                )
-        else:
-            text = (
-                f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}\n"
-                f"{intent.price:g} {html.escape(intent.currency)}\n\n"
-                f"{html.escape(result.message)}\n\n"
-                "Відкрийте лот у <b>тому ж Vinted-акаунті</b> і натисніть «Оплатити»."
-            )
-            markup = _pay_keyboard(result.checkout_url, intent.url)
+        text = (
+            f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}\n"
+            f"{intent.price:g} {html.escape(intent.currency)}\n\n"
+            f"{html.escape(result.message)}\n\n"
+            "Checkout залишено у постійному браузері. Перевірте суму й доставку, "
+            "потім підтвердьте оплату кнопкою нижче."
+        )
+        markup = _pay_keyboard(
+            result.checkout_url,
+            intent.url,
+            intent_id=intent.id,
+            persistent_browser=result.persistent_browser,
+        )
         if status_message_id:
             try:
                 await context.bot.edit_message_text(
@@ -252,6 +276,50 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     requester = update.effective_user.id if update.effective_user else 0
 
+    if action in {"prep", "ask", "yes", "pay"} and intent.platform.lower() != "vinted":
+        await query.answer(
+            "eBay-покупку та sniping вимкнено. Відкрийте лот на eBay вручну.",
+            show_alert=True,
+        )
+        return
+
+    if action == "pay":
+        if intent.requester_chat_id and intent.requester_chat_id != requester:
+            await query.answer(
+                "Підтвердити оплату може лише той, хто запустив checkout.",
+                show_alert=True,
+            )
+            return
+        if intent.status not in {
+            purchase_intents.STATUS_CONFIRMED,
+            purchase_intents.STATUS_AWAITING_CONFIRM,
+        }:
+            await query.answer(f"Checkout має статус «{intent.status}»", show_alert=True)
+            return
+        buyer_chat, buyer_err = _resolve_prep_chat_id(config, requester, intent)
+        if buyer_chat is None:
+            await query.answer(buyer_err[:180], show_alert=True)
+            return
+        result = await vinted_actor.confirm_checkout_payment(
+            str(intent.id),
+            requester_chat_id=buyer_chat,
+            item_url=intent.url,
+        )
+        if result.ok:
+            purchase_intents.mark_payment_started(
+                intent.id, config.purchase_intents_db_path
+            )
+            await query.answer("Pay натиснуто")
+            await query.edit_message_text(
+                f"✅ Pay натиснуто для #{intent.id}.\n\n"
+                f"{html.escape(result.message)}",
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+        else:
+            await query.answer(result.message[:180], show_alert=True)
+        return
+
     if action == "prep":
         if intent.platform.lower() != "vinted":
             await query.answer("Checkout-prep лише для Vinted", show_alert=True)
@@ -279,8 +347,10 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 text=(
                     f"⏳ Готую оплату на Vinted…\n"
                     f"{intent.title or intent.item_id}\n"
-                    "Бот відкриє лот сесією покупця через Mac/residential, "
-                    "підставить оплату/доставку з налаштувань і натисне Pay."
+                    "Бот відкриє лот сесією покупця через residential-пул "
+                    "(Mac — лише резерв), "
+                    "підставить оплату/доставку з налаштувань і залишить "
+                    "checkout відкритим до другого підтвердження."
                     f"{prefs_block}"
                 ),
             )
@@ -411,6 +481,8 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if action == "no":
+        if intent.platform.lower() == "vinted":
+            await vinted_actor.cancel_checkout(str(intent.id))
         purchase_intents.mark_cancelled(intent_id, config.purchase_intents_db_path)
         await query.edit_message_text(f"🚫 Купівлю #{intent_id} скасовано.")
         return

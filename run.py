@@ -31,7 +31,6 @@ logger = logging.getLogger("run")
 
 from db import init_db
 from dedupe import Dedupe
-from ebay_sniper import run as run_ebay_sniper
 from nightly_extractors import start_nightly_extractor_scheduler
 from scheduler import Scheduler
 from telegram_bot import run_bot
@@ -51,18 +50,23 @@ async def main() -> None:
     scheduler = Scheduler(config)
     extractor_scheduler = start_nightly_extractor_scheduler(config)
 
-    logger.info("Запуск бота + scheduler + ebay_sniper паралельно...")
+    logger.info("Запуск бота + scheduler паралельно...")
     try:
         await asyncio.gather(
             run_bot(),
             scheduler.run(),
-            run_ebay_sniper(),
         )
     except asyncio.CancelledError:
         logger.info("Зупинка...")
         raise
     finally:
         extractor_scheduler.shutdown(wait=False)
+        try:
+            from vinted_browser_manager import close_all as close_vinted_browsers
+
+            await close_vinted_browsers()
+        except Exception:
+            logger.exception("Could not close persistent Vinted browsers")
 
 
 if __name__ == "__main__":

@@ -79,7 +79,7 @@ def purchase_confirm_enabled() -> bool:
 
 
 def vinted_checkout_prep_enabled() -> bool:
-    """Vinted: кнопка «Придбати» → Playwright Buy (+ Pay якщо VINTED_CHECKOUT_CLICK_PAY)."""
+    """Vinted: кнопка «Придбати» → Playwright Buy → checkout/Pay."""
     return os.getenv("VINTED_CHECKOUT_PREP", "1").strip().lower() in {
         "1",
         "true",
@@ -198,10 +198,8 @@ def build_caption(item: Item, tag: str | None = None) -> str:
     is_auction = (item.platform or "").lower() == "ebay" and listing == "AUCTION"
 
     if is_auction:
-        from ebay_parser import normalize_ebay_item_id, suggest_auction_max_bids
         from ebay_trading import bid_increment
 
-        snipe_id = normalize_ebay_item_id(item.item_id) or item.item_id or "ITEM_ID"
         cur = (item.currency or "").strip()
         bids = item.bid_count if item.bid_count is not None else 0
         min_bid = item.minimum_to_bid
@@ -224,21 +222,7 @@ def build_caption(item: Item, tag: str | None = None) -> str:
 
             end = datetime.fromtimestamp(item.auction_end_ts, tz=timezone.utc)
             lines.append(f"Кінець (UTC): {end.strftime('%d.%m %H:%M')}")
-        suggestions = suggest_auction_max_bids(
-            current_price=item.price or None,
-            minimum_to_bid=min_bid,
-            currency=cur,
-        )
-        if suggestions:
-            sug = " · ".join(f"{v:g}" for v in suggestions)
-            lines.append(f"Пропозиції макс.ліміту: {sug} {cur}")
-        lines.extend(
-            [
-                "«Зробити ставку» → вкажи МАКС. ліміт → бот стежить,",
-                "у останні ~2 хв поставить (не вище ліміту). Статус прийде в особисті.",
-                f"Або: /snipe {snipe_id} <макс_ставка>",
-            ]
-        )
+        lines.append("Відкрийте лот, щоб переглянути умови та зробити ставку на eBay.")
     else:
         lines.extend(
             [
@@ -362,7 +346,7 @@ def _ebay_marketplace_from_item(item: Item) -> str:
 def build_action_button(
     item: Item, *, enabled: bool | None = None
 ) -> InlineKeyboardButton | None:
-    """Per-platform fastest action URL/callback button (Buy Now / Snipe / contact)."""
+    """Per-platform action button (Vinted checkout or seller contact)."""
     if not buy_buttons_enabled(enabled):
         return None
 
@@ -378,22 +362,8 @@ def build_action_button(
         return None
 
     if platform == "ebay":
-        if (item.listing_type or "FIXED_PRICE").upper() == "AUCTION":
-            # Не URL: eBay app лише відкриває лот без форми ставки.
-            # Снайп у боті — реальний шлях (потрібен ebay_sniper + OAuth).
-            from ebay_parser import normalize_ebay_item_id
-
-            legacy_id = normalize_ebay_item_id(item.item_id)
-            if not legacy_id:
-                return None
-            market = _ebay_marketplace_from_item(item)
-            return InlineKeyboardButton(
-                text="🔨 Зробити ставку",
-                callback_data=f"snipe:ask:{legacy_id}:{market}",
-            )
-        url = build_ebay_buy_url(item)
-        if url:
-            return InlineKeyboardButton(text="🛒 Придбати зараз", url=url)
+        # eBay bidding/auto-buy is intentionally not exposed in Telegram.
+        # The regular Open item button remains in build_keyboard().
         return None
 
     if platform == "kleinanzeigen":
@@ -448,30 +418,6 @@ def build_keyboard(
         action = build_action_button(item, enabled=enable_buy_button)
         if action is not None:
             rows.append([action])
-        # Аукціон з Buy It Now — окрема кнопка на лот (xo deep-link ламається)
-        if (
-            is_auction
-            and buy_buttons_enabled(enable_buy_button)
-            and item.buy_it_now_price
-            and item.buy_it_now_price > 0
-        ):
-            bin_url = item.url if _is_valid_item_url(item.url) else None
-            if bin_url:
-                rows.append(
-                    [InlineKeyboardButton(text="🛒 Buy It Now (викуп)", url=bin_url)]
-                )
-
-    if intent_id is not None and purchase_confirm_enabled():
-        if not (platform == "vinted" and vinted_checkout_prep_enabled()):
-            if not is_auction:
-                rows.append(
-                    [
-                        InlineKeyboardButton(
-                            text="Buy (confirm)",
-                            callback_data=f"buy:ask:{intent_id}",
-                        )
-                    ]
-                )
 
     if not rows:
         return None
@@ -539,12 +485,10 @@ async def post_item(
         return False
 
     intent_id: int | None = None
+    # Only Vinted checkout creates an intent. eBay auto-buy/confirm is removed.
     need_intent = purchase_intents_db_path and (
-        purchase_confirm_enabled()
-        or (
-            (item.platform or "").lower() == "vinted"
-            and vinted_checkout_prep_enabled()
-        )
+        (item.platform or "").lower() == "vinted"
+        and vinted_checkout_prep_enabled()
     )
     if need_intent:
         try:

@@ -733,12 +733,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 # ---------- текстові повідомлення ----------
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if context.user_data.pop("_snipe_text_consumed", None):
-        return
-    # Якщо снайп чекає суму (кнопка під аукціоном) — не чіпаємо.
-    if context.user_data.get("awaiting_snipe"):
-        return
-
     user = await _require_access(update, context)
     if user is None:
         return
@@ -2397,7 +2391,6 @@ def _format_stats_html(summary: dict) -> str:
     today = summary.get("items_today") or summary.get("items_posted_today") or {}
     filtered_today = summary.get("items_filtered_today") or {}
     ai_filtered = summary["items_ai_filtered"]
-    snipes = summary["snipe_outcomes"]
     auctions = summary.get("ebay_auctions_posted", 0)
     auctions_h = summary.get("ebay_auctions_hour", 0)
     auctions_today = summary.get("ebay_auctions_today", 0)
@@ -2436,8 +2429,6 @@ def _format_stats_html(summary: dict) -> str:
             f"Опубліковано: {_plat(posted)}",
             f"з них eBay аукціони: {auctions}",
             f"AI відсіяло: {_plat(ai_filtered)}",
-            f"Снайпи: fired {snipes.get('fired', 0)} · failed {snipes.get('failed', 0)} · "
-            f"cancelled {snipes.get('cancelled', 0)}",
         ]
     )
     return "\n".join(lines)
@@ -2555,13 +2546,10 @@ def build_application(config: Config) -> Application:
     sessions_db.init_db(config.accounts_db_path)
     ai_filter_prefs.init_db(config.ai_filter_prefs_db_path)
     import checkout_prefs
-    import snipes_db
     import purchase_intents
     import purchase_handlers
-    import snipe_handlers
 
     checkout_prefs.init_db(config.checkout_prefs_db_path)
-    snipes_db.init_db(config.snipes_db_path)
     purchase_intents.init_db(config.purchase_intents_db_path)
 
     # сідимо owner / owner_client з .env при кожному старті
@@ -2589,7 +2577,6 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("silence_check", silence_check_command))
     application.add_handler(CommandHandler("vinted_proxies", vinted_proxies_command))
 
-    snipe_handlers.register(application)
     purchase_handlers.register(application)
 
     application.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^newwatch:"))

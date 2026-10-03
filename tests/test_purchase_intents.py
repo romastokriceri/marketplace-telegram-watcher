@@ -26,3 +26,24 @@ def test_purchase_intent_confirm_flow(tmp_path):
 
     purchase_intents.mark_confirmed(iid, db)
     assert purchase_intents.get_intent(iid, db).status == purchase_intents.STATUS_CONFIRMED
+
+    purchase_intents.mark_payment_started(iid, db)
+    assert (
+        purchase_intents.get_intent(iid, db).status
+        == purchase_intents.STATUS_PAYMENT_STARTED
+    )
+
+
+def test_persistent_pay_keyboard_requires_second_confirmation():
+    from purchase_handlers import _pay_keyboard
+
+    markup = _pay_keyboard(
+        "https://www.vinted.de/items/42",
+        "https://www.vinted.de/items/42",
+        intent_id=42,
+        persistent_browser=True,
+    )
+    buttons = [button for row in markup.inline_keyboard for button in row]
+    assert buttons[0].text == "🌐 Відкрити Vinted"
+    assert buttons[1].callback_data == "buy:pay:42"
+    assert buttons[2].callback_data == "buy:no:42"

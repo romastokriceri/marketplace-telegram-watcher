@@ -74,7 +74,8 @@ def test_auction_caption_has_min_bid_and_suggestions():
     cap = build_caption(item, tag="млп")
     assert "Мін. наступна ставка" in cap
     assert "Buy It Now" in cap
-    assert "Пропозиції макс.ліміту" in cap
+    assert "Пропозиції макс.ліміту" not in cap
+    assert "/snipe" not in cap
     assert "Поточна ставка" in cap
 
 
@@ -90,10 +91,7 @@ def test_ebay_buy_url_hidden_for_auction():
     item = _item(listing_type="AUCTION")
     assert build_ebay_buy_url(item) is None
     btn = build_action_button(item, enabled=True)
-    assert btn is not None
-    assert "Снайп" in btn.text or "ставку" in btn.text.lower()
-    assert btn.callback_data == "snipe:ask:123456789012:de"
-    assert btn.url is None
+    assert btn is None
 
 
 def test_kleinanzeigen_contact_not_buy():
@@ -116,10 +114,14 @@ def test_keyboard_adds_action_row_without_removing_open(monkeypatch):
     item = _item(platform="vinted", url="https://www.vinted.de/items/1", item_id="1")
     kb = build_keyboard(item, intent_id=7, enable_buy_button=True)
     assert kb is not None
-    assert len(kb.inline_keyboard) == 3
+    assert len(kb.inline_keyboard) == 2
     assert kb.inline_keyboard[0][0].text == "Open item"
     assert "Придбати зараз" in kb.inline_keyboard[1][0].text
-    assert kb.inline_keyboard[2][0].callback_data == "buy:ask:7"
+    assert all(
+        btn.callback_data != "buy:ask:7"
+        for row in kb.inline_keyboard
+        for btn in row
+    )
 
 
 def test_vinted_checkout_prep_button(monkeypatch):
@@ -165,12 +167,12 @@ def test_ebay_auction_keyboard_and_caption(monkeypatch):
 
     caption = build_caption(item)
     assert "AUCTION" in caption
-    assert "/snipe" in caption
+    assert "/snipe" not in caption
     kb = build_keyboard(item, enable_buy_button=True)
     assert kb is not None
     texts = [btn.text for row in kb.inline_keyboard for btn in row]
     assert "Open auction" in texts
-    assert any("ставку" in t.lower() or "Снайп" in t for t in texts)
+    assert all("ставку" not in t.lower() and "снайп" not in t.lower() for t in texts)
     assert all("Придбати" not in t for t in texts)
 
 

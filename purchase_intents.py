@@ -1,7 +1,7 @@
-"""Pending human-confirm purchase intents (confirm-to-pay scaffold).
+"""Pending human-confirm Vinted purchase intents.
 
-No payment is executed here. Status flow:
-  offered -> awaiting_confirm -> confirmed (waiting for future actor)
+Status flow:
+  offered -> awaiting_confirm -> confirmed -> payment_started
              \\-> cancelled
 """
 
@@ -16,6 +16,7 @@ DEFAULT_DB_PATH = "data/purchase_intents.db"
 STATUS_OFFERED = "offered"
 STATUS_AWAITING_CONFIRM = "awaiting_confirm"
 STATUS_CONFIRMED = "confirmed"
+STATUS_PAYMENT_STARTED = "payment_started"
 STATUS_CANCELLED = "cancelled"
 STATUS_FAILED = "failed"
 
@@ -128,6 +129,12 @@ def mark_awaiting_confirm(
 
 def mark_confirmed(intent_id: int, db_path: str = DEFAULT_DB_PATH) -> PurchaseIntent | None:
     return _set(intent_id, status=STATUS_CONFIRMED, db_path=db_path)
+
+
+def mark_payment_started(
+    intent_id: int, db_path: str = DEFAULT_DB_PATH
+) -> PurchaseIntent | None:
+    return _set(intent_id, status=STATUS_PAYMENT_STARTED, db_path=db_path)
 
 
 def mark_cancelled(intent_id: int, db_path: str = DEFAULT_DB_PATH) -> PurchaseIntent | None:

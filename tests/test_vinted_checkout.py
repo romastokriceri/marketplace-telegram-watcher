@@ -109,10 +109,12 @@ def test_resolve_browser_proxy_dead_mac_empty_pool_returns_none(monkeypatch):
     assert resolve_browser_proxy() is None
 
 
-def test_checkout_click_pay_default_on(monkeypatch):
+def test_checkout_click_pay_is_always_manual(monkeypatch):
     monkeypatch.delenv("VINTED_CHECKOUT_CLICK_PAY", raising=False)
-    assert checkout_click_pay_enabled() is True
+    assert checkout_click_pay_enabled() is False
     monkeypatch.setenv("VINTED_CHECKOUT_CLICK_PAY", "0")
+    assert checkout_click_pay_enabled() is False
+    monkeypatch.setenv("VINTED_CHECKOUT_CLICK_PAY", "1")
     assert checkout_click_pay_enabled() is False
 
 

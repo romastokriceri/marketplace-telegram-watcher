@@ -114,7 +114,7 @@ async def test_check_session_if_chat_configured():
 
 @pytest.mark.asyncio
 async def test_prepare_checkout_to_pay_screen():
-    """Buy → Pay screen. Pay click only if VINTED_LIVE_CLICK_PAY=1."""
+    """Buy → Pay screen. The final Pay click is always manual."""
     chat = (os.getenv("VINTED_LIVE_CHAT_ID") or "").strip()
     key = (os.getenv("ACCOUNTS_ENCRYPTION_KEY") or "").strip()
     item_url = (os.getenv("VINTED_LIVE_ITEM_URL") or "").strip()
@@ -123,8 +123,6 @@ async def test_prepare_checkout_to_pay_screen():
             "need VINTED_LIVE_CHAT_ID + ACCOUNTS_ENCRYPTION_KEY + VINTED_LIVE_ITEM_URL"
         )
     db = (os.getenv("ACCOUNTS_DB_PATH") or "data/accounts.db").strip()
-    click_pay = _truthy("VINTED_LIVE_CLICK_PAY", "0")
-
     import vinted_actor
 
     result = await vinted_actor.prepare_checkout(
@@ -133,9 +131,8 @@ async def test_prepare_checkout_to_pay_screen():
         key,
         db,
         headless=not _truthy("VINTED_LIVE_HEADED", "0"),
-        click_pay=click_pay,
+        click_pay=_truthy("VINTED_LIVE_CLICK_PAY", "0"),
     )
     assert result.ok, result.message
     assert result.checkout_url
-    if click_pay:
-        assert result.paid, "expected paid=True when VINTED_LIVE_CLICK_PAY=1"
+    assert result.paid is False

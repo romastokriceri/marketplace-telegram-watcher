@@ -98,4 +98,5 @@ def test_resolve_connect_proxy_uses_pool_current(monkeypatch):
             return "http://u:p@9.9.9.9:1"
 
     monkeypatch.setattr("vinted_proxy_pool.get_pool", lambda: FakePool())
+    monkeypatch.setattr("vinted_proxy_pool.probe_proxy", lambda url, timeout=3.0: True)
     assert _resolve_connect_proxy() == "http://u:p@9.9.9.9:1"
