@@ -29,6 +29,7 @@ _FIELD_KEYS = (
     "payment_last4",
     "delivery_method",
     "carrier_hint",
+    "pickup_point_id",
     "pickup_point_hint",
 )
 
@@ -43,8 +44,9 @@ class CheckoutPrefs:
     city: str = ""
     phone: str = ""
     payment_last4: str = ""
-    delivery_method: str = DELIVERY_HOME
+    delivery_method: str = ""
     carrier_hint: str = ""
+    pickup_point_id: str = ""
     pickup_point_hint: str = ""
     updated_at: float = 0.0
 
@@ -57,10 +59,12 @@ class CheckoutPrefs:
                 self.city.strip(),
                 self.phone.strip(),
                 self.payment_last4.strip(),
+                self.delivery_method.strip(),
                 self.carrier_hint.strip(),
+                self.pickup_point_id.strip(),
                 self.pickup_point_hint.strip(),
             )
-        ) and self.delivery_method in ("", DELIVERY_HOME)
+        )
 
     def has_shipping(self) -> bool:
         return bool(
@@ -110,6 +114,8 @@ def _normalize_last4(raw: str) -> str:
 
 def _normalize_delivery(raw: str) -> str:
     v = (raw or "").strip().lower()
+    if not v:
+        return ""
     if v in DELIVERY_METHODS:
         return v
     if v in {"pickup point", "point", "relais", "locker"}:
@@ -175,6 +181,7 @@ def upsert_prefs(
     payment_last4: str | None = None,
     delivery_method: str | None = None,
     carrier_hint: str | None = None,
+    pickup_point_id: str | None = None,
     pickup_point_hint: str | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> CheckoutPrefs:
@@ -194,8 +201,9 @@ def upsert_prefs(
         "city": current.city,
         "phone": current.phone,
         "payment_last4": current.payment_last4,
-        "delivery_method": current.delivery_method or DELIVERY_HOME,
+        "delivery_method": current.delivery_method,
         "carrier_hint": current.carrier_hint,
+        "pickup_point_id": current.pickup_point_id,
         "pickup_point_hint": current.pickup_point_hint,
     }
     updates = {
@@ -207,6 +215,7 @@ def upsert_prefs(
         "payment_last4": payment_last4,
         "delivery_method": delivery_method,
         "carrier_hint": carrier_hint,
+        "pickup_point_id": pickup_point_id,
         "pickup_point_hint": pickup_point_hint,
     }
     for key, value in updates.items():
@@ -289,7 +298,10 @@ def format_summary(prefs: CheckoutPrefs | None, *, html: bool = False) -> str:
         f"Телефон: {prefs.phone.strip() or '—'}",
     ]
     if prefs.delivery_method == DELIVERY_PICKUP:
-        lines.append(f"Пункт: {prefs.pickup_point_hint.strip() or '—'}")
+        point = " · ".join(
+            p for p in (prefs.pickup_point_id.strip(), prefs.pickup_point_hint.strip()) if p
+        )
+        lines.append(f"Пункт: {point or '—'}")
     if prefs.carrier_hint.strip():
         lines.append(f"Перевізник: {prefs.carrier_hint.strip()}")
     return "\n".join(lines)

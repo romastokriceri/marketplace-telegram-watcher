@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from base import Item
 from scheduler import Scheduler
+from seller_filters import parse_seller_rating, should_skip_low_rating
 
 
 def _item(platform: str = "vinted", **meta) -> Item:
@@ -55,3 +56,36 @@ def test_can_disable_feedback(monkeypatch):
     monkeypatch.setenv("SELLER_MIN_ACCOUNT_AGE_ENABLED", "0")
     s = Scheduler.__new__(Scheduler)
     assert s._should_skip_seller(_item(feedback_count=0)) is False
+
+
+def test_low_vinted_rating_is_filtered_but_missing_rating_is_fail_open(monkeypatch):
+    monkeypatch.setenv("VINTED_SELLER_RATING_FILTER_ENABLED", "1")
+    monkeypatch.setenv("VINTED_MIN_SELLER_RATING", "4")
+    monkeypatch.setenv("VINTED_SKIP_ZERO_FEEDBACK", "0")
+    monkeypatch.setenv("SELLER_MIN_ACCOUNT_AGE_ENABLED", "0")
+
+    assert parse_seller_rating({"feedback_reputation": "4,7/5"}) == 4.7
+    assert should_skip_low_rating({"feedback_reputation": 3.9}) is True
+    assert should_skip_low_rating({"feedback_reputation": 4.0}) is False
+    assert should_skip_low_rating({}) is False
+    assert Scheduler.__new__(Scheduler)._should_skip_seller(
+        _item(feedback_reputation=3.5)
+    ) is True
+
+
+def test_vinted_items_sort_known_ratings_high_to_low(monkeypatch):
+    monkeypatch.setenv("VINTED_SORT_BY_RATING", "1")
+    scheduler = Scheduler.__new__(Scheduler)
+    items = [
+        _item(),
+        _item(feedback_reputation=4.1),
+        _item(feedback_reputation=4.8),
+    ]
+    items[0].item_id = "missing"
+    items[1].item_id = "low"
+    items[2].item_id = "high"
+    assert [item.item_id for item in scheduler._sort_items_for_delivery("vinted", items)] == [
+        "high",
+        "low",
+        "missing",
+    ]

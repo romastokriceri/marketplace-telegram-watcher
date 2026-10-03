@@ -34,8 +34,11 @@ logger = logging.getLogger(__name__)
 KA_DESCRIPTION_SAMPLE_SIZE = 10
 
 # Нічний transport-probe: не спамити адміна щоночі про штатний html_fallback.
-# Алертимо лише needs_human АБО зміну mode порівняно з попереднім прогоном.
+# HTML fallback є штатним робочим режимом, тому в Telegram його не шлемо.
+# Для blocked/markup_drift/broken потрібні два послідовні probe-fail, бо
+# один bootstrap часто падає на окремому проксі, поки робочий polling живий.
 _last_vinted_transport_mode: dict[str, str] = {}
+_vinted_transport_fail_streak: dict[str, int] = {}
 
 
 def _is_valid_sample_value(field: str, value) -> bool:
@@ -96,7 +99,7 @@ async def run_vinted_transport_diagnostics(config: Config, parser: VintedParser)
     змін, ніж JSON-path drift (там є /approve_extractor). Тут лише алерт
     адміну: «працює через fallback» / «потрібен агент».
     """
-    global _last_vinted_transport_mode
+    global _last_vinted_transport_mode, _vinted_transport_fail_streak
 
     admin_chat_ids = _admin_chat_ids(config)
     domains = sorted(
@@ -124,23 +127,35 @@ async def run_vinted_transport_diagnostics(config: Config, parser: VintedParser)
         )
         prev = _last_vinted_transport_mode.get(domain)
         _last_vinted_transport_mode[domain] = probe.mode
-        mode_changed = prev is not None and prev != probe.mode
-        first_non_api = prev is None and probe.mode != "api"
-        if not (probe.needs_human or mode_changed or first_non_api):
+        failure_mode = probe.mode in {"blocked", "markup_drift", "broken"}
+        if failure_mode:
+            _vinted_transport_fail_streak[domain] = (
+                _vinted_transport_fail_streak.get(domain, 0) + 1
+            )
+        else:
+            _vinted_transport_fail_streak.pop(domain, None)
+
+        fail_streak = _vinted_transport_fail_streak.get(domain, 0)
+        # A probe is deliberately advisory. The actual scheduler/parser is
+        # the source of truth for delivery; one isolated probe must not tell
+        # the operator that a domain is blocked when posts still arrive.
+        if not (probe.needs_human and failure_mode and fail_streak >= 2):
             continue
 
         text = (
             "Vinted transport diagnostics\n"
             f"Domain: {probe.domain}\n"
             f"Mode: {probe.mode}"
-            + (f" (was {prev})" if mode_changed else "")
+            + (f" (was {prev})" if prev is not None and prev != probe.mode else "")
             + "\n"
             f"API: HTTP {probe.api_status}, json_ok={probe.api_json_ok}, "
             f"items={probe.api_item_count}\n"
             f"HTML: HTTP {probe.html_status}, itembox_marker="
             f"{probe.html_has_itembox_marker}, items={probe.html_item_count}\n"
-            f"Needs human/agent rewrite: {'YES' if probe.needs_human else 'no'}\n"
+            f"Needs human/agent rewrite: YES (confirmed probes: {fail_streak})\n"
             f"{probe.summary}\n\n"
+            "Це підтверджений збій нічної probe; html_fallback/API-404 самі по "
+            "собі не є помилкою. Перевірте фактичний polling і останні пости.\n"
             "Note: FIELD_STRATEGIES AI (/approve_extractor) чинить JSON-шляхи полів; "
             "checkout Buy/Pay селектори — теж через /approve_extractor після fail prep. "
             "Злам ендпоінта чи Datadome/bootstrap — proxy/агент, не auto-rewrite."

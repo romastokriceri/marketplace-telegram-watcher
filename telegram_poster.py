@@ -10,6 +10,7 @@ from telegram.error import RetryAfter, TelegramError
 from telegram.request import HTTPXRequest
 
 from base import Item
+from seller_filters import parse_seller_rating
 
 
 logger = logging.getLogger(__name__)
@@ -234,6 +235,10 @@ def build_caption(item: Item, tag: str | None = None) -> str:
     listed = format_listed_ago(getattr(item, "published_at_ts", None))
     if listed:
         lines.append(listed)
+    if (item.platform or "").lower() == "vinted":
+        rating = parse_seller_rating(getattr(item, "seller_meta", None))
+        if rating is not None:
+            lines.append(f"Рейтинг продавця: {rating:.1f}/5 ⭐")
     if tag:
         lines.append(f"Tag: {tag}")
     if not _is_valid_item_url(item.url):

@@ -74,6 +74,16 @@ where git >nul 2>&1 && (
     for /f "delims=" %%H in ('git rev-parse --short HEAD 2^>nul') do echo Git HEAD: %%H
 )
 
+rem Fail early when server checkout is enabled but Playwright/Chromium is unavailable.
+echo Checking Playwright Chromium runtime ...
+"%VENV_PY%" scripts\diagnostics\check_playwright_server.py
+if errorlevel 1 (
+    echo [ERROR] Playwright checkout runtime is not ready.
+    echo Run: "%VENV_PY%" -m playwright install chromium
+    pause
+    exit /b 104
+)
+
 rem eBay OAuth + Vinted Connect (окреме вікно; /k лишає вікно якщо crash)
 echo Starting oauth_server.py ...
 start "oauth_server" cmd /k ""%VENV_PY%" oauth_server.py"

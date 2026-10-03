@@ -24,6 +24,7 @@ from telegram.ext import (
 )
 
 import access
+import night_mode
 import ai_filter_prefs
 import accounts_db
 import sessions_db
@@ -87,6 +88,7 @@ MENU_MY_WATCHES = "📋 Мої підписки"
 MENU_ACCOUNTS = "🔐 Мої акаунти"
 MENU_AI_FILTER = "🤖 AI-фільтр"
 MENU_ADMIN = "👥 Користувачі"
+MENU_NIGHT_MODE = "🌙 Нічний режим"
 
 ADMIN_ROLES = ("owner", "owner_client")
 
@@ -167,6 +169,7 @@ def main_menu_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
     ]
     if is_admin:
         rows.append([MENU_ADMIN])
+        rows.append([MENU_NIGHT_MODE])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -762,6 +765,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.effective_message.reply_text("Керування користувачами:", reply_markup=admin_menu_keyboard())
         return
 
+    if text == MENU_NIGHT_MODE:
+        if user.role not in ADMIN_ROLES:
+            return
+        enabled = night_mode.toggle()
+        await update.effective_message.reply_text(
+            "🌙 Нічний режим: "
+            + ("увімкнено ✅ — polling спить у задані години." if enabled else "вимкнено ⏩ — polling працює цілодобово.")
+        )
+        return
+
     awaiting = context.user_data.get("awaiting")
     if isinstance(awaiting, str) and awaiting.startswith("checkout:"):
         await _handle_checkout_prefs_text(update, context, awaiting)
@@ -1318,6 +1331,7 @@ _CHECKOUT_FIELD_LABELS: dict[str, str] = {
     "phone": "Телефон",
     "payment_last4": "Картка",
     "carrier_hint": "Перевізник",
+    "pickup_point_id": "ID пункту видачі",
     "pickup_point_hint": "Пункт видачі",
 }
 
@@ -1329,7 +1343,11 @@ _CHECKOUT_FIELD_PROMPTS: dict[str, str] = {
     "phone": "Телефон (+33…):",
     "payment_last4": "Останні 4 цифри картки на Vinted:",
     "carrier_hint": "Перевізник (Chronopost, Colissimo, Mondial Relay…):",
-    "pickup_point_hint": "Назва або адреса пункту видачі:",
+    "pickup_point_id": "Точний ID пункту Vinted (обов'язково для Pickup):",
+    "pickup_point_hint": (
+        "Точний пункт видачі. Формат: ID | повна назва/адреса. "
+        "Якщо ID невідомий — введіть повну точну назву/адресу:"
+    ),
 }
 
 
@@ -1494,7 +1512,11 @@ def _checkout_prefs_keyboard(
                 callback_data=f"account:checkout:edit:{d}:carrier_hint",
             ),
             InlineKeyboardButton(
-                _btn_field_label("📍", _val("pickup_point_hint"), max_len=14),
+                _btn_field_label(
+                    "📍",
+                    _val("pickup_point_id") or _val("pickup_point_hint"),
+                    max_len=14,
+                ),
                 callback_data=f"account:checkout:edit:{d}:pickup_point_hint",
             ),
         ],
@@ -1537,6 +1559,7 @@ def _checkout_prefs_text(chat_id: int, domain: str, config: Config) -> str:
         prefs
         and (
             prefs.delivery_method != checkout_prefs.DELIVERY_PICKUP
+            or prefs.pickup_point_id
             or prefs.pickup_point_hint
         )
     )
@@ -1551,8 +1574,8 @@ def _checkout_prefs_text(chat_id: int, domain: str, config: Config) -> str:
         f"📦 <b>Оплата і доставка · {flag} {html.escape(domain.upper())}</b>\n\n"
         f"{badges}\n\n"
         f"<pre>{html.escape(summary)}</pre>\n\n"
-        "Натисніть поле, щоб змінити. Порожнє «—» = треба ввести "
-        "(на Vinted теж не знайшли).\n"
+        "Натисніть поле, щоб змінити. Порожнє «—» = треба ввести. Для Pickup "
+        "потрібен точний пункт; якщо його не знайдено, Pay буде заблоковано.\n"
         "🔄 підтягує знову з акаунта через Playwright."
     )
 
@@ -1606,14 +1629,9 @@ async def _sync_checkout_from_vinted(
             config.accounts_encryption_key,
             config.checkout_prefs_db_path,
         )
-        if prefs and not prefs.delivery_method:
-            checkout_prefs.upsert_prefs(
-                chat_id,
-                domain,
-                config.accounts_encryption_key,
-                delivery_method=checkout_prefs.DELIVERY_HOME,
-                db_path=config.checkout_prefs_db_path,
-            )
+        # Do not silently choose Home when Vinted did not expose a saved
+        # delivery method. The operator must explicitly choose Home or an
+        # exact Pickup point in the bot.
 
     text = _checkout_prefs_text(chat_id, domain, config)
     if note:
@@ -1765,6 +1783,8 @@ async def _handle_checkout_prefs_text(
     kwargs: dict = {}
     if raw in {"-", "—", "skip", "пропустити", "очистити"}:
         kwargs[field] = ""
+        if field == "pickup_point_hint":
+            kwargs["pickup_point_id"] = ""
     else:
         if field == "payment_last4":
             digits = "".join(c for c in raw if c.isdigit())
@@ -1774,6 +1794,21 @@ async def _handle_checkout_prefs_text(
                 )
                 return
             kwargs["payment_last4"] = digits
+        elif field == "pickup_point_hint":
+            # Convenient format: "VINTED_POINT_ID | exact name/address".
+            # A plain label is accepted only as a label; checkout still uses
+            # strict identity matching and never falls back to nearest.
+            if "|" in raw:
+                point_id, label = (part.strip() for part in raw.split("|", 1))
+                if not point_id or not label:
+                    await update.effective_message.reply_text(
+                        "Формат: точний ID | точна назва/адреса пункту."
+                    )
+                    return
+                kwargs["pickup_point_id"] = point_id
+                kwargs["pickup_point_hint"] = label
+            else:
+                kwargs["pickup_point_hint"] = raw
         else:
             kwargs[field] = raw
 

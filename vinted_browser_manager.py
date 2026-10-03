@@ -234,3 +234,31 @@ def get_manager() -> VintedBrowserManager:
 async def close_all() -> None:
     if _MANAGER is not None:
         await _MANAGER.close_all()
+
+
+async def check_runtime() -> None:
+    """Fail fast with a useful message when Chromium is missing on the host."""
+    if not _truthy("VINTED_PERSISTENT_BROWSER", "1"):
+        return
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as exc:
+        raise RuntimeError(
+            "Playwright Python package is missing. Install requirements.txt."
+        ) from exc
+
+    playwright = await async_playwright().start()
+    browser = None
+    try:
+        browser = await playwright.chromium.launch(
+            headless=_truthy("VINTED_BROWSER_HEADLESS", "1")
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "Chromium is not installed or cannot start. Run: "
+            "python -m playwright install chromium"
+        ) from exc
+    finally:
+        if browser is not None:
+            await browser.close()
+        await playwright.stop()

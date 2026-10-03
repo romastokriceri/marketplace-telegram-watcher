@@ -7,6 +7,7 @@
 """
 import asyncio
 import logging
+import os
 import sys
 
 from dotenv import load_dotenv
@@ -39,6 +40,22 @@ from config import load_config
 
 async def main() -> None:
     config = load_config()
+
+    if os.getenv("VINTED_PERSISTENT_BROWSER", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        try:
+            from vinted_browser_manager import check_runtime
+
+            await check_runtime()
+            logger.info("Playwright Chromium: ready (server/headless checkout)")
+        except Exception as exc:
+            # Keep catalog/Telegram running, but make checkout's host problem
+            # explicit at startup instead of discovering it after a purchase.
+            logger.error("Playwright Chromium is not ready: %s", exc)
 
     logger.info("Ініціалізація watches DB: %s", config.db_path)
     init_db(config.db_path)

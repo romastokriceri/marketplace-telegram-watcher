@@ -21,6 +21,7 @@ import access
 import ai_filter_prefs
 import group_topics
 import stats
+import night_mode
 from ai_filter import AiFilter
 from base import Item, Parser
 from config import Config, load_config
@@ -28,6 +29,7 @@ from db import Watch, get_active_watches
 from dedupe import Dedupe
 from ebay_parser import EbayParser
 from kleinanzeigen_parser import KleinanzeigenParser
+from seller_filters import parse_seller_rating
 from telegram_poster import post_item
 from text_prefilter import text_verdict
 from vinted_parser import VintedParser
@@ -200,7 +202,11 @@ class Scheduler:
     async def _watch_loop(self, watch: Watch) -> None:
         while True:
             now = datetime.now(self.tz)
-            if watch.platform in NIGHT_PAUSE_PLATFORMS and self._is_night(now):
+            if (
+                night_mode.is_enabled()
+                and watch.platform in NIGHT_PAUSE_PLATFORMS
+                and self._is_night(now)
+            ):
                 sleep_s = self._seconds_until_day_start(now)
                 logger.info(
                     "Night pause (%02d:00-%02d:00) for %s watch %s: sleeping %.0f min",
@@ -310,6 +316,34 @@ class Scheduler:
         from seller_filters import should_skip_seller
 
         return should_skip_seller(item.platform, getattr(item, "seller_meta", None))
+
+    def _sort_items_for_delivery(self, platform: str, items: list) -> list:
+        """Keep Vinted's freshest/catalog order, with known ratings first.
+
+        HTML fallback items often do not have seller metadata until detail
+        enrichment. Those items stay in their original order and are placed
+        after items with a known rating; they are never discarded just because
+        the rating is unavailable.
+        """
+        if platform != "vinted":
+            return items
+        if os.getenv("VINTED_SORT_BY_RATING", "1").strip().lower() in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }:
+            return items
+        if not any(parse_seller_rating(getattr(item, "seller_meta", None)) is not None for item in items):
+            return items
+        return sorted(
+            items,
+            key=lambda item: (
+                parse_seller_rating(getattr(item, "seller_meta", None)) is not None,
+                parse_seller_rating(getattr(item, "seller_meta", None)) or -1.0,
+            ),
+            reverse=True,
+        )
 
     async def _seed_dedupe_items(self, items: list) -> None:
         many = getattr(self.dedupe, "mark_posted_many", None)
@@ -430,8 +464,25 @@ class Scheduler:
                     "VINTED_MAX_AGE_REQUIRE_TS", "1"
                 ).strip().lower() in {"1", "true", "yes", "on"}
 
-            for item in items:
-                if await self.dedupe.is_new(item):
+            for item in self._sort_items_for_delivery(group.platform, items):
+                atomic_claim = False
+                try:
+                    # Claim before enrichment/AI/Telegram. Separate is_new +
+                    # mark_posted calls let parallel watch loops post the same
+                    # listing twice before either one writes the dedupe row.
+                    try_claim = getattr(self.dedupe, "try_claim", None)
+                    if callable(try_claim):
+                        atomic_claim = True
+                        if not await try_claim(item):
+                            logger.debug(
+                                "Skip duplicate %s:%s (atomic claim lost)",
+                                item.platform,
+                                item.item_id,
+                            )
+                            continue
+                    elif not await self.dedupe.is_new(item):
+                        continue
+
                     # 1) enrich FIRST (Vinted published_at / KA detail)
                     if fetch_detail is not None:
                         try:
@@ -503,6 +554,21 @@ class Scheduler:
                                 self.config.stats_db_path,
                                 detail=detail,
                             )
+                    elif atomic_claim:
+                        # Telegram failed for a relevant item: release the
+                        # claim so a later poll can retry it once.
+                        await self.dedupe.unclaim(item)
+                except Exception:
+                    if atomic_claim:
+                        try:
+                            await self.dedupe.unclaim(item)
+                        except Exception:
+                            logger.exception(
+                                "Could not release dedupe claim for %s:%s",
+                                item.platform,
+                                item.item_id,
+                            )
+                    raise
         except Exception as exc:
             # Мережеві збої (httpx ConnectTimeout тощо) — не повний CRITICAL traceback
             # у Better Stack кожні N секунд.

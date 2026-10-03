@@ -51,6 +51,7 @@ class ScrapedAccountPrefs:
     payment_last4: str = ""
     delivery_method: str = ""
     carrier_hint: str = ""
+    pickup_point_id: str = ""
     pickup_point_hint: str = ""
     source_note: str = ""
 
@@ -142,6 +143,9 @@ def parse_account_html(html: str) -> ScrapedAccountPrefs:
         )
         scraped.city = scraped.city or _val(r"city|town|locality|address-level2")
         scraped.phone = scraped.phone or _val(r"phone|tel")
+        scraped.pickup_point_id = scraped.pickup_point_id or _val(
+            r"pickup.?point.?id|parcel.?shop.?id|delivery.?point.?id|point.?id"
+        )
 
         text = soup.get_text("\n", strip=True)
     else:
@@ -229,6 +233,15 @@ def merge_api_payload(scraped: ScrapedAccountPrefs, payload: object) -> ScrapedA
         phone = node.get("phone_number") or node.get("phone")
         if phone and not scraped.phone:
             scraped.phone = str(phone).strip()
+        point = (
+            node.get("pickup_point_id")
+            or node.get("parcelshop_id")
+            or node.get("parcel_shop_id")
+            or node.get("delivery_point_id")
+            or node.get("point_id")
+        )
+        if point and not scraped.pickup_point_id:
+            scraped.pickup_point_id = str(point).strip()
         last4 = (
             node.get("last4")
             or node.get("last_four")

@@ -1,4 +1,4 @@
-"""Фільтри продавця: 0 відгуків (Vinted) і вік акаунта < N днів (Vinted/KA).
+"""Фільтри продавця: відгуки/рейтинг (Vinted) і вік акаунта (Vinted/KA).
 
 Якщо потрібного поля в seller_meta немає — fail-open (пост показуємо).
 """
@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 DEFAULT_MIN_ACCOUNT_AGE_DAYS = 365
+DEFAULT_MIN_VINTED_RATING = 4.0
 
 _AGE_PLATFORMS = frozenset({"vinted", "kleinanzeigen"})
 
@@ -142,6 +143,74 @@ def should_skip_zero_feedback(meta: dict[str, Any] | None) -> bool:
         return False
 
 
+def parse_seller_rating(meta: dict[str, Any] | None) -> float | None:
+    """Return a Vinted seller rating on the five-star scale when available.
+
+    Vinted has used several names for this field in catalog/detail payloads.
+    Missing or malformed values deliberately return ``None`` so a transport
+    fallback without seller metadata does not hide an otherwise valid listing.
+    """
+    if not meta:
+        return None
+
+    candidates: list[Any] = []
+    for key in (
+        "rating",
+        "rating_value",
+        "average_rating",
+        "feedback_rating",
+        "feedback_reputation",
+        "feedback_score",
+    ):
+        if key in meta:
+            candidates.append(meta[key])
+
+    # Some responses nest the score under feedback/reputation.
+    for key in ("feedback", "reputation"):
+        nested = meta.get(key)
+        if isinstance(nested, dict):
+            candidates.extend(
+                nested.get(name)
+                for name in ("rating", "score", "value", "average")
+                if name in nested
+            )
+
+    for raw in candidates:
+        if isinstance(raw, dict):
+            raw = raw.get("rating", raw.get("score", raw.get("value")))
+        if raw in (None, ""):
+            continue
+        if isinstance(raw, str):
+            # Accept both "4.8" and localized/display forms such as "4,8/5".
+            match = re.search(r"(?<!\d)(\d+(?:[.,]\d+)?)(?:\s*/\s*5)?", raw)
+            if not match:
+                continue
+            raw = match.group(1).replace(",", ".")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= value <= 5.0:
+            return value
+    return None
+
+
+def min_vinted_rating() -> float:
+    raw = os.getenv("VINTED_MIN_SELLER_RATING", str(DEFAULT_MIN_VINTED_RATING))
+    try:
+        return min(max(float(raw), 0.0), 5.0)
+    except (TypeError, ValueError):
+        return DEFAULT_MIN_VINTED_RATING
+
+
+def should_skip_low_rating(meta: dict[str, Any] | None) -> bool:
+    """True when a known Vinted rating is below the configured threshold."""
+    if not _truthy_default_on("VINTED_SELLER_RATING_FILTER_ENABLED"):
+        return False
+    rating = parse_seller_rating(meta)
+    return rating is not None and rating < min_vinted_rating()
+
+
 def should_skip_young_account(
     platform: str,
     meta: dict[str, Any] | None,
@@ -162,6 +231,8 @@ def should_skip_young_account(
 
 def should_skip_seller(platform: str, meta: dict[str, Any] | None) -> bool:
     if platform == "vinted" and should_skip_zero_feedback(meta):
+        return True
+    if platform == "vinted" and should_skip_low_rating(meta):
         return True
     if should_skip_young_account(platform, meta):
         return True

@@ -545,24 +545,38 @@ async def _prepare_checkout_persistent(
             prefs = checkout_prefs.get_prefs(
                 chat_id, domain, encryption_key, prefs_path
             )
-            if prefs is not None and not prefs.is_empty():
-                applied = await apply_checkout_prefs(page, prefs)
-                prefs_note = applied.message
-                if not applied.ok:
-                    prefs_need_manual_fix = True
-                else:
-                    pay_sel = (
-                        await _wait_first_visible(
-                            page,
-                            checkout_sel.PAY_SCREEN_SELECTORS,
-                            timeout_ms=STEP_TIMEOUT_MS,
-                        )
-                        or pay_sel
-                    )
-                checkout_url = page.url
+            applied = await apply_checkout_prefs(page, prefs)
+            prefs_note = applied.message
+            if not applied.ok:
+                return PrepareCheckoutResult(
+                    False,
+                    domain,
+                    page.url,
+                    "Checkout заблоковано: " + applied.message,
+                    pay_sel,
+                    persistent_browser=True,
+                    checkout_id=checkout_id,
+                )
+            pay_sel = (
+                await _wait_first_visible(
+                    page,
+                    checkout_sel.PAY_SCREEN_SELECTORS,
+                    timeout_ms=STEP_TIMEOUT_MS,
+                )
+                or pay_sel
+            )
+            checkout_url = page.url
         except Exception as prefs_exc:
             logger.warning("persistent checkout prefs apply failed: %s", prefs_exc)
-            prefs_note = f"prefs skip: {prefs_exc}"
+            return PrepareCheckoutResult(
+                False,
+                domain,
+                page.url,
+                f"Checkout заблоковано: не вдалося перевірити доставку ({prefs_exc}).",
+                pay_sel,
+                persistent_browser=True,
+                checkout_id=checkout_id,
+            )
 
         manager.add_pending(
             checkout_id=checkout_id,
@@ -979,7 +993,6 @@ async def prepare_checkout(
 
                 # Prefs autofill (адреса / pickup / картка) перед Pay
                 prefs_note = ""
-                allow_pay = True
                 try:
                     import checkout_prefs
                     from vinted_checkout_apply import apply_checkout_prefs
@@ -988,35 +1001,39 @@ async def prepare_checkout(
                     prefs = checkout_prefs.get_prefs(
                         chat_id, target.domain, encryption_key, prefs_path
                     )
-                    if prefs is not None and not prefs.is_empty():
-                        applied = await apply_checkout_prefs(page, prefs)
-                        prefs_note = applied.message
-                        if not applied.ok:
-                            allow_pay = False
-                            return PrepareCheckoutResult(
-                                True,
-                                target.domain,
-                                page.url,
-                                applied.message
-                                + " Checkout відкрито — виправте prefs або оплатіть вручну.",
-                                pay_sel,
-                                paid=False,
-                            )
-                        # після заповнення форми Pay може з’явитись знову
-                        pay_sel = (
-                            await _wait_first_visible(
-                                page,
-                                checkout_sel.PAY_SCREEN_SELECTORS,
-                                timeout_ms=STEP_TIMEOUT_MS,
-                            )
-                            or pay_sel
+                    applied = await apply_checkout_prefs(page, prefs)
+                    prefs_note = applied.message
+                    if not applied.ok:
+                        return PrepareCheckoutResult(
+                            False,
+                            target.domain,
+                            page.url,
+                            "Checkout заблоковано: " + applied.message,
+                            pay_sel,
+                            paid=False,
                         )
-                        checkout_url = page.url
+                    # після заповнення форми Pay може з’явитись знову
+                    pay_sel = (
+                        await _wait_first_visible(
+                            page,
+                            checkout_sel.PAY_SCREEN_SELECTORS,
+                            timeout_ms=STEP_TIMEOUT_MS,
+                        )
+                        or pay_sel
+                    )
+                    checkout_url = page.url
                 except Exception as prefs_exc:
                     logger.warning(
                         "checkout prefs apply failed: %s", prefs_exc, exc_info=True
                     )
-                    prefs_note = f"prefs skip: {prefs_exc}"
+                    return PrepareCheckoutResult(
+                        False,
+                        target.domain,
+                        page.url,
+                        f"Checkout заблоковано: не вдалося перевірити доставку ({prefs_exc}).",
+                        pay_sel,
+                        paid=False,
+                    )
 
                 # Never click Pay here. The URL is handed back only after the
                 # checkout screen is real; payment/3DS stays with the buyer.

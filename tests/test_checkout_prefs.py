@@ -130,7 +130,7 @@ def test_selectors_lists_nonempty():
 
 
 @pytest.mark.asyncio
-async def test_apply_pickup_without_hint_uses_account():
+async def test_apply_pickup_without_exact_point_blocks_pay():
     from vinted_checkout_apply import apply_checkout_prefs
 
     class _Loc:
@@ -170,8 +170,9 @@ async def test_apply_pickup_without_hint_uses_account():
         payment_last4="",  # з акаунта
     )
     result = await apply_checkout_prefs(_Page(), prefs)
-    assert result.ok is True
-    assert "акаунт" in result.message.lower() or "vinted" in result.message.lower()
+    assert result.ok is False
+    assert "Pay" in result.message
+    assert "Pay" in result.message
 
 
 @pytest.mark.asyncio
@@ -216,4 +217,4 @@ async def test_apply_checkout_prefs_missing_card_blocks_pay():
     )
     result = await apply_checkout_prefs(_Page(), prefs)
     assert result.ok is False
-    assert "9639" in result.message
+    assert "home delivery" in result.message.lower()

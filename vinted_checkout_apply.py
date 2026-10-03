@@ -74,14 +74,88 @@ async def _click_containing_text(page, needles: list[str], *, timeout_ms: int = 
     return False
 
 
+def _identity_text(value: str | None) -> str:
+    return " ".join((value or "").casefold().split())
+
+
+async def _click_exact_pickup_point(
+    page,
+    *,
+    point_id: str,
+    label: str,
+    timeout_ms: int = 2_500,
+) -> bool:
+    """Click only the requested pickup point, never a nearest fallback."""
+    wanted_id = _identity_text(point_id)
+    wanted_label = _identity_text(label)
+    if not wanted_id and not wanted_label:
+        return False
+
+    candidates = page.locator(
+        "button, a, label, li, [role='option'], [role='radio'], "
+        "[data-testid*='pickup'], [data-testid*='parcel-point'], "
+        "[data-testid*='shipping-point']"
+    )
+    try:
+        count = await candidates.count()
+    except Exception:
+        return False
+
+    for i in range(min(count, 120)):
+        try:
+            el = candidates.nth(i)
+            if not await el.is_visible(timeout=400):
+                continue
+            attrs = []
+            for name in ("data-testid", "id", "value", "aria-label"):
+                attrs.append(await el.get_attribute(name) or "")
+            attrs.append(await el.inner_text(timeout=800) or "")
+            haystack = _identity_text(" ".join(attrs))
+            if wanted_id:
+                # An ID is the strongest identity; do not accept a label-only
+                # match when the operator supplied one.
+                id_match = bool(
+                    re.search(
+                        rf"(?<![a-z0-9]){re.escape(wanted_id)}(?![a-z0-9])",
+                        haystack,
+                    )
+                )
+                label_match = not wanted_label or wanted_label in haystack
+                if not (id_match and label_match):
+                    continue
+            elif wanted_label:
+                # Without an ID require the complete saved label, not a
+                # partial/nearest result.
+                text = _identity_text(await el.inner_text(timeout=800) or "")
+                aria = _identity_text(await el.get_attribute("aria-label") or "")
+                if wanted_label not in {text, aria}:
+                    continue
+            await el.click(timeout=3_000)
+            return True
+        except Exception:
+            continue
+    return False
+
+
 async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> ApplyPrefsResult:
     """На екрані checkout: delivery → address/pickup → картка last4.
 
-    Повертає ok=False лише коли prefs задані, але критичний крок не вдався
-    (напр. немає картки ****last4) — тоді Pay не тиснемо.
+    Повертає ok=False, якщо доставка не вибрана/не підтверджена або критичний
+    крок не вдався (напр. немає картки ****last4) — тоді Pay не тиснемо.
     """
     if prefs is None or prefs.is_empty():
-        return ApplyPrefsResult(True, "prefs порожні — дефолти Vinted")
+        return ApplyPrefsResult(
+            False,
+            "Не підтверджено спосіб доставки. У «Оплата і доставка» оберіть "
+            "Home delivery або задайте точний Pickup point. Pay не натиснуто.",
+        )
+
+    if prefs.delivery_method not in checkout_prefs.DELIVERY_METHODS:
+        return ApplyPrefsResult(
+            False,
+            "Спосіб доставки не вибраний. Оберіть Home delivery або точний "
+            "Pickup point. Pay не натиснуто.",
+        )
 
     notes: list[str] = []
 
@@ -94,7 +168,12 @@ async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> App
             clicked = await _click_containing_text(
                 page, ["pickup", "point relais", "abhol", "punto de recogida", "punkt"]
             )
-        notes.append("pickup" if clicked else "pickup:не знайдено UI")
+        if not clicked:
+            return ApplyPrefsResult(
+                False,
+                "Не вдалося підтвердити режим Pickup у checkout. Pay не натиснуто.",
+            )
+        notes.append("pickup")
     else:
         clicked = await _click_first_visible(
             page, checkout_sel.HOME_DELIVERY_SELECTORS, timeout_ms=2_000
@@ -103,7 +182,13 @@ async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> App
             clicked = await _click_containing_text(
                 page, ["home delivery", "domicile", "home", "lieferung nach hause"]
             )
-        notes.append("home" if clicked else "home:UI вже/пропущено")
+        if not clicked:
+            return ApplyPrefsResult(
+                False,
+                "Не вдалося підтвердити Home delivery у checkout. "
+                "Щоб не відправити на неправильний пункт, Pay не натиснуто.",
+            )
+        notes.append("home")
 
     # 2) Address (home) — відкрити edit якщо треба
     if prefs.has_shipping() and prefs.delivery_method != checkout_prefs.DELIVERY_PICKUP:
@@ -136,47 +221,36 @@ async def apply_checkout_prefs(page, prefs: checkout_prefs.CheckoutPrefs) -> App
         )
         notes.append("address:ok" if filled_any else "address:поля не знайдено")
 
-    # 3) Pickup point — лише якщо є підказка; інакше лишаємо вибір з акаунта
+    # 3) Pickup point — тільки точний збережений пункт, без nearest fallback
     if prefs.delivery_method == checkout_prefs.DELIVERY_PICKUP:
-        hint = " ".join(
-            p
-            for p in (prefs.pickup_point_hint, prefs.carrier_hint, prefs.city)
-            if p and p.strip()
-        ).strip()
-        if hint:
-            await _fill_first(page, checkout_sel.PICKUP_SEARCH_SELECTORS, hint)
-            needles = [
-                n
-                for n in (
-                    prefs.pickup_point_hint,
-                    prefs.carrier_hint,
-                    prefs.postal_code,
-                    prefs.city,
-                )
-                if n and n.strip()
-            ]
-            matched = await _click_containing_text(page, needles, timeout_ms=3_000)
-            if not matched and prefs.pickup_point_hint.strip():
-                matched = await _click_first_visible(
-                    page,
-                    [
-                        "[data-testid*='pickup']",
-                        "[data-testid*='parcel-point']",
-                        "[data-testid*='shipping-point']",
-                        "li[role='option']",
-                    ],
-                    timeout_ms=2_000,
-                )
-            if not matched:
-                # Не валимо Pay: на акаунті вже може бути збережений пункт
-                notes.append(
-                    f"pickup:підказка «{prefs.pickup_point_hint or hint}» "
-                    "не знайдена — лишаю як у Vinted"
-                )
-            else:
-                notes.append("pickup_point:ok")
-        else:
-            notes.append("pickup:з акаунта Vinted (підказку не задано)")
+        point_id = (prefs.pickup_point_id or "").strip()
+        point_label = (prefs.pickup_point_hint or "").strip()
+        if not point_id and not point_label:
+            return ApplyPrefsResult(
+                False,
+                "Для Pickup не задано точний пункт. Вкажіть ID або точну "
+                "назву/адресу в «Оплата і доставка», або оберіть Home delivery. "
+                "Pay не натиснуто.",
+            )
+        await _fill_first(
+            page,
+            checkout_sel.PICKUP_SEARCH_SELECTORS,
+            point_label or point_id,
+            timeout_ms=2_000,
+        )
+        matched = await _click_exact_pickup_point(
+            page,
+            point_id=point_id,
+            label=point_label,
+            timeout_ms=3_000,
+        )
+        if not matched:
+            return ApplyPrefsResult(
+                False,
+                f"Точний Pickup point «{point_label or point_id}» не знайдено. "
+                "Найближчий пункт не вибираю. Pay не натиснуто.",
+            )
+        notes.append("pickup_point:exact")
 
     # 4) Payment card by last4
     if prefs.has_payment():

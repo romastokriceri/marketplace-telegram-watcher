@@ -1859,6 +1859,13 @@ class VintedParser(Parser):
             "feedback_count",
             "positive_feedback_count",
             "feedback_reputation",
+            "feedback_rating",
+            "feedback_score",
+            "rating",
+            "rating_value",
+            "average_rating",
+            "feedback",
+            "reputation",
             "created_at",
             "created_at_ts",
             "item_count",
@@ -1950,6 +1957,13 @@ class VintedParser(Parser):
         has_pub = item.published_at_ts is not None
         has_seller = bool(item.seller_meta)
         need_seller = _env_truthy("VINTED_HTML_ENRICH_NEED_SELLER", "0")
+        # Rating filtering needs seller metadata even when the publication
+        # timestamp was already available in the catalog ItemBox.
+        if (
+            not has_seller
+            and _env_truthy("VINTED_SELLER_RATING_FILTER_ENABLED", "1")
+        ):
+            need_seller = True
         if has_pub and (has_seller or not need_seller):
             return item
         try:
