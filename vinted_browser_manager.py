@@ -10,9 +10,11 @@ Telegram.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +36,41 @@ def _profile_root() -> Path:
 def profile_key(chat_id: int, domain: str) -> str:
     safe_domain = re.sub(r"[^a-z0-9_-]+", "_", (domain or "de").lower())
     return f"{int(chat_id)}_{safe_domain}"
+
+
+def _read_storage_state(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as state_file:
+            state = json.load(state_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Не вдалося прочитати Vinted session state: {exc}") from exc
+    if not isinstance(state, dict):
+        raise RuntimeError("Vinted session state має некоректний формат.")
+    return state
+
+
+def _local_storage_init_script(origins: list[dict]) -> str:
+    values: dict[str, dict[str, str]] = {}
+    for entry in origins:
+        if not isinstance(entry, dict):
+            continue
+        origin = entry.get("origin")
+        items = entry.get("localStorage") or []
+        if not isinstance(origin, str) or not isinstance(items, list):
+            continue
+        values[origin] = {
+            str(item["name"]): str(item.get("value", ""))
+            for item in items
+            if isinstance(item, dict) and item.get("name") is not None
+        }
+    serialized = json.dumps(values, ensure_ascii=True)
+    return (
+        "(() => { const state = "
+        + serialized
+        + "; const values = state[location.origin]; "
+        "if (!values) return; for (const [key, value] of Object.entries(values)) "
+        "localStorage.setItem(key, value); })();"
+    )
 
 
 def checkout_ttl_seconds() -> float:
@@ -105,14 +142,22 @@ class VintedBrowserManager:
             user_data_dir.mkdir(parents=True, exist_ok=True)
             playwright = await async_playwright().start()
             try:
+                storage_state = _read_storage_state(storage_state_path)
                 context = await playwright.chromium.launch_persistent_context(
                     user_data_dir=str(user_data_dir),
-                    storage_state=storage_state_path,
                     headless=_truthy("VINTED_BROWSER_HEADLESS", "1"),
                     proxy=proxy_config,
                     viewport={"width": 1440, "height": 1000},
                 )
+                cookies = storage_state.get("cookies") or []
+                if cookies:
+                    await context.add_cookies(cookies)
+                origins = storage_state.get("origins") or []
+                if origins:
+                    await context.add_init_script(_local_storage_init_script(origins))
             except Exception:
+                if "context" in locals():
+                    await context.close()
                 await playwright.stop()
                 raise
 
@@ -237,7 +282,7 @@ async def close_all() -> None:
 
 
 async def check_runtime() -> None:
-    """Fail fast with a useful message when Chromium is missing on the host."""
+    """Check the same persistent-context mode used by checkout on this host."""
     if not _truthy("VINTED_PERSISTENT_BROWSER", "1"):
         return
     try:
@@ -248,17 +293,24 @@ async def check_runtime() -> None:
         ) from exc
 
     playwright = await async_playwright().start()
-    browser = None
+    context = None
     try:
-        browser = await playwright.chromium.launch(
-            headless=_truthy("VINTED_BROWSER_HEADLESS", "1")
-        )
+        with tempfile.TemporaryDirectory(
+            prefix="vinted-playwright-check-"
+        ) as profile_dir:
+            context = await playwright.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
+                headless=_truthy("VINTED_BROWSER_HEADLESS", "1"),
+                viewport={"width": 800, "height": 600},
+            )
+            await context.close()
+            context = None
     except Exception as exc:
         raise RuntimeError(
-            "Chromium is not installed or cannot start. Run: "
+            "Playwright persistent Chromium cannot start. Install Chromium with: "
             "python -m playwright install chromium"
         ) from exc
     finally:
-        if browser is not None:
-            await browser.close()
+        if context is not None:
+            await context.close()
         await playwright.stop()

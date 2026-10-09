@@ -222,15 +222,13 @@ async def _run_vinted_prep(
         result_message = result.message
     fail = (
         f"❌ Не вдалось підготувати оплату #{intent.id}\n"
-        f"{html.escape(result_message)}\n\n"
-        "Мої акаунти → Підключити Vinted (сесія власниці / OWNER_CHAT_ID). "
-        "Потрібен живий Webshare residential-проксі; Mac-тунель не обов’язковий."
+        f"Причина: {html.escape(result_message)}\n\n"
+        "Checkout не відкрився, оплату не запускали."
     )
+    # A failed checkout must never look like a successful Buy action that
+    # simply opens the listing. Show the failure details without a listing CTA.
+    fail += "\n\nПридбання не підготовлено. Перехід на сторінку оголошення не виконано."
     markup = None
-    if intent.url:
-        markup = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Open item", url=intent.url)]]
-        )
     if status_message_id:
         try:
             await context.bot.edit_message_text(

@@ -92,6 +92,8 @@ def resolve_buyer_chat_id(
             ordered.append(cid)
 
     prefer = (domain or "").strip().lower() or None
+    if prefer and prefer not in DOMAIN_HOSTS:
+        return None, f"Невідомий регіон Vinted «{prefer}». Checkout зупинено."
     for cid in ordered:
         sessions = [
             s
@@ -106,7 +108,20 @@ def resolve_buyer_chat_id(
             continue
         return cid, "ok"
 
-    # Є сесії, але не той регіон — підкажемо в prepare_checkout
+    # Never select a different region's account for a region-specific listing.
+    if prefer:
+        available: set[str] = set()
+        for cid in ordered:
+            available.update(
+                s.domain
+                for s in sessions_db.list_sessions(
+                    cid, sessions_db.PLATFORM_VINTED, db_path
+                )
+                if s.status == sessions_db.STATUS_ACTIVE
+            )
+        have = ", ".join(sorted(available)) or "—"
+        return None, _DOMAIN_HINT.format(prefer=prefer, have=have)
+
     for cid in ordered:
         if sessions_db.has_active_session(
             cid, sessions_db.PLATFORM_VINTED, db_path
@@ -721,7 +736,28 @@ async def prepare_checkout(
         )
     click_pay = False
 
-    prefer = domain or _domain_from_item_url(item_url)
+    parsed_url = urlparse(item_url)
+    url_domain = _domain_from_item_url(item_url)
+    if parsed_url.scheme != "https" or not url_domain:
+        return PrepareCheckoutResult(
+            False,
+            "",
+            "",
+            "Невідоме або небезпечне посилання. Потрібен HTTPS URL оголошення з підтримуваного домену Vinted.",
+        )
+    requested_domain = (domain or "").strip().lower() or None
+    if requested_domain and requested_domain not in DOMAIN_HOSTS:
+        return PrepareCheckoutResult(
+            False, requested_domain, "", "Невідомий регіон Vinted. Checkout зупинено."
+        )
+    if requested_domain and requested_domain != url_domain:
+        return PrepareCheckoutResult(
+            False,
+            url_domain,
+            "",
+            f"Регіон не збігається: посилання веде на Vinted {url_domain}, а вибрано {requested_domain}. Checkout зупинено.",
+        )
+    prefer = url_domain
     sessions = [
         s
         for s in sessions_db.list_sessions(chat_id, sessions_db.PLATFORM_VINTED, db_path)
@@ -742,7 +778,12 @@ async def prepare_checkout(
                 _DOMAIN_HINT.format(prefer=prefer, have=have),
             )
     else:
-        target = sessions[0]
+        return PrepareCheckoutResult(
+            False,
+            prefer,
+            "",
+            "Не вдалося однозначно визначити регіон Vinted. Checkout зупинено.",
+        )
 
     storage_state = sessions_db.load_blob(
         chat_id,
