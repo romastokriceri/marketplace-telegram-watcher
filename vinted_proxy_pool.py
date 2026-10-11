@@ -603,6 +603,23 @@ class VintedProxyPool:
         self._maybe_reload_file()
         return self._pick_proxy()
 
+    def test_pool(self, timeout: float = 6.0) -> list[dict[str, object]]:
+        """Probe each configured proxy's HTTPS tunnel; this does not test Vinted acceptance."""
+        self._maybe_reload_file()
+        with self._lock:
+            urls = list(self._urls)
+        results: list[dict[str, object]] = []
+        for url in urls:
+            ok = probe_proxy(url, timeout=timeout)
+            with self._lock:
+                self._cache_set(url, ok)
+                if ok:
+                    self._bad_until.pop(url, None)
+                else:
+                    self._bad_until[url] = time.monotonic() + 120.0
+            results.append({"proxy": _redact(url), "https_ok": ok})
+        return results
+
     def status(self) -> dict:
         self._maybe_reload_file()
         now = time.monotonic()

@@ -1985,6 +1985,27 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
     import vinted_proxy_pool as vpp
 
     args = [a.lower() for a in (context.args or [])]
+    if args and args[0] in {"test", "check", "probe"}:
+        results = await asyncio.to_thread(vpp.get_pool().test_pool)
+        if not results:
+            await update.effective_message.reply_text(
+                "У пулі немає проксі для перевірки. Додай їх через /vinted_proxies upload."
+            )
+            return
+        lines = [
+            f"{'🟢 HTTPS доступний' if row['https_ok'] else '🔴 HTTPS недоступний'}: "
+            f"<code>{row['proxy']}</code>"
+            for row in results
+        ]
+        await update.effective_message.reply_text(
+            "🌐 <b>Перевірка проксі-пулу</b>\n"
+            + "\n".join(lines)
+            + "\n\nЦе перевірка HTTPS-тунелю, не гарантія, що Vinted пропустить checkout. "
+            "Якщо HTTPS доступний, але checkout повертає Datadome, це окрема відмова Vinted.",
+            parse_mode="HTML",
+        )
+        return
+
     if args and args[0] in {"refresh", "download", "url"}:
         try:
             n = await asyncio.to_thread(vpp.download_proxy_list)
@@ -2057,12 +2078,13 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
     await update.effective_message.reply_text(
         "🌐 <b>Vinted proxy pool</b>\n"
         f"Mac ({role}): {pref_s}\n"
-        f"Pool ready: {st['ready']}/{st['total']}\n"
+        f"Pool available (не в cooldown): {st['ready']}/{st['total']}\n"
         f"Current: <code>{st['current'] or '—'}</code>\n"
         f"File: <code>{st['path']}</code> (age {age_s})\n"
         f"URL in .env: {'yes' if st.get('url_configured') else 'no'}\n"
         f"Manual list: {manual_s}\n\n"
         "Авто URL вимкнено в manual mode (після clear/upload).\n"
+        "<code>/vinted_proxies test</code> — перевірити HTTPS-доступність кожного IP\n"
         "<code>/vinted_proxies refresh</code> — знову з URL (знімає manual)\n"
         "<code>/vinted_proxies clear</code> — стерти + manual\n"
         "<code>/vinted_proxies upload</code> — 2 нові IP\n"
