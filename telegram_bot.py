@@ -2012,7 +2012,7 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
             st = vpp.get_pool().status()
             await update.effective_message.reply_text(
                 f"✅ Завантажено з VINTED_PROXY_LIST_URL: {n} проксі.\n"
-                f"Ready {st['ready']}/{st['total']}\n"
+                f"Available (not cooling) {st['ready']}/{st['total']}\n"
                 f"Файл: <code>{st['path']}</code>",
                 parse_mode="HTML",
             )
@@ -2026,12 +2026,12 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         await update.effective_message.reply_text(
             "🗑 Старий пул стерто + <b>manual mode</b> "
             "(URL більше не перезапише список при рестарті).\n"
-            f"Pool: {st['ready']}/{st['total']}\n\n"
+            f"Pool available (not cooling): {st['ready']}/{st['total']}\n\n"
             "Обов’язково зараз:\n"
             "1) <code>/vinted_proxies upload</code>\n"
             "2) надішли .txt з <b>2 новими</b> рядками "
             "<code>IP:PORT:USER:PASS</code>\n"
-            "3) <code>/vinted_proxies</code> → ready має бути 1–2\n"
+            "3) <code>/vinted_proxies test</code> → перевір HTTPS для обох IP\n"
             "4) нове Connect\n\n"
             "Якщо знову з’являться 10 старих — в .env закоментуй "
             "<code>VINTED_PROXY_LIST_URL</code> або постав "
@@ -2067,13 +2067,12 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
     warn = ""
     if st["ready"] == 0:
         warn = (
-            "\n\n⚠️ <b>ready=0 — Connect не працюватиме</b>\n"
-            "Пул мертвий"
-            + (" і Mac 🔴" if st.get("preferred") and not st.get("preferred_alive") else "")
-            + ".\n"
-            "<code>/vinted_proxies clear</code> → "
-            "<code>/vinted_proxies upload</code> → .txt з 2 новими IP.\n"
-            "Mac у .env можна лишити — без тунелю він не використовується."
+            "\n\n⚠️ <b>0 проксі поза cooldown</b>\n"
+            "Це ще не доводить, що IP мертві. Запусти "
+            "<code>/vinted_proxies test</code>, щоб перевірити HTTPS-доступність.\n"
+            "Якщо тест покаже недоступність обох — перевір статус/облікові дані у провайдера "
+            "та завантаж актуальні проксі. Успішний HTTPS-тест не гарантує, що Vinted "
+            "дозволить checkout."
         )
     await update.effective_message.reply_text(
         "🌐 <b>Vinted proxy pool</b>\n"

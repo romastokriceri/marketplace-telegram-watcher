@@ -136,6 +136,7 @@ async def _run_vinted_prep(
     intent: purchase_intents.PurchaseIntent,
     status_chat_id: int,
     status_message_id: int | None = None,
+    status_thread_id: int | None = None,
 ) -> None:
     config: Config = context.application.bot_data["config"]
     if not config.accounts_encryption_key:
@@ -150,7 +151,11 @@ async def _run_vinted_prep(
                 return
             except Exception:
                 pass
-        await context.bot.send_message(chat_id=status_chat_id, text=text)
+        await context.bot.send_message(
+            chat_id=status_chat_id,
+            text=text,
+            message_thread_id=status_thread_id,
+        )
         return
 
     result = await vinted_actor.prepare_checkout(
@@ -209,6 +214,7 @@ async def _run_vinted_prep(
             parse_mode="HTML",
             reply_markup=markup,
             disable_web_page_preview=True,
+            message_thread_id=status_thread_id,
         )
         return
 
@@ -248,6 +254,7 @@ async def _run_vinted_prep(
         parse_mode="HTML",
         reply_markup=markup,
         disable_web_page_preview=True,
+        message_thread_id=status_thread_id,
     )
 
 
@@ -336,12 +343,14 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             intent_id, requester, config.purchase_intents_db_path
         )
         await query.answer("Готую checkout…")
-        status_chat = requester
-        status_msg_id: int | None = None
+        # Purchase status stays where the listing was posted. This avoids a
+        # hidden DM-only checkout flow and preserves the source forum topic.
+        status_chat = query.message.chat_id if query.message else requester
+        status_thread_id = getattr(query.message, "message_thread_id", None)
         prefs_block = _prefs_status_block(config, buyer_chat, intent)
         try:
             status = await context.bot.send_message(
-                chat_id=requester,
+                chat_id=status_chat,
                 text=(
                     f"⏳ Готую оплату на Vinted…\n"
                     f"{intent.title or intent.item_id}\n"
@@ -351,28 +360,20 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     "checkout відкритим до другого підтвердження."
                     f"{prefs_block}"
                 ),
+                message_thread_id=status_thread_id,
             )
-            status_msg_id = status.message_id
         except Exception:
-            logger.exception("Could not DM checkout status to %s", requester)
-            status_chat = query.message.chat_id if query.message else requester
-            try:
-                await query.edit_message_reply_markup(reply_markup=None)
-            except Exception:
-                pass
-            status = await context.bot.send_message(
-                chat_id=status_chat,
-                text=f"⏳ Готую оплату на Vinted…{prefs_block}",
-                message_thread_id=getattr(query.message, "message_thread_id", None),
-            )
-            status_msg_id = status.message_id
+            logger.exception("Could not post Vinted checkout status to %s", status_chat)
+            await query.answer("Не вдалося надіслати статус checkout", show_alert=True)
+            return
 
         await _run_vinted_prep(
             context,
             chat_id=buyer_chat,
             intent=intent,
             status_chat_id=status_chat,
-            status_message_id=status_msg_id,
+            status_message_id=status.message_id,
+            status_thread_id=status_thread_id,
         )
         return
 
@@ -399,16 +400,20 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 )
                 await query.answer("Готую checkout…")
                 prefs_block = _prefs_status_block(config, buyer_chat, intent)
+                status_chat = query.message.chat_id if query.message else requester
+                status_thread_id = getattr(query.message, "message_thread_id", None)
                 status = await context.bot.send_message(
-                    chat_id=requester,
+                    chat_id=status_chat,
                     text=f"⏳ Готую оплату на Vinted…{prefs_block}",
+                    message_thread_id=status_thread_id,
                 )
                 await _run_vinted_prep(
                     context,
                     chat_id=buyer_chat,
                     intent=intent,
-                    status_chat_id=requester,
+                    status_chat_id=status_chat,
                     status_message_id=status.message_id,
+                    status_thread_id=status_thread_id,
                 )
                 return
 
@@ -465,6 +470,7 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     intent=intent,
                     status_chat_id=query.message.chat_id if query.message else requester,
                     status_message_id=query.message.message_id if query.message else None,
+                    status_thread_id=getattr(query.message, "message_thread_id", None),
                 )
                 return
         purchase_intents.mark_confirmed(intent_id, config.purchase_intents_db_path)

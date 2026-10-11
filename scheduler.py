@@ -205,6 +205,7 @@ class Scheduler:
             if (
                 night_mode.is_enabled()
                 and watch.platform in NIGHT_PAUSE_PLATFORMS
+                and not (watch.platform == "ebay" and self.config.ebay_run_at_night)
                 and self._is_night(now)
             ):
                 sleep_s = self._seconds_until_day_start(now)
@@ -265,7 +266,10 @@ class Scheduler:
             active_ebay = max(
                 sum(1 for p in self._watch_platform.values() if p == "ebay"), 1
             )
-            day_seconds = self._day_duration_hours() * 3600
+            # Running eBay overnight must spend the same daily Browse budget
+            # over 24h, not consume a daytime-sized budget twice as fast.
+            active_hours = 24.0 if self.config.ebay_run_at_night else self._day_duration_hours()
+            day_seconds = active_hours * 3600
             interval = active_ebay * day_seconds / self.config.ebay_daily_budget
             return max(interval, 15.0)
 

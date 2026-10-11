@@ -53,6 +53,15 @@ def _info(msg: str) -> None:
     print(f"  --   {msg}")
 
 
+def _redact_proxy_url(value: str) -> str:
+    parsed = urlparse(value)
+    if not parsed.hostname:
+        return "(invalid)"
+    scheme = parsed.scheme or "http"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{scheme}://***@{parsed.hostname}{port}"
+
+
 def check_env() -> dict:
     print("\n=== .env / config ===")
     keys = [
@@ -60,6 +69,8 @@ def check_env() -> dict:
         "OAUTH_CALLBACK_BASE_URL",
         "OAUTH_STATE_SECRET",
         "VINTED_HTTP_PROXY",
+        "VINTED_CONNECT_PROXY",
+        "VINTED_CONNECT_USE_PROXY",
         "EBAY_CLIENT_ID",
         "EBAY_CLIENT_SECRET",
         "EBAY_ENVIRONMENT",
@@ -69,7 +80,9 @@ def check_env() -> dict:
     for k in keys:
         v = (os.getenv(k) or "").strip()
         out[k] = v
-        if k.endswith("SECRET") or k.endswith("TOKEN") or "CLIENT" in k:
+        if k in {"VINTED_HTTP_PROXY", "VINTED_CONNECT_PROXY"}:
+            shown = _redact_proxy_url(v) if v else "(empty)"
+        elif k.endswith("SECRET") or k.endswith("TOKEN") or "CLIENT" in k:
             shown = ("***" + v[-4:]) if len(v) > 4 else ("(empty)" if not v else "***")
         else:
             shown = v or "(empty)"
@@ -79,8 +92,8 @@ def check_env() -> dict:
             "TELEGRAM_BOT_TOKEN",
         }:
             _fail(f"{k}={shown}")
-        elif not v and k == "VINTED_HTTP_PROXY":
-            _ok(f"{k} порожній — використовується VINTED_PROXY_LIST_URL/pool")
+        elif not v and k in {"VINTED_HTTP_PROXY", "VINTED_CONNECT_PROXY"}:
+            _ok(f"{k} порожній — використовується Vinted proxy pool")
         else:
             _ok(f"{k}={shown}")
     return out

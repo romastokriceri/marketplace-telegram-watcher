@@ -48,6 +48,7 @@ class Config:
     checkout_prefs_db_path: str  # адреса / доставка / last4 для autofill
     ebay_daily_budget: int
     ebay_poll_seconds: int
+    ebay_run_at_night: bool
     vinted_poll_seconds: int
     kleinanzeigen_poll_seconds: int
     poll_jitter_seconds: int
@@ -132,6 +133,7 @@ def load_config() -> Config:
         ),
         ebay_daily_budget=int(os.getenv("EBAY_DAILY_BUDGET", "4800")),
         ebay_poll_seconds=int(os.getenv("EBAY_POLL_SECONDS", "300")),
+        ebay_run_at_night=_bool_env(os.getenv("EBAY_RUN_AT_NIGHT", "0")),
         vinted_poll_seconds=int(os.getenv("VINTED_POLL_SECONDS", "5")),
         kleinanzeigen_poll_seconds=int(os.getenv("KLEINANZEIGEN_POLL_SECONDS", "60")),
         poll_jitter_seconds=int(os.getenv("POLL_JITTER_SECONDS", "2")),

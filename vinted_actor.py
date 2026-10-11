@@ -47,11 +47,11 @@ _RELOGIN_HINT = (
     "(нове Connect через живий residential-проксі з пулу)."
 )
 _CAPTCHA_HINT = (
-    "Datadome під час checkout. Потрібен живий residential-проксі з Webshare-пулу; "
-    "Mac-тунель більше не є обов’язковим. Після зміни IP повторіть Connect і «Придбати»."
+    "Vinted показав антибот-перевірку до checkout. Оплату не запускали. "
+    "Повторні автоматичні спроби зупинено, щоб не ризикувати сесією покупця."
 )
 _NO_PROXY_HINT = (
-    "Немає живого residential-проксі з Webshare-пулу — checkout з DC IP майже "
+    "Немає живого residential-проксі з налаштованого пулу — checkout з DC IP майже "
     "завжди падає на Datadome. Додайте/оновіть пул і повторіть «Придбати»."
 )
 _DOMAIN_HINT = (
@@ -207,6 +207,92 @@ def _cooldown_proxy(proxy_url: str | None, *, seconds: float = 600.0) -> None:
         logger.debug("Could not cooldown Vinted proxy", exc_info=True)
 
 
+def _checkout_url_for_diagnostics(raw_url: str) -> str:
+    """Keep the useful host/path but never put query data in local diagnostics."""
+    parsed = urlparse(raw_url)
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"[:500]
+
+
+def _proxy_label(proxy_url: str | None) -> str:
+    if not proxy_url:
+        return "none"
+    parsed = urlparse(proxy_url)
+    host = parsed.hostname or "unknown"
+    return f"{host}:{parsed.port or 0}"
+
+
+async def _diagnose_checkout_entry(page, response) -> tuple[str | None, dict[str, object]]:
+    """Classify the first item-page navigation without persisting session data."""
+    status = getattr(response, "status", None)
+    html = ""
+    try:
+        html = await page.content()
+    except Exception:
+        pass
+
+    headers = getattr(response, "headers", {}) or {}
+    safe_headers = {
+        key: headers[key]
+        for key in ("server", "content-type", "cf-ray", "x-datadome", "x-request-id")
+        if key in headers
+    }
+    from vinted_antibot import html_looks_like_hard_challenge
+
+    hard_challenge = html_looks_like_hard_challenge(html)
+    details: dict[str, object] = {
+        "status": status,
+        "url": _checkout_url_for_diagnostics(page.url),
+        "html_length": len(html),
+        "hard_challenge": hard_challenge,
+        "headers": safe_headers,
+    }
+    if hard_challenge:
+        return "captcha", details
+    if status == 401:
+        return "session_invalid", details
+    if status == 403:
+        return "access_denied", details
+    return None, details
+
+
+async def _dump_checkout_entry_failure(
+    *,
+    page,
+    response,
+    domain: str,
+    proxy_url: str | None,
+    kind: str,
+    details: dict[str, object],
+) -> None:
+    """Write privacy-conscious checkout diagnostics; cookies and HTML are excluded."""
+    try:
+        from debug_dump import dump_dir, dump_event
+
+        payload = {
+            "domain": domain,
+            "proxy": _proxy_label(proxy_url),
+            "classification": kind,
+            **details,
+        }
+        event_path = dump_event("vinted_checkout_entry_failure", payload)
+        screenshot_path = ""
+        if _env_truthy("VINTED_CHECKOUT_DEBUG_SCREENSHOT", "0"):
+            screenshot = dump_dir() / f"vinted_checkout_{kind}_{uuid.uuid4().hex[:10]}.png"
+            await page.screenshot(path=str(screenshot), full_page=False)
+            screenshot_path = str(screenshot)
+        logger.warning(
+            "Vinted checkout entry %s domain=%s status=%s proxy=%s diag=%s screenshot=%s",
+            kind,
+            domain,
+            details.get("status"),
+            _proxy_label(proxy_url),
+            event_path,
+            screenshot_path or "disabled",
+        )
+    except Exception:
+        logger.debug("Could not persist Vinted checkout entry diagnostics", exc_info=True)
+
+
 async def _page_looks_like_captcha(page) -> bool:
     """Hard challenge only — normal Vinted SSR embeds Datadome JS keys."""
     try:
@@ -280,13 +366,8 @@ async def check_session(
                 page = await context.new_page()
                 await page.goto(f"https://www.{host}/", wait_until="domcontentloaded")
                 if await _page_looks_like_captcha(page):
-                    if proxy_url:
-                        try:
-                            from vinted_proxy_pool import get_pool
-
-                            get_pool().mark_bad(proxy_url, seconds=600.0)
-                        except Exception:
-                            pass
+                    # A challenge is not proof that a network-healthy proxy
+                    # is dead, so session checks must not poison the pool.
                     return SessionCheckResult(False, target.domain, _CAPTCHA_HINT)
                 await page.wait_for_selector(
                     LOGGED_IN_SELECTOR, timeout=CHECK_TIMEOUT_MS
@@ -456,11 +537,35 @@ async def _prepare_checkout_persistent(
         response = await page.goto(
             item_url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS
         )
-        response_status = getattr(response, "status", None)
-        if response_status in {401, 403} or await _page_looks_like_captcha(page):
+        entry_kind, entry_details = await _diagnose_checkout_entry(page, response)
+        if entry_kind:
             failed_url = page.url
-            _cooldown_proxy(proxy_url)
+            await _dump_checkout_entry_failure(
+                page=page,
+                response=response,
+                domain=domain,
+                proxy_url=proxy_url,
+                kind=entry_kind,
+                details=entry_details,
+            )
             await manager.discard_profile(browser_key)
+            if entry_kind == "session_invalid":
+                sessions_db.set_session_status(
+                    chat_id,
+                    sessions_db.PLATFORM_VINTED,
+                    domain,
+                    sessions_db.STATUS_INVALID,
+                    db_path=db_path,
+                )
+                return PrepareCheckoutResult(False, domain, failed_url, _RELOGIN_HINT)
+            if entry_kind == "captcha":
+                # A hard challenge is not proof that this proxy is dead. Do
+                # not burn the rest of the pool with automatic retries.
+                return PrepareCheckoutResult(False, domain, failed_url, _CAPTCHA_HINT)
+
+            # A bare 403 may be an IP/edge refusal. Quarantine this proxy for
+            # longer, then make at most one existing retry through the pool.
+            _cooldown_proxy(proxy_url, seconds=1800)
             if proxy_attempt < 1:
                 return await _prepare_checkout_persistent(
                     chat_id=chat_id,
@@ -473,7 +578,13 @@ async def _prepare_checkout_persistent(
                     checkout_id=checkout_id,
                     proxy_attempt=proxy_attempt + 1,
                 )
-            return PrepareCheckoutResult(False, domain, failed_url, _CAPTCHA_HINT)
+            return PrepareCheckoutResult(
+                False,
+                domain,
+                failed_url,
+                "Vinted відхилив доступ до checkout через поточний IP. "
+                "Оплату не запускали; повторні автоматичні спроби зупинено.",
+            )
 
         try:
             from vinted_session_capture import _dismiss_gate_modals
