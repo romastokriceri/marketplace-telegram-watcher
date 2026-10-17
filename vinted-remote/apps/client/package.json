@@ -1,0 +1,19 @@
+{
+  "name": "@vinted-remote/client",
+  "private": true,
+  "type": "module",
+  "main": "src/main.ts",
+  "scripts": {
+    "dev": "electron --import tsx src/main.ts",
+    "check:browser": "tsx scripts/check-browser.ts"
+  },
+  "dependencies": {
+    "electron": "^38.5.0",
+    "playwright-core": "^1.56.1",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.20.6"
+  }
+}
