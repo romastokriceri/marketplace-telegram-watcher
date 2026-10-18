@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+import pytest
+
+from purchase_handlers import _pay_keyboard
+from vinted_actor import _prepare_checkout_on_mac, local_checkout_mode_enabled
+
+
+def test_local_checkout_mode_is_explicit(monkeypatch):
+    monkeypatch.delenv("CHECKOUT_MODE", raising=False)
+    assert local_checkout_mode_enabled() is False
+
+    monkeypatch.setenv("CHECKOUT_MODE", "local_playwright")
+    assert local_checkout_mode_enabled() is True
+
+
+def test_mac_checkout_keyboard_has_no_pay_or_listing_url():
+    markup = _pay_keyboard(
+        "",
+        "https://www.vinted.de/items/123-example",
+        intent_id=123,
+        persistent_browser=True,
+        local_browser=True,
+    )
+    buttons = [button for row in markup.inline_keyboard for button in row]
+
+    assert all(button.callback_data != "buy:pay:123" for button in buttons)
+    assert all(button.url is None for button in buttons)
+    assert buttons[0].callback_data == "buy:no:123"
+
+
+@pytest.mark.asyncio
+async def test_mac_agent_prepare_returns_only_a_parked_local_checkout(monkeypatch):
+    import respx
+
+    monkeypatch.setenv("MAC_CHECKOUT_URL", "http://127.0.0.1:43128")
+    monkeypatch.setenv("MAC_AGENT_SECRET", "test-secret")
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.post("http://127.0.0.1:43128/v1/prepare").respond(
+            200,
+            json={
+                "ok": True,
+                "code": "checkout_ready",
+                "message": "Ready in local Chrome.",
+                "checkout_id": "intent-123",
+                "domain": "de",
+            },
+        )
+        result = await _prepare_checkout_on_mac(
+            item_url="https://www.vinted.de/items/123-example",
+            domain="de",
+            checkout_id="intent-123",
+        )
+
+    assert route.called
+    request = route.calls[0].request
+    assert request.headers["X-Mac-Agent-Secret"] == "test-secret"
+    assert result.ok is True
+    assert result.local_browser is True
+    assert result.checkout_url == ""
+    assert result.checkout_id == "intent-123"
+
+
+@pytest.mark.asyncio
+async def test_mac_agent_prepare_fails_closed_on_unauthorized(monkeypatch):
+    import respx
+
+    monkeypatch.setenv("MAC_CHECKOUT_URL", "http://127.0.0.1:43128")
+    monkeypatch.setenv("MAC_AGENT_SECRET", "wrong-secret")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://127.0.0.1:43128/v1/prepare").respond(401)
+        result = await _prepare_checkout_on_mac(
+            item_url="https://www.vinted.de/items/123-example",
+            domain="de",
+            checkout_id="intent-123",
+        )
+
+    assert result.ok is False
+    assert "секрет" in result.message

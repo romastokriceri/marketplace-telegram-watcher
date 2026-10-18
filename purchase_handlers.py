@@ -44,26 +44,34 @@ def _pay_keyboard(
     *,
     intent_id: int,
     persistent_browser: bool,
+    local_browser: bool = False,
 ) -> InlineKeyboardMarkup:
-    open_url = checkout_url if checkout_url and checkout_url != item_url else item_url
+    # A Vinted checkout can stay in an item-page modal inside the persistent
+    # browser. Its URL is then still the listing URL, so exposing any URL
+    # button would misleadingly send the buyer back to the item rather than
+    # the prepared checkout.
+    open_url = None if persistent_browser else (
+        checkout_url if checkout_url and checkout_url != item_url else None
+    )
     rows = []
     if open_url:
         rows.append(
             [
                 InlineKeyboardButton(
-                    "🌐 Відкрити checkout" if not persistent_browser else "🌐 Відкрити Vinted",
+                    "🌐 Відкрити checkout",
                     url=open_url,
                 )
             ]
         )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                "✅ Підтвердити оплату",
-                callback_data=f"buy:pay:{intent_id}",
-            )
-        ]
-    )
+    if not local_browser:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "✅ Підтвердити оплату",
+                    callback_data=f"buy:pay:{intent_id}",
+                )
+            ]
+        )
     rows.append(
         [
             InlineKeyboardButton(
@@ -173,7 +181,7 @@ async def _run_vinted_prep(
     # in the Telegram layer in case an actor/provider returns a false-positive
     # result after rendering checkout in an item-page modal.
     checkout_ready = False
-    if result.ok and result.checkout_url:
+    if result.ok and (result.checkout_url or result.local_browser):
         from vinted_actor import _is_checkout_url
 
         checkout_ready = _is_checkout_url(result.checkout_url, intent.url) or (
@@ -186,14 +194,20 @@ async def _run_vinted_prep(
             f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}\n"
             f"{intent.price:g} {html.escape(intent.currency)}\n\n"
             f"{html.escape(result.message)}\n\n"
-            "Checkout залишено у постійному браузері. Перевірте суму й доставку, "
-            "потім підтвердьте оплату кнопкою нижче."
+            + (
+                "Checkout відкритий у Chrome на Mac. Перевірте суму, доставку й "
+                "картку там; Pay і 3DS виконує людина безпосередньо у браузері."
+                if result.local_browser
+                else "Checkout залишено у постійному браузері. Перевірте суму й доставку, "
+                "потім підтвердьте оплату кнопкою нижче."
+            )
         )
         markup = _pay_keyboard(
             result.checkout_url,
             intent.url,
             intent_id=intent.id,
             persistent_browser=result.persistent_browser,
+            local_browser=result.local_browser,
         )
         if status_message_id:
             try:

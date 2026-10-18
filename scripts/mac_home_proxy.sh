@@ -60,6 +60,10 @@ esac
 REMOTE="${REMOTE:-}"
 LOCAL_PORT="${LOCAL_PORT:-8080}"
 REMOTE_PORT="${REMOTE_PORT:-18080}"
+# Optional second reverse tunnel for checkout/mac_agent.py. Empty values keep
+# the existing proxy-only setup unchanged.
+AGENT_LOCAL_PORT="${AGENT_LOCAL_PORT:-}"
+AGENT_REMOTE_PORT="${AGENT_REMOTE_PORT:-}"
 RETRY_SECONDS="${RETRY_SECONDS:-15}"
 SSH_PASSWORD="${SSH_PASSWORD:-}"
 # 1 = caffeinate -i (не засинати від idle, поки скрипт живий)
@@ -87,6 +91,7 @@ usage() {
   echo "  REMOTE=user@host"
   echo "  SSH_PASSWORD=...   # optional; better use ssh key"
   echo "  LOCAL_PORT=8080 REMOTE_PORT=18080 RETRY_SECONDS=15"
+  echo "  Optional agent: AGENT_LOCAL_PORT=43128 AGENT_REMOTE_PORT=43128"
   echo "  CAFFEINATE=1"
 }
 
@@ -116,6 +121,9 @@ status_bridge() {
   ssh_pids="$(_pids_matching "ssh .* -R 127.0.0.1:${REMOTE_PORT}:")"
   echo "LaunchAgent: ${la} (${PLIST_LABEL})"
   echo "LOCAL_PORT=${LOCAL_PORT}  REMOTE_PORT=${REMOTE_PORT}  REMOTE=${REMOTE:-?}"
+  if [[ -n "$AGENT_LOCAL_PORT" || -n "$AGENT_REMOTE_PORT" ]]; then
+    echo "AGENT_LOCAL_PORT=${AGENT_LOCAL_PORT:-?}  AGENT_REMOTE_PORT=${AGENT_REMOTE_PORT:-?}"
+  fi
   if [[ -n "$gost_pids" ]]; then
     echo "gost: running (pid ${gost_pids})"
   else
@@ -130,7 +138,7 @@ status_bridge() {
     echo "Overall: UP — server should see VINTED_HTTP_PROXY=http://127.0.0.1:${REMOTE_PORT}"
     return 0
   fi
-  echo "Overall: DOWN — bot will use Webshare pool if configured"
+  echo "Overall: DOWN — bot will use the manually uploaded Vinted proxy pool"
   return 1
 }
 
@@ -167,7 +175,7 @@ stop_bridge() {
   done
 
   rm -f "$PID_FILE"
-  echo "Stopped. Bot can keep running on Webshare pool."
+  echo "Stopped. Bot can keep running on the manually uploaded Vinted proxy pool."
   status_bridge || true
 }
 
@@ -347,8 +355,22 @@ ensure_gost() {
 }
 
 run_bridge_loop() {
+  if [[ -n "$AGENT_LOCAL_PORT" || -n "$AGENT_REMOTE_PORT" ]]; then
+    if [[ -z "$AGENT_LOCAL_PORT" || -z "$AGENT_REMOTE_PORT" ]]; then
+      echo "Set both AGENT_LOCAL_PORT and AGENT_REMOTE_PORT, or leave both empty."
+      exit 1
+    fi
+  fi
+
+  local tunnel_args=( -R "127.0.0.1:${REMOTE_PORT}:127.0.0.1:${LOCAL_PORT}" )
+  if [[ -n "$AGENT_LOCAL_PORT" ]]; then
+    tunnel_args+=( -R "127.0.0.1:${AGENT_REMOTE_PORT}:127.0.0.1:${AGENT_LOCAL_PORT}" )
+  fi
   echo "SSH reverse tunnel → ${REMOTE}  remote:127.0.0.1:${REMOTE_PORT} → local:${LOCAL_PORT}"
   echo "Server .env: VINTED_HTTP_PROXY=http://127.0.0.1:${REMOTE_PORT}"
+  if [[ -n "$AGENT_LOCAL_PORT" ]]; then
+    echo "Mac checkout agent → remote:127.0.0.1:${AGENT_REMOTE_PORT} → local:${AGENT_LOCAL_PORT}"
+  fi
   echo "Reconnect every ${RETRY_SECONDS}s on drop. Ctrl+C to stop — or: $0 stop"
   echo
 
@@ -356,9 +378,7 @@ run_bridge_loop() {
     ensure_gost
     echo "$(date '+%F %T') Connecting SSH…"
     set +e
-    ssh_with_auth "${SSH_OPTS[@]}" \
-      -R "127.0.0.1:${REMOTE_PORT}:127.0.0.1:${LOCAL_PORT}" \
-      "$REMOTE"
+    ssh_with_auth "${SSH_OPTS[@]}" "${tunnel_args[@]}" "$REMOTE"
     ec=$?
     set +e
     echo "$(date '+%F %T') SSH exited (code ${ec}). Retry in ${RETRY_SECONDS}s…"

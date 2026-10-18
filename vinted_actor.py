@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
+import httpx
 import sessions_db
 import vinted_checkout_selectors as checkout_sel
 
@@ -147,6 +148,7 @@ class PrepareCheckoutResult:
     paid: bool = False
     persistent_browser: bool = False
     checkout_id: str = ""
+    local_browser: bool = False
 
 
 @dataclass(frozen=True)
@@ -485,6 +487,100 @@ def _is_checkout_url(url: str, item_url: str) -> bool:
     return bool(current.query and current.path != original.path)
 
 
+def local_checkout_mode_enabled() -> bool:
+    """True only for the explicit buyer-Mac checkout mode."""
+    return os.getenv("CHECKOUT_MODE", "").strip().lower() == "local_playwright"
+
+
+def _mac_agent_settings() -> tuple[str | None, str | None]:
+    url = os.getenv("MAC_CHECKOUT_URL", "").strip().rstrip("/")
+    secret = os.getenv("MAC_AGENT_SECRET", "").strip()
+    if not url.startswith("http://127.0.0.1:"):
+        return None, None
+    return url, secret or None
+
+
+async def _prepare_checkout_on_mac(
+    *, item_url: str, domain: str, checkout_id: str
+) -> PrepareCheckoutResult:
+    """Ask the localhost-only Mac agent to stop at Pay in visible Chrome.
+
+    The server does not send credentials, storage state, preferences or card
+    data. The Mac owns its Vinted browser profile and payment confirmation.
+    """
+    agent_url, secret = _mac_agent_settings()
+    if not agent_url or not secret:
+        return PrepareCheckoutResult(
+            False,
+            domain,
+            "",
+            "Локальний Mac checkout не налаштований: потрібні "
+            "MAC_CHECKOUT_URL=http://127.0.0.1:PORT і MAC_AGENT_SECRET. "
+            "Оплату не запускали.",
+        )
+    try:
+        timeout = httpx.Timeout(35.0, connect=5.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                f"{agent_url}/v1/prepare",
+                headers={"X-Mac-Agent-Secret": secret},
+                json={"request_id": checkout_id, "item_url": item_url},
+            )
+        if response.status_code == 401:
+            return PrepareCheckoutResult(
+                False, domain, "", "Mac-agent відхилив секрет. Оплату не запускали."
+            )
+        if response.status_code != 200:
+            return PrepareCheckoutResult(
+                False,
+                domain,
+                "",
+                f"Mac-agent недоступний (HTTP {response.status_code}). Оплату не запускали.",
+            )
+        payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Mac checkout agent unavailable domain=%s: %s", domain, type(exc).__name__)
+        return PrepareCheckoutResult(
+            False,
+            domain,
+            "",
+            "Не вдалося зв’язатися з Mac-agent. Перевірте Mac, agent і SSH-тунель; оплату не запускали.",
+        )
+
+    if not isinstance(payload, dict):
+        return PrepareCheckoutResult(False, domain, "", "Mac-agent повернув некоректну відповідь.")
+    result_domain = str(payload.get("domain") or domain)
+    message = str(payload.get("message") or "Mac-agent не повернув деталі.")
+    if not payload.get("ok"):
+        return PrepareCheckoutResult(False, result_domain, "", message)
+    agent_checkout_id = str(payload.get("checkout_id") or "")
+    if not agent_checkout_id:
+        return PrepareCheckoutResult(False, result_domain, "", "Mac-agent не повернув ID checkout.")
+    return PrepareCheckoutResult(
+        True,
+        result_domain,
+        "",
+        message,
+        persistent_browser=True,
+        checkout_id=agent_checkout_id,
+        local_browser=True,
+    )
+
+
+async def _cancel_mac_checkout(checkout_id: str) -> None:
+    agent_url, secret = _mac_agent_settings()
+    if not agent_url or not secret or not checkout_id:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
+            await client.post(
+                f"{agent_url}/v1/cancel/{checkout_id}",
+                headers={"X-Mac-Agent-Secret": secret},
+            )
+    except httpx.HTTPError:
+        logger.warning("Could not cancel Mac checkout", exc_info=True)
+
+
 async def _prepare_checkout_persistent(
     *,
     chat_id: int,
@@ -776,6 +872,12 @@ async def confirm_checkout_payment(
     item_url: str,
 ) -> ConfirmPaymentResult:
     """Click Pay in a parked checkout after a second Telegram confirmation."""
+    if local_checkout_mode_enabled():
+        return ConfirmPaymentResult(
+            False,
+            "Mac checkout зупинено перед Pay. Перевірте суму, доставку й картку "
+            "у Chrome на Mac та натисніть Pay/пройдіть 3DS там вручну.",
+        )
     from vinted_browser_manager import get_manager
 
     pending = get_manager().get_pending(checkout_id)
@@ -817,6 +919,9 @@ async def confirm_checkout_payment(
 
 
 async def cancel_checkout(checkout_id: str) -> None:
+    if local_checkout_mode_enabled():
+        await _cancel_mac_checkout(checkout_id)
+        return
     from vinted_browser_manager import get_manager
 
     await get_manager().cancel_pending(checkout_id)
@@ -894,6 +999,15 @@ async def prepare_checkout(
             prefer,
             "",
             "Не вдалося однозначно визначити регіон Vinted. Checkout зупинено.",
+        )
+
+    # The buyer-Mac flow deliberately owns login, cookies, delivery and the
+    # payment UI on the residential device. Do not export server session data.
+    if local_checkout_mode_enabled():
+        return await _prepare_checkout_on_mac(
+            item_url=item_url,
+            domain=target.domain,
+            checkout_id=str(checkout_id or f"mac-{uuid.uuid4().hex}"),
         )
 
     storage_state = sessions_db.load_blob(
