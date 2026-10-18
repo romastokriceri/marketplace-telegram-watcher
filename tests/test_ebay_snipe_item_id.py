@@ -29,7 +29,7 @@ def test_snipe_ask_regex_accepts_legacy_and_browse():
     assert SNIPE_ASK_RE.match("snipe:ask:v1|267790049515|0:us")  # not «Невідома»
 
 
-def test_auction_button_is_removed_from_telegram_ui():
+def test_auction_button_requires_gixen_mode(monkeypatch):
     item = Item(
         platform="ebay",
         item_id="v1|267790049515|0",
@@ -40,8 +40,35 @@ def test_auction_button_is_removed_from_telegram_ui():
         image_url="",
         listing_type="AUCTION",
     )
+    monkeypatch.delenv("GIXEN_MODE", raising=False)
     btn = build_action_button(item, enabled=True)
     assert btn is None
+    monkeypatch.setenv("GIXEN_MODE", "web")
+    btn = build_action_button(item, enabled=True)
+    assert btn is not None and btn.text == "🎯 Снайпити"
+    assert btn.callback_data.startswith("snipe:ask:")
+    assert build_action_button(item, enabled=False) is None
+
+
+def test_snipe_handlers_not_registered_without_feature_gate():
+    from types import SimpleNamespace
+    from snipe_handlers import register
+
+    class App:
+        def __init__(self, mode, enabled):
+            self.bot_data = {"config": SimpleNamespace(
+                gixen_mode=mode,
+                enable_buy_button=enabled,
+                snipes_db_path=":memory:",
+            )}
+            self.handlers = []
+
+        def add_handler(self, handler, **kwargs):
+            self.handlers.append(handler)
+
+    for app in (App("", True), App("web", False)):
+        register(app)
+        assert app.handlers == []
 
 
 def test_resolve_ebay_account_prefers_owner_over_group_id(tmp_path, monkeypatch):

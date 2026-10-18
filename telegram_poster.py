@@ -367,8 +367,13 @@ def build_action_button(
         return None
 
     if platform == "ebay":
-        # eBay bidding/auto-buy is intentionally not exposed in Telegram.
-        # The regular Open item button remains in build_keyboard().
+        is_auction = (item.listing_type or "FIXED_PRICE").upper() == "AUCTION"
+        mode = os.getenv("GIXEN_MODE", "").strip().lower()
+        if is_auction and mode in {"api", "web"}:
+            return InlineKeyboardButton(
+                text="🎯 Снайпити",
+                callback_data=f"snipe:ask:{item.item_id}:{_ebay_marketplace_from_item(item)}",
+            )
         return None
 
     if platform == "kleinanzeigen":

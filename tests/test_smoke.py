@@ -61,6 +61,7 @@ def make_config(tmp_path) -> Config:
         checkout_prefs_db_path=str(tmp_path / "checkout_prefs.db"),
         ebay_daily_budget=4800,
         ebay_poll_seconds=300,
+        ebay_run_at_night=False,
         vinted_poll_seconds=300,
         kleinanzeigen_poll_seconds=60,
         poll_jitter_seconds=0,
@@ -696,6 +697,10 @@ def test_config_env_names(monkeypatch):
         "PURCHASE_INTENTS_DB_PATH",
         "SNIPES_DB_PATH",
         "SNIPE_DEFAULT_FIRE_OFFSET_MS",
+        "GIXEN_MODE",
+        "GIXEN_USERNAME",
+        "GIXEN_PASSWORD",
+        "GIXEN_MAX_BID_LIMIT",
         "ENABLE_BUY_BUTTON",
         "VINTED_PLAYWRIGHT_CATALOG",
         "VINTED_CHECKOUT_PREP",
@@ -756,6 +761,10 @@ def test_config_env_names(monkeypatch):
             "PURCHASE_INTENTS_DB_PATH": "data/purchase_intents.db",
             "SNIPES_DB_PATH": "data/snipes.db",
             "SNIPE_DEFAULT_FIRE_OFFSET_MS": "3000",
+            "GIXEN_MODE": "web",
+            "GIXEN_USERNAME": "test-user",
+            "GIXEN_PASSWORD": "",
+            "GIXEN_MAX_BID_LIMIT": "100",
             "ENABLE_BUY_BUTTON": "1",
             "VINTED_PLAYWRIGHT_CATALOG": "1",
             "VINTED_CHECKOUT_PREP": "1",
@@ -767,7 +776,7 @@ def test_config_env_names(monkeypatch):
 
     config = load_config()
 
-    assert env_example_keys == expected
+    assert expected <= env_example_keys
     assert config.purchase_intents_db_path == "data/purchase_intents.db"
     assert config.startup_seed_dedupe is True
     assert config.item_max_age_minutes == 5

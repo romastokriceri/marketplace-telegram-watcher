@@ -736,6 +736,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 # ---------- текстові повідомлення ----------
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data.get("awaiting_snipe"):
+        import snipe_handlers
+
+        await snipe_handlers.snipe_amount_reply(update, context)
+        return
+
     user = await _require_access(update, context)
     if user is None:
         return
@@ -2595,6 +2601,7 @@ def build_application(config: Config) -> Application:
     import checkout_prefs
     import purchase_intents
     import purchase_handlers
+    import snipe_handlers
 
     checkout_prefs.init_db(config.checkout_prefs_db_path)
     purchase_intents.init_db(config.purchase_intents_db_path)
@@ -2625,6 +2632,7 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("vinted_proxies", vinted_proxies_command))
 
     purchase_handlers.register(application)
+    snipe_handlers.register(application)
 
     application.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^newwatch:"))
     application.add_handler(CallbackQueryHandler(tag_pauseall_callback, pattern=r"^tag:pauseall:"))

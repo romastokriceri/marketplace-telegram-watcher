@@ -1,10 +1,15 @@
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+import logging
 import os
 
 from dotenv import load_dotenv
 
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+DEFAULT_MAX_BID_LIMIT = Decimal("100")
 
 
 def _optional_int(raw: str) -> int | None:
@@ -97,9 +102,27 @@ class Config:
     startup_seed_dedupe: bool
     # Не постити лоти старші за N хвилин (за published_at_ts). 0 = вимкнено.
     item_max_age_minutes: int  # inline «Придбати зараз» / «Написати продавцю»
+    gixen_mode: str = ""
+    gixen_username: str = ""
+    gixen_password: str = ""
+    gixen_max_bid_limit: Decimal = Decimal("0")
 
 
 def load_config() -> Config:
+    raw_bid_limit = os.getenv("GIXEN_MAX_BID_LIMIT", "").strip()
+    if not raw_bid_limit:
+        gixen_max_bid_limit = DEFAULT_MAX_BID_LIMIT
+        logger.warning(
+            "GIXEN_MAX_BID_LIMIT is empty; using DEFAULT_MAX_BID_LIMIT=%s",
+            DEFAULT_MAX_BID_LIMIT,
+        )
+    else:
+        try:
+            gixen_max_bid_limit = Decimal(raw_bid_limit)
+        except InvalidOperation as exc:
+            raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal") from exc
+        if not gixen_max_bid_limit.is_finite() or gixen_max_bid_limit <= 0:
+            raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal")
     return Config(
         ebay_client_id=os.getenv("EBAY_CLIENT_ID", ""),
         ebay_client_secret=os.getenv("EBAY_CLIENT_SECRET", ""),
@@ -154,4 +177,8 @@ def load_config() -> Config:
         enable_buy_button=_bool_env(os.getenv("ENABLE_BUY_BUTTON", "1")),
         startup_seed_dedupe=_bool_env(os.getenv("STARTUP_SEED_DEDUPE", "1")),
         item_max_age_minutes=int(os.getenv("ITEM_MAX_AGE_MINUTES", "5")),
+        gixen_mode=os.getenv("GIXEN_MODE", "").strip().lower(),
+        gixen_username=os.getenv("GIXEN_USERNAME", ""),
+        gixen_password=os.getenv("GIXEN_PASSWORD", ""),
+        gixen_max_bid_limit=gixen_max_bid_limit,
     )

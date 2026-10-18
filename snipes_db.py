@@ -3,6 +3,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 
 DEFAULT_SNIPES_DB_PATH = "data/snipes.db"
 
@@ -28,6 +29,9 @@ class Snipe:
     result_text: str
     created_at: str
     marketplace: str = "de"
+    source: str = "legacy"
+    gixen_status: str = ""
+    error_code: str = ""
 
     def end_time_dt(self) -> datetime:
         return datetime.fromisoformat(self.item_end_time)
@@ -55,6 +59,9 @@ def init_db(db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
                 status TEXT NOT NULL DEFAULT 'pending',
                 result_text TEXT NOT NULL DEFAULT '',
                 marketplace TEXT NOT NULL DEFAULT 'de',
+                source TEXT NOT NULL DEFAULT 'legacy',
+                gixen_status TEXT NOT NULL DEFAULT '',
+                error_code TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -73,6 +80,15 @@ def init_db(db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
             )
         except sqlite3.OperationalError:
             pass
+        for name, definition in (
+            ("source", "TEXT NOT NULL DEFAULT 'legacy'"),
+            ("gixen_status", "TEXT NOT NULL DEFAULT ''"),
+            ("error_code", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            try:
+                conn.execute(f"ALTER TABLE snipes ADD COLUMN {name} {definition}")
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
 
 
@@ -138,7 +154,7 @@ def _get_due_snipes_sync(within_seconds: float, db_path: str) -> list[Snipe]:
         rows = conn.execute(
             """
             SELECT * FROM snipes
-            WHERE status = ? AND item_end_time <= ?
+            WHERE status = ? AND source = 'legacy' AND item_end_time <= ?
             ORDER BY item_end_time
             """,
             (STATUS_PENDING, cutoff),
@@ -152,7 +168,7 @@ def get_all_pending(db_path: str = DEFAULT_SNIPES_DB_PATH) -> list[Snipe]:
         rows = conn.execute(
             """
             SELECT * FROM snipes
-            WHERE status = ?
+            WHERE status = ? AND source = 'legacy'
             ORDER BY item_end_time
             """,
             (STATUS_PENDING,),
@@ -201,7 +217,7 @@ def cancel_snipe(
         cursor = conn.execute(
             """
             UPDATE snipes SET status = ?
-            WHERE id = ? AND owner_chat_id = ? AND status = ?
+            WHERE id = ? AND owner_chat_id = ? AND status = ? AND source = 'legacy'
             """,
             (STATUS_CANCELLED, snipe_id, owner_chat_id, STATUS_PENDING),
         )
@@ -223,4 +239,82 @@ def _from_row(row: sqlite3.Row) -> Snipe:
         result_text=str(row["result_text"]),
         created_at=str(row["created_at"]),
         marketplace=str(row["marketplace"]) if row["marketplace"] else "de",
+        source=str(row["source"]) if "source" in row.keys() else "legacy",
+        gixen_status=str(row["gixen_status"]) if "gixen_status" in row.keys() else "",
+        error_code=str(row["error_code"]) if "error_code" in row.keys() else "",
     )
+
+
+def get_active_gixen_snipe(item_id: str, db_path: str = DEFAULT_SNIPES_DB_PATH) -> Snipe | None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM snipes WHERE source='gixen' AND item_id=? AND status IN ('pending','scheduled') ORDER BY id DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+    return _from_row(row) if row else None
+
+
+def create_gixen_pending(
+    owner_chat_id: int, item_id: str, title: str, max_bid: Decimal,
+    fire_offset_ms: int, marketplace: str, db_path: str = DEFAULT_SNIPES_DB_PATH,
+) -> tuple[int | None, Snipe | None]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT * FROM snipes WHERE source='gixen' AND item_id=? AND status IN ('pending','scheduled') ORDER BY id DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+        if existing:
+            return None, _from_row(existing)
+        cursor = conn.execute(
+            "INSERT INTO snipes (owner_chat_id,item_id,title,max_bid,currency,item_end_time,fire_offset_ms,status,marketplace,source) VALUES (?,?,?,?,?,'',?,'pending',?,'gixen')",
+            (owner_chat_id,item_id,title,float(max_bid),'EUR',fire_offset_ms,marketplace),
+        )
+        conn.commit()
+        return int(cursor.lastrowid), None
+
+
+def set_gixen_result(
+    snipe_id: int, status: str, gixen_status: str = "", error_code: str = "",
+    db_path: str = DEFAULT_SNIPES_DB_PATH,
+) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE snipes SET status=?,gixen_status=?,error_code=? WHERE id=? AND source='gixen'",
+            (status,gixen_status,error_code,snipe_id),
+        )
+        conn.commit()
+
+
+def update_gixen_bid(snipe_id: int, max_bid: Decimal, db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE snipes SET max_bid=?,status='scheduled',error_code='' WHERE id=? AND source='gixen'",
+            (float(max_bid),snipe_id),
+        )
+        conn.commit()
+
+
+def cancel_gixen_snipe(snipe_id: int, owner_chat_id: int, db_path: str = DEFAULT_SNIPES_DB_PATH) -> bool:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE snipes SET status='cancelled' WHERE id=? AND owner_chat_id=? AND source='gixen' AND status IN ('pending','scheduled')",
+            (snipe_id,owner_chat_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def get_gixen_snipes_for_owner(owner_chat_id: int, db_path: str = DEFAULT_SNIPES_DB_PATH) -> list[Snipe]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM snipes WHERE owner_chat_id=? AND source='gixen' AND status IN ('pending','scheduled') ORDER BY id DESC",
+            (owner_chat_id,),
+        ).fetchall()
+    return [_from_row(row) for row in rows]
