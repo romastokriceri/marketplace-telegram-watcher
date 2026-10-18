@@ -194,7 +194,7 @@ def check_proxy(proxy_url: str) -> None:
     ok, err = check_tcp(host, port)
     if not ok:
         _fail(f"немає слухача {host}:{port} — {err}")
-        _info("Mac backup не запущений; перевіряється Webshare pool")
+        _info("Mac backup не запущений; перевіряється ручний Vinted proxy pool")
         return
     _ok(f"TCP {host}:{port} відкритий")
 

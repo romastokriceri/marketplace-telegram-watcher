@@ -574,7 +574,7 @@ class VintedParser(Parser):
     def _rotate_proxy_after_connect_fail(self, domain: str, exc: BaseException) -> bool:
         """Позначити поточний проксі bad і скинути сесію. True якщо є наступний."""
         text = str(exc).lower()
-        # 402 від Webshare = план/ліміт — довгий cooldown.
+        # 402 від проксі-провайдера = ліміт/облікові дані — довгий cooldown.
         # Інакше коротше, щоб швидко знайти живий з пулу / Mac.
         if "402" in text or "payment required" in text:
             bad_s = 3600.0
@@ -1055,8 +1055,8 @@ class VintedParser(Parser):
                 raise
             if response is None:
                 logger.warning(
-                    "Vinted %s: усі проксі відмовили (часто Webshare 402). "
-                    "Оновіть VINTED_PROXY_LIST_URL або план.",
+                    "Vinted %s: усі проксі відмовили (часто 402 від провайдера). "
+                    "Перевірте дані IP і завантажте актуальний ручний пул.",
                     domain,
                 )
                 return []

@@ -131,7 +131,7 @@ async def probe_vinted_proxy() -> ProbeResult:
             "Vinted proxy",
             True,
             f"немає VINTED_HTTP_PROXY ({pool_hint or 'no pool'})",
-            "Для fr/uk DC IP часто Datadome — краще VINTED_PROXY_LIST_URL",
+            "Для fr/uk DC IP часто Datadome — потрібен живий residential proxy pool",
         )
 
     parsed = urlparse(proxy)
@@ -150,7 +150,7 @@ async def probe_vinted_proxy() -> ProbeResult:
             "Vinted proxy",
             False,
             f"{host}:{port} — {detail}" + (f"; {pool_hint}" if pool_hint else ""),
-            "Mac→UA tunnel / Webshare / VINTED_PROXY_LIST_URL",
+            "Mac→UA tunnel або вручну завантажений residential proxy pool",
         )
     return ProbeResult(
         "Vinted proxy",

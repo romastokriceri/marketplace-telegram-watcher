@@ -308,9 +308,9 @@ async def vinted_connect_page(
         return _page(
             "Немає проксі",
             "<h1 class='err'>Немає живого residential проксі</h1>"
-            "<p>Mac вимкнений — потрібен Webshare пул "
+            "<p>Mac вимкнений — потрібен ручний residential-пул "
             "(<code>/vinted_proxies</code> → ready ≥ 1).</p>"
-            "<p>Завантаж 2 нові IP: upload / refresh, потім нове Connect.</p>",
+            "<p>Завантаж 2 нові IP через /vinted_proxies upload, потім нове Connect.</p>",
             503,
         )
 

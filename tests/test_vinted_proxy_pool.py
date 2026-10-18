@@ -57,7 +57,7 @@ def test_clear_proxy_list(tmp_path, monkeypatch):
     assert load_proxy_urls(path) == []
 
 
-def test_parse_webshare_line():
+def test_parse_host_port_credentials_line():
     url = parse_proxy_line("31.59.20.176:6754:ntlsfwwb:secret")
     assert url == "http://ntlsfwwb:secret@31.59.20.176:6754"
 
@@ -208,34 +208,16 @@ def test_skips_dead_pool_proxies(tmp_path, monkeypatch):
     assert pool.current() == "http://u:p@2.2.2.2:2000"
 
 
-def test_ensure_fresh_download(tmp_path, monkeypatch):
+def test_external_proxy_url_is_ignored(tmp_path, monkeypatch):
     path = tmp_path / "proxies.txt"
     monkeypatch.setenv("VINTED_PROXY_LIST_PATH", str(path))
-    monkeypatch.setenv("VINTED_PROXY_LIST_MAX_AGE_HOURS", "24")
-    monkeypatch.delenv("VINTED_HTTP_PROXY", raising=False)
-
-    def fake_urlopen(req, timeout=60):
-        class Resp:
-            def read(self):
-                return b"9.9.9.9:1111:u:p\n8.8.8.8:2222:u:p\n"
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        return Resp()
-
     monkeypatch.setenv("VINTED_PROXY_LIST_URL", "https://example.test/list")
-    monkeypatch.setattr("vinted_proxy_pool.urllib.request.urlopen", fake_urlopen)
-    n = ensure_fresh_proxy_list(force=True)
-    assert n == 2
-    assert path.is_file()
+    assert ensure_fresh_proxy_list(force=True) is None
+    assert not path.exists()
 
 
-def test_get_pool_init_download_no_deadlock(tmp_path, monkeypatch):
-    """Регресія: save→get_pool під час __init__ раніше вішав увесь run.py."""
+def test_get_pool_never_downloads_external_list(tmp_path, monkeypatch):
+    """Регресія: старий URL в .env не може завантажити сторонній пул."""
     import threading
 
     import vinted_proxy_pool as vpp
@@ -245,21 +227,6 @@ def test_get_pool_init_download_no_deadlock(tmp_path, monkeypatch):
     monkeypatch.setenv("VINTED_PROXY_LIST_URL", "https://example.test/list")
     monkeypatch.delenv("VINTED_HTTP_PROXY", raising=False)
     monkeypatch.setattr(vpp, "_POOL", None)
-
-    def fake_urlopen(req, timeout=60):
-        class Resp:
-            def read(self):
-                return b"1.2.3.4:1000:a:b\n"
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        return Resp()
-
-    monkeypatch.setattr(vpp.urllib.request, "urlopen", fake_urlopen)
 
     result: list = []
     err: list = []
@@ -274,6 +241,6 @@ def test_get_pool_init_download_no_deadlock(tmp_path, monkeypatch):
     t = threading.Thread(target=run, daemon=True)
     t.start()
     t.join(timeout=5.0)
-    assert not t.is_alive(), "get_pool() deadlocked during initial download"
+    assert not t.is_alive(), "get_pool() must not block on an external proxy download"
     assert err == []
-    assert result == [1]
+    assert result == [0]

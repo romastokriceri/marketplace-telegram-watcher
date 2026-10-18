@@ -1974,7 +1974,7 @@ async def pause_tag_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Адмін: статус пулу / очікування txt / refresh з URL."""
+    """Адмін: статус ручного пулу / очікування txt."""
     config: Config = context.application.bot_data["config"]
     caller = update.effective_user.id if update.effective_user else None
     caller_access = access.get_user(caller, config.access_db_path) if caller else None
@@ -2007,17 +2007,11 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     if args and args[0] in {"refresh", "download", "url"}:
-        try:
-            n = await asyncio.to_thread(vpp.download_proxy_list)
-            st = vpp.get_pool().status()
-            await update.effective_message.reply_text(
-                f"✅ Завантажено з VINTED_PROXY_LIST_URL: {n} проксі.\n"
-                f"Available (not cooling) {st['ready']}/{st['total']}\n"
-                f"Файл: <code>{st['path']}</code>",
-                parse_mode="HTML",
-            )
-        except Exception as exc:
-            await update.effective_message.reply_text(f"❌ Download failed: {exc}")
+        await update.effective_message.reply_text(
+            "Зовнішній URL-список вимкнено. Пул оновлюється лише вручну: "
+            "<code>/vinted_proxies upload</code> → надішли .txt з актуальними IP.",
+            parse_mode="HTML",
+        )
         return
 
     if args and args[0] in {"clear", "wipe", "reset"}:
@@ -2033,9 +2027,8 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
             "<code>IP:PORT:USER:PASS</code>\n"
             "3) <code>/vinted_proxies test</code> → перевір HTTPS для обох IP\n"
             "4) нове Connect\n\n"
-            "Якщо знову з’являться 10 старих — в .env закоментуй "
-            "<code>VINTED_PROXY_LIST_URL</code> або постав "
-            "<code>VINTED_PROXY_LIST_AUTO=0</code>.",
+            "Старий URL-список повністю вимкнено: при рестарті він не може "
+            "перезаписати завантажені IP.",
             parse_mode="HTML",
         )
         return
@@ -2043,7 +2036,7 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
     if args and args[0] in {"upload", "wait", "file"}:
         context.user_data["awaiting_vinted_proxies"] = True
         await update.effective_message.reply_text(
-            "Надішли .txt файл зі списком (Webshare download / host:port:user:pass).\n"
+            "Надішли .txt файл зі списком у форматі host:port:user:pass.\n"
             "Скасувати: /vinted_proxies cancel"
         )
         return
@@ -2062,7 +2055,7 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         if st.get("preferred")
         else "—"
     )
-    manual_s = "yes (URL не перезаписує)" if st.get("manual") else "no"
+    manual_s = "так (лише upload)" if st.get("manual") else "ні"
     role = st.get("mac_role") or "backup"
     warn = ""
     if st["ready"] == 0:
@@ -2080,11 +2073,9 @@ async def vinted_proxies_command(update: Update, context: ContextTypes.DEFAULT_T
         f"Pool available (не в cooldown): {st['ready']}/{st['total']}\n"
         f"Current: <code>{st['current'] or '—'}</code>\n"
         f"File: <code>{st['path']}</code> (age {age_s})\n"
-        f"URL in .env: {'yes' if st.get('url_configured') else 'no'}\n"
         f"Manual list: {manual_s}\n\n"
-        "Авто URL вимкнено в manual mode (після clear/upload).\n"
+        "Зовнішні URL-списки вимкнені: використовуються лише IP з цього файлу.\n"
         "<code>/vinted_proxies test</code> — перевірити HTTPS-доступність кожного IP\n"
-        "<code>/vinted_proxies refresh</code> — знову з URL (знімає manual)\n"
         "<code>/vinted_proxies clear</code> — стерти + manual\n"
         "<code>/vinted_proxies upload</code> — 2 нові IP\n"
         "<code>/vinted_proxies cancel</code>"

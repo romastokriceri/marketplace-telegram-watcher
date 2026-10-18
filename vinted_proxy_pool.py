@@ -1,18 +1,18 @@
-"""Пул проксі лише для Vinted: файл + ротація при 403/402.
+"""Пул проксі лише для Vinted: ручний файл + ротація при 403/402.
 
 Формати рядка (один проксі на рядок, # коментарі):
-  host:port:user:pass          ← експорт Webshare download
+  host:port:user:pass
   user:pass@host:port
   http://user:pass@host:port
 
-VINTED_HTTP_PROXY (Mac→UA tunnel) — тримай у .env завжди:
+VINTED_HTTP_PROXY (Mac→UA tunnel) — необов'язковий backup у .env:
   мертвий тунель (немає TCP/forward) → не використовується;
   ожив → знову доступний. Роль через VINTED_HTTP_PROXY_ROLE:
-    backup (дефолт) — спочатку пул Webshare, Mac лише якщо пулу нема;
+    backup (дефолт) — спочатку ручний пул, Mac лише якщо пулу нема;
     preferred — Mac першим, якщо живий.
 
-Автооновлення:
-  VINTED_PROXY_LIST_URL=<webshare download link>  у .env
+Єдине джерело пулу: data/vinted_proxies.txt, завантажений через
+/vinted_proxies upload. Зовнішні download URL навмисно вимкнені.
 """
 
 from __future__ import annotations
@@ -31,6 +31,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LIST_PATH = "data/vinted_proxies.txt"
 MANUAL_STAMP_NAME = "vinted_proxies.manual"
+# Зовнішній список (колишній Webshare download URL) свідомо не підтримуємо:
+# два residential IP адміністратор завантажує через Telegram і лише вони
+# можуть потрапити до Vinted traffic.
+URL_SOURCE_DISABLED = True
 # Дешевий HTTP endpoint для CONNECT/GET через проксі (не Vinted — лише «живий?»).
 _PROBE_URL = os.getenv("VINTED_PROXY_PROBE_URL", "http://1.1.1.1/").strip() or "http://1.1.1.1/"
 
@@ -45,22 +49,15 @@ def _manual_stamp_path(path: Path | None = None) -> Path:
 
 
 def proxy_list_is_manual(path: Path | None = None) -> bool:
-    """Ручний список (clear/upload) — URL не перезаписує, поки не /refresh."""
-    if os.getenv("VINTED_PROXY_LIST_AUTO", "1").strip().lower() in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }:
-        return True
-    return _manual_stamp_path(path).is_file()
+    """Пул завжди ручний: зовнішній URL не може його перезаписати."""
+    return True
 
 
 def mark_proxy_list_manual(path: Path | None = None) -> None:
     stamp = _manual_stamp_path(path)
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(
-        "manual — VINTED_PROXY_LIST_URL skipped until /vinted_proxies refresh\n",
+        "manual — external Vinted proxy URLs are disabled\n",
         encoding="utf-8",
     )
 
@@ -75,7 +72,8 @@ def clear_proxy_list_manual_stamp(path: Path | None = None) -> None:
 
 
 def _list_url() -> str:
-    return os.getenv("VINTED_PROXY_LIST_URL", "").strip()
+    # Deliberately ignore an old value left in .env.
+    return ""
 
 
 def _max_age_hours() -> float:
@@ -168,7 +166,7 @@ def _is_dead_loopback_proxy(proxy_url: str) -> bool:
 
 
 def probe_proxy(proxy_url: str, timeout: float = 6.0) -> bool:
-    """True якщо через проксі можна CONNECT (HTTPS) — ловить Webshare 402."""
+    """True якщо через проксі можна CONNECT (HTTPS)."""
     if not proxy_url:
         return False
     if is_loopback_proxy(proxy_url):
@@ -177,7 +175,7 @@ def probe_proxy(proxy_url: str, timeout: float = 6.0) -> bool:
     if not _tcp_listening(proxy_url, timeout=min(2.0, timeout)):
         return False
 
-    # HTTPS probe: саме CONNECT до 443 ловить «response 402» від Webshare.
+    # HTTPS probe: саме CONNECT до 443 ловить помилки тунелю й авторизації.
     # Звичайний HTTP GET на 1.1.1.1 може пройти, а Vinted HTTPS — ні.
     https_probe = (
         os.getenv("VINTED_PROXY_HTTPS_PROBE_URL", "https://www.google.com/")
@@ -242,7 +240,7 @@ def probe_proxy(proxy_url: str, timeout: float = 6.0) -> bool:
 
 
 def save_proxy_list_text(text: str, path: Path | None = None) -> int:
-    """Записує сирий текст (Webshare download / TG файл). Повертає кількість валідних."""
+    """Записує вручну переданий список проксі. Повертає кількість валідних."""
     path = path or _list_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -288,30 +286,11 @@ def save_proxy_list_manual(text: str, path: Path | None = None) -> int:
 
 
 def download_proxy_list(url: str | None = None, path: Path | None = None) -> int:
-    """GET Webshare (або інший) download URL → файл. Токен уже в шляху URL."""
-    url = (url or _list_url()).strip()
-    if not url:
-        raise ValueError("VINTED_PROXY_LIST_URL порожній")
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "marketplace-watcher-proxy-refresh/1.0",
-            "Accept": "text/plain,*/*",
-        },
+    """Deprecated: external proxy download is deliberately disabled."""
+    raise RuntimeError(
+        "Зовнішнє джерело проксі вимкнено. Використай /vinted_proxies upload "
+        "і надішли вручну актуальний .txt файл."
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        text = resp.read().decode("utf-8", errors="replace")
-    if not text.strip():
-        raise ValueError("Proxy download returned empty body")
-    n = save_proxy_list_text(text, path)
-    if n <= 0:
-        raise ValueError(
-            "Proxy download: 0 parsed lines — перевір URL / формат "
-            "(очікується host:port:user:pass)"
-        )
-    # Явний refresh з URL — знімаємо manual stamp
-    clear_proxy_list_manual_stamp(path)
-    return n
 
 
 def file_age_hours(path: Path | None = None) -> float | None:
@@ -322,49 +301,10 @@ def file_age_hours(path: Path | None = None) -> float | None:
 
 
 def ensure_fresh_proxy_list(*, force: bool = False) -> int | None:
-    """Якщо є VINTED_PROXY_LIST_URL — скачати при відсутності/старості файлу.
-
-    Не перезаписує ручний список (clear/upload / VINTED_PROXY_LIST_AUTO=0),
-    окрім force=True (команда refresh).
-    """
-    url = _list_url()
-    if not url:
-        return None
-    if not force and proxy_list_is_manual():
-        logger.info(
-            "Vinted proxy list in manual mode — skip VINTED_PROXY_LIST_URL "
-            "(refresh to unlock)"
-        )
-        return None
-    path = _list_path()
-    # Порожній файл після clear — не тягнути старий URL без force
-    if (
-        not force
-        and path.is_file()
-        and not load_proxy_urls(path)
-    ):
-        logger.info(
-            "Vinted proxy list file empty — skip auto URL download "
-            "(upload 2 proxies or /vinted_proxies refresh)"
-        )
-        return None
-    age = file_age_hours()
-    max_age = _max_age_hours()
-    if not force and age is not None and age < max_age and load_proxy_urls():
-        logger.debug(
-            "Vinted proxy list fresh (%.1fh < %.1fh), skip download",
-            age,
-            max_age,
-        )
-        return None
-    logger.info(
-        "Refreshing Vinted proxy list from VINTED_PROXY_LIST_URL "
-        "(force=%s age=%s max_age=%.1fh)",
-        force,
-        f"{age:.1f}h" if age is not None else "missing",
-        max_age,
-    )
-    return download_proxy_list(url)
+    """Compatibility no-op: the Vinted pool is manual-only."""
+    if force:
+        logger.info("External Vinted proxy refresh ignored: manual-only pool")
+    return None
 
 
 class VintedProxyPool:
@@ -379,10 +319,6 @@ class VintedProxyPool:
         self._alive_cache: dict[str, tuple[bool, float]] = {}
         self._mtime: float = 0.0
         self._probe_lock = threading.Lock()
-        try:
-            ensure_fresh_proxy_list()
-        except Exception:
-            logger.exception("Initial VINTED_PROXY_LIST_URL refresh failed")
         self.reload()
 
     def reload(self) -> int:
@@ -659,7 +595,8 @@ class VintedProxyPool:
             "preferred_tcp": pref_tcp,
             "mac_role": role,
             "path": str(_list_path()),
-            "url_configured": bool(_list_url()),
+            "url_configured": False,
+            "external_url_disabled": URL_SOURCE_DISABLED,
             "manual": proxy_list_is_manual(),
             "file_age_hours": file_age_hours(),
             "current": _redact(current or ""),
@@ -696,11 +633,11 @@ def resolve_browser_proxy(*, explicit_env: str = "VINTED_CONNECT_PROXY") -> str 
     """Проксі для Playwright (Connect / checkout): explicit → пул/Mac за роллю.
 
     Мертвий VINTED_HTTP_PROXY не повертаємо (немає forward на Mac) —
-    Connect бере Webshare з пулу. Mac у .env можна не коментувати.
+    Connect бере проксі з ручного пулу. Mac у .env можна не коментувати.
     """
     explicit = os.getenv(explicit_env, "").strip()
     if explicit:
-        # Не даємо старому Mac/мертвому ручному proxy заблокувати Webshare
+        # Не даємо старому Mac/мертвому ручному proxy заблокувати основний
         # pool. Explicit має пріоритет лише коли реально проходить CONNECT.
         if probe_proxy(explicit, timeout=3.0):
             return explicit

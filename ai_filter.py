@@ -339,6 +339,7 @@ FORBIDDEN_COOLDOWN_SECONDS = 90.0
 CONNECTION_ERROR_COOLDOWN_SECONDS = 15.0
 MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 300.0
 PAYMENT_REQUIRED_COOLDOWN_SECONDS = 600.0
+EMPTY_CONTENT_COOLDOWN_SECONDS = 120.0
 # Якщо в OPENROUTER_MODELS хтось знову додасть :free — demote після 429.
 FREE_EXHAUSTED_MIN_SECONDS = 3600.0
 
@@ -636,9 +637,11 @@ class AiFilter:
             # Деякі :free vision-моделі інколи вертають content=null
             # (порожня відповідь / tool-only) — не валимо is_relevant.
             if raw_content is None:
+                self._set_cooldown(model, EMPTY_CONTENT_COOLDOWN_SECONDS)
                 logger.warning(
-                    "AI filter: %s empty content (null); trying next model",
+                    "AI filter: %s empty content (null), cooldown %.0fs; trying next model",
                     model,
+                    EMPTY_CONTENT_COOLDOWN_SECONDS,
                 )
                 continue
             if not isinstance(raw_content, str):
@@ -655,9 +658,11 @@ class AiFilter:
                     raw_content = str(raw_content)
             answer = raw_content.strip().lower()
             if not answer:
+                self._set_cooldown(model, EMPTY_CONTENT_COOLDOWN_SECONDS)
                 logger.warning(
-                    "AI filter: %s blank content; trying next model",
+                    "AI filter: %s blank content, cooldown %.0fs; trying next model",
                     model,
+                    EMPTY_CONTENT_COOLDOWN_SECONDS,
                 )
                 continue
 

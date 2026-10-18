@@ -32,6 +32,8 @@ data/
 
 # Debug dumps (WARNING/ERROR + diagnostic JSONL — share folder when debugging)
 debug_dumps/
+logs/shots/
+reports/probe.md
 
 # Build/dist artifacts
 _dist/

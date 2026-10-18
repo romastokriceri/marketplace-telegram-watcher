@@ -65,6 +65,18 @@ importers:
         specifier: ^4.20.6
         version: 4.23.15
 
+  packages/checkout-engine:
+    dependencies:
+      playwright-core:
+        specifier: ^1.56.1
+        version: 1.64.1
+
+  packages/protocol:
+    dependencies:
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+
 packages:
 
   '@electron/get@2.0.3':

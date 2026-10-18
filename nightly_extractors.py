@@ -455,42 +455,6 @@ def start_nightly_extractor_scheduler(config: Config) -> AsyncIOScheduler:
         replace_existing=True,
     )
 
-    # Щоденне оновлення Webshare/іншого download URL для Vinted proxy pool.
-    import os
-
-    if os.getenv("VINTED_PROXY_LIST_URL", "").strip():
-        hour = int(os.getenv("VINTED_PROXY_REFRESH_HOUR", "6"))
-        minute = int(os.getenv("VINTED_PROXY_REFRESH_MINUTE", "15"))
-
-        async def _refresh_proxies() -> None:
-            import asyncio
-
-            import vinted_proxy_pool as vpp
-
-            try:
-                if vpp.proxy_list_is_manual():
-                    logger.info(
-                        "Daily Vinted proxy refresh skipped (manual list)"
-                    )
-                    return
-                n = await asyncio.to_thread(vpp.ensure_fresh_proxy_list, force=True)
-                logger.info("Daily Vinted proxy refresh: %s", n)
-            except Exception:
-                logger.exception("Daily Vinted proxy refresh failed")
-
-        scheduler.add_job(
-            _refresh_proxies,
-            trigger=CronTrigger(hour=hour, minute=minute, timezone=config.timezone),
-            id="vinted_proxy_list_refresh",
-            replace_existing=True,
-        )
-        logger.info(
-            "Vinted proxy list auto-refresh scheduled at %02d:%02d (%s)",
-            hour,
-            minute,
-            config.timezone,
-        )
-
     # Екстрений алерт: >N хв без постів удень + проби ендпоінтів.
     from silence_watchdog import (
         check_posting_silence,

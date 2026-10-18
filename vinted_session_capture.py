@@ -810,7 +810,7 @@ async def capture_with_credentials(
     else:
         logger.warning(
             "Vinted Connect WITHOUT proxy — DC IP майже завжди Datadome. "
-            "Підніми Mac-тунель або VINTED_PROXY_LIST_URL."
+            "Перевір ручний Vinted proxy pool через /vinted_proxies test."
         )
 
     await _emit_progress(on_progress, "Запуск браузера…")
@@ -928,8 +928,8 @@ async def capture_with_credentials(
                         None,
                         domain,
                         "Vinted завис на session-refresh (спінер). "
-                        "Проксі/IP не проходить перевірку — інший Webshare IP "
-                        "або Mac 🟢, потім нове посилання Connect.",
+                        "Проксі/IP не проходить перевірку — завантаж інший "
+                        "residential IP або увімкни Mac 🟢, потім нове посилання Connect.",
                     )
                 return CaptureResult(False, None, domain, _CAPTCHA_HINT)
 
