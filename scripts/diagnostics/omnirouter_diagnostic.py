@@ -88,10 +88,20 @@ def main() -> int:
     enabled = os.getenv("AI_FILTER_ENABLED", "0").strip().lower() in {
         "1", "true", "yes", "on"
     }
-    api_key = os.getenv("OMNIROUTER_API_KEY", "").strip()
-    base_url = os.getenv("OMNIROUTER_BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/")
-    model_text = os.getenv("OMNIROUTER_MODELS", "").strip()
-    models = tuple(m.strip() for m in model_text.split(",") if m.strip()) or DEFAULT_MODELS
+    api_key = (os.getenv("AI_API_KEY", "").strip()
+               or os.getenv("OMNIROUTER_API_KEY", "").strip())
+    base_url = (os.getenv("AI_BASE_URL", "").strip()
+                or os.getenv("OMNIROUTER_BASE_URL", DEFAULT_BASE_URL).strip()).rstrip("/")
+    ai_model = os.getenv("AI_MODEL", "auto").strip() or "auto"
+    model_text = (os.getenv("AI_MODELS", "").strip()
+                  or os.getenv("OMNIROUTER_MODELS", "").strip())
+    configured_models = tuple(m.strip() for m in model_text.split(",") if m.strip())
+    if configured_models:
+        models = configured_models
+    elif ai_model.lower() == "auto":
+        models = DEFAULT_MODELS
+    else:
+        models = (ai_model,)
     old_openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     errors = 0
 
@@ -99,19 +109,19 @@ def main() -> int:
     if not enabled:
         print("  Що зробити: встановити AI_FILTER_ENABLED=1 у .env і перезапустити бота.")
         errors += 1
-    print(f"OMNIROUTER_API_KEY: {'задано' if api_key else 'ВІДСУТНІЙ'} (значення приховане)")
+    print(f"AI_API_KEY: {'задано' if api_key else 'ВІДСУТНІЙ'} (значення приховане)")
     if not api_key:
-        print("  Що зробити: додати OMNIROUTER_API_KEY з панелі OmniRouter у .env.")
+        print("  Що зробити: додати AI_API_KEY з панелі OmniRouter у .env.")
         errors += 1
     if old_openrouter_key and not api_key:
-        print("  Знайдений лише старий OPENROUTER_API_KEY; він тут не використовується.")
+        print("  Знайдений лише OPENROUTER_API_KEY; цей ключ не використовується для OmniRouter.")
     parsed_base = urlparse(base_url)
     base_ok = parsed_base.scheme == "https" and bool(parsed_base.netloc) and not parsed_base.username
     print(f"Gateway: {parsed_base.hostname or '[невалідний URL]'}; HTTPS {'OK' if base_ok else 'ПОМИЛКА'}")
     if not base_ok:
-        print("  Що зробити: OMNIROUTER_BASE_URL має бути HTTPS URL, типово https://omnirouter.li/v1.")
+        print("  Що зробити: AI_BASE_URL має бути HTTPS URL, типово https://omnirouter.li/v1.")
         errors += 1
-    print(f"Моделі для перевірки: {', '.join(models)}")
+    print(f"AI_MODEL: {ai_model}; моделі для перевірки: {', '.join(models)}")
     if not api_key or not base_ok:
         print(f"\nПІДСУМОК: знайдено проблем: {errors}; мережеву перевірку не виконано.")
         return 1

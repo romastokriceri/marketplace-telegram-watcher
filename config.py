@@ -105,6 +105,7 @@ class Config:
     omnirouter_api_key: str = ""
     omnirouter_base_url: str = "https://omnirouter.li/v1"
     omnirouter_models: list[str] | None = None
+    ai_model: str = "auto"
 
 
 def load_config() -> Config:
@@ -122,13 +123,24 @@ def load_config() -> Config:
             raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal") from exc
         if not gixen_max_bid_limit.is_finite() or gixen_max_bid_limit <= 0:
             raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal")
-    omnirouter_models = _parse_model_list(
-        os.getenv(
-            "OMNIROUTER_MODELS",
-            "gpt-5-6-luna,gemini-3-1-flash-lite",
-        )
+    ai_model = os.getenv("AI_MODEL", "auto").strip() or "auto"
+    configured_models = _parse_model_list(
+        os.getenv("AI_MODELS", "") or os.getenv("OMNIROUTER_MODELS", "")
     )
-    omnirouter_api_key = os.getenv("OMNIROUTER_API_KEY", "").strip()
+    if configured_models:
+        omnirouter_models = configured_models
+    elif ai_model.lower() == "auto":
+        omnirouter_models = ["gpt-5-6-luna", "gemini-3-1-flash-lite"]
+    else:
+        omnirouter_models = [ai_model]
+    omnirouter_api_key = (
+        os.getenv("AI_API_KEY", "").strip()
+        or os.getenv("OMNIROUTER_API_KEY", "").strip()
+    )
+    omnirouter_base_url = (
+        os.getenv("AI_BASE_URL", "").strip()
+        or os.getenv("OMNIROUTER_BASE_URL", "https://omnirouter.li/v1").strip()
+    ).rstrip("/")
     legacy_openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     if legacy_openrouter_key and not omnirouter_api_key:
         logger.warning(
@@ -195,8 +207,7 @@ def load_config() -> Config:
         gixen_password=os.getenv("GIXEN_PASSWORD", ""),
         gixen_max_bid_limit=gixen_max_bid_limit,
         omnirouter_api_key=omnirouter_api_key,
-        omnirouter_base_url=os.getenv(
-            "OMNIROUTER_BASE_URL", "https://omnirouter.li/v1"
-        ).rstrip("/"),
+        omnirouter_base_url=omnirouter_base_url,
         omnirouter_models=omnirouter_models,
+        ai_model=ai_model,
     )

@@ -677,9 +677,10 @@ def test_config_env_names(monkeypatch):
         "KLEINANZEIGEN_POLL_SECONDS",
         "POLL_JITTER_SECONDS",
         "AI_FILTER_ENABLED",
-        "OMNIROUTER_API_KEY",
-        "OMNIROUTER_BASE_URL",
-        "OMNIROUTER_MODELS",
+        "AI_API_KEY",
+        "AI_BASE_URL",
+        "AI_MODEL",
+        "AI_MODELS",
         "DEBUG_DUMP_DIR",
         "DEBUG_DUMP_ENABLED",
         "DEBUG_CLOUD_ALERTS",
@@ -742,9 +743,10 @@ def test_config_env_names(monkeypatch):
             "KLEINANZEIGEN_POLL_SECONDS": "33",
             "POLL_JITTER_SECONDS": "3",
             "AI_FILTER_ENABLED": "1",
-            "OMNIROUTER_API_KEY": "omni-key",
-            "OMNIROUTER_BASE_URL": "https://omnirouter.li/v1",
-            "OMNIROUTER_MODELS": "gpt-5-6-luna,gemini-3-1-flash-lite",
+            "AI_API_KEY": "omni-key",
+            "AI_BASE_URL": "https://omnirouter.li/v1",
+            "AI_MODEL": "auto",
+            "AI_MODELS": "gpt-5-6-luna,gemini-3-1-flash-lite",
             "DEBUG_DUMP_DIR": "debug_dumps",
             "DEBUG_DUMP_ENABLED": "1",
             "DEBUG_CLOUD_ALERTS": "1",
@@ -811,6 +813,7 @@ def test_config_env_names(monkeypatch):
     assert config.omnirouter_api_key == "omni-key"
     assert config.omnirouter_base_url == "https://omnirouter.li/v1"
     assert config.omnirouter_models == ["gpt-5-6-luna", "gemini-3-1-flash-lite"]
+    assert config.ai_model == "auto"
     assert config.day_start_hour == 7
     assert config.night_start_hour == 23
     assert config.day_target_rpm == 1.5
