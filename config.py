@@ -61,15 +61,9 @@ class Config:
     # True (EBAY_AUCTION_TO_OWNER_DM=1): аукціони в DM власнику watch.
     ebay_auction_to_owner_dm: bool
     ai_filter_enabled: bool
-    openrouter_api_key: str
-    openrouter_model: str      # DEPRECATED: більше не читається AiFilter'ом
-                                # напряму, лишено для сумісності зі старими
-                                # .env/тестами. Список моделей і ротація —
-                                # через openrouter_models / OPENROUTER_MODELS.
-    openrouter_models: list[str]  # OPENROUTER_MODELS з .env, через кому.
-                                   # Порожній список -> AiFilter бере свій
-                                   # вбудований DEFAULT_MODELS (актуальні
-                                   # безкоштовні vision-моделі OpenRouter).
+    openrouter_api_key: str  # deprecated constructor compatibility; not read from .env
+    openrouter_model: str    # deprecated constructor compatibility
+    openrouter_models: list[str]  # deprecated constructor compatibility
     ai_filter_prefs_db_path: str  # per-owner_chat_id on/off перемикач
                                    # (/ai_filter on|off), незалежний від
                                    # глобального AI_FILTER_ENABLED — той
@@ -106,6 +100,11 @@ class Config:
     gixen_username: str = ""
     gixen_password: str = ""
     gixen_max_bid_limit: Decimal = Decimal("0")
+    # OmniRouter is the only active remote LLM gateway. The openrouter_* fields
+    # above remain as constructor compatibility for existing local callers.
+    omnirouter_api_key: str = ""
+    omnirouter_base_url: str = "https://omnirouter.li/v1"
+    omnirouter_models: list[str] | None = None
 
 
 def load_config() -> Config:
@@ -123,6 +122,18 @@ def load_config() -> Config:
             raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal") from exc
         if not gixen_max_bid_limit.is_finite() or gixen_max_bid_limit <= 0:
             raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal")
+    omnirouter_models = _parse_model_list(
+        os.getenv(
+            "OMNIROUTER_MODELS",
+            "gpt-5-6-luna,gemini-3-1-flash-lite",
+        )
+    )
+    omnirouter_api_key = os.getenv("OMNIROUTER_API_KEY", "").strip()
+    legacy_openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if legacy_openrouter_key and not omnirouter_api_key:
+        logger.warning(
+            "OPENROUTER_API_KEY is ignored; set OMNIROUTER_API_KEY to use OmniRouter"
+        )
     return Config(
         ebay_client_id=os.getenv("EBAY_CLIENT_ID", ""),
         ebay_client_secret=os.getenv("EBAY_CLIENT_SECRET", ""),
@@ -162,8 +173,10 @@ def load_config() -> Config:
         poll_jitter_seconds=int(os.getenv("POLL_JITTER_SECONDS", "2")),
         ebay_auction_to_owner_dm=_bool_env(os.getenv("EBAY_AUCTION_TO_OWNER_DM", "0")),
         ai_filter_enabled=_bool_env(os.getenv("AI_FILTER_ENABLED", "0")),
-        openrouter_api_key=os.getenv("OPENROUTER_API_KEY", ""),
-        openrouter_model=os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
+        # Preserve reading old values for config introspection only. Active AI
+        # clients below use omnirouter_* exclusively.
+        openrouter_api_key=legacy_openrouter_key,
+        openrouter_model=os.getenv("OPENROUTER_MODEL", ""),
         openrouter_models=_parse_model_list(os.getenv("OPENROUTER_MODELS", "")),
         ai_filter_prefs_db_path=os.getenv(
             "AI_FILTER_PREFS_DB_PATH", "data/ai_filter_prefs.db"
@@ -181,4 +194,9 @@ def load_config() -> Config:
         gixen_username=os.getenv("GIXEN_USERNAME", ""),
         gixen_password=os.getenv("GIXEN_PASSWORD", ""),
         gixen_max_bid_limit=gixen_max_bid_limit,
+        omnirouter_api_key=omnirouter_api_key,
+        omnirouter_base_url=os.getenv(
+            "OMNIROUTER_BASE_URL", "https://omnirouter.li/v1"
+        ).rstrip("/"),
+        omnirouter_models=omnirouter_models,
     )

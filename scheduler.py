@@ -71,9 +71,10 @@ class Scheduler:
         self.config = config
         self.dedupe = Dedupe(db_path=config.dedupe_db_path)
         self.ai_filter = AiFilter(
-            api_key=config.openrouter_api_key,
-            models=config.openrouter_models or None,
+            api_key=config.omnirouter_api_key,
+            models=config.omnirouter_models or None,
             enabled=config.ai_filter_enabled,
+            base_url=config.omnirouter_base_url,
         )
         # 09.09.2026: раніше ai_filter_prefs.py (перемикач /ai_filter off на
         # юзера) існував, мав робочу схему й функції, але ніде не викликався
@@ -84,14 +85,16 @@ class Scheduler:
         if config.ai_filter_enabled and not self.ai_filter.enabled:
             logger.warning(
                 "AI_FILTER_ENABLED=1 in config, but AiFilter.enabled is False "
-                "(OPENROUTER_API_KEY is empty/missing) — EVERY item will be "
+                "(OMNIROUTER_API_KEY is empty/missing) — EVERY item will be "
                 "treated as relevant, nothing will ever be routed to "
                 "'ai_rejected', and the AI filter will silently do nothing. "
-                "Set OPENROUTER_API_KEY in .env to actually enable filtering."
+                "Set OMNIROUTER_API_KEY in .env to actually enable filtering."
             )
         elif config.ai_filter_enabled:
             logger.info(
-                "AI filter enabled, models=%s", self.ai_filter.models
+                "AI filter enabled via OmniRouter, base_url=%s models=%s",
+                self.ai_filter.base_url,
+                self.ai_filter.models,
             )
 
         # 09.09.2026: локальний CLIP-пре-фільтр фото (див. photo_prefilter.py)

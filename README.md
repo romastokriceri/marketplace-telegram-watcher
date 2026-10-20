@@ -79,7 +79,7 @@ copy .env.example .env
 - Telegram + `OWNER_CHAT_ID` / `OWNER_CLIENT_CHAT_ID`
 - eBay app keys, **`EBAY_RU_NAME` = RuName (не URL callback)**, OAuth secrets
 - шляхи БД (`data/…`)
-- інтервали поллінгу, нічне вікно, AI / OpenRouter
+- інтервали поллінгу, нічне вікно, AI / OmniRouter
 - `ACCOUNTS_ENCRYPTION_KEY`, `ENABLE_BUY_BUTTON`, `DEBUG_DUMP_*`
 - `PURCHASE_INTENTS_DB_PATH`, `SNIPES_DB_PATH`
 

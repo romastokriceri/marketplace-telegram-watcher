@@ -132,7 +132,7 @@ def test_vinted_extractor_verify_and_approve(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_diagnose_field_uses_openrouter_client():
+async def test_diagnose_field_uses_omnirouter_client():
     class FakeAiClient:
         api_key = "key"
 
@@ -677,8 +677,9 @@ def test_config_env_names(monkeypatch):
         "KLEINANZEIGEN_POLL_SECONDS",
         "POLL_JITTER_SECONDS",
         "AI_FILTER_ENABLED",
-        "OPENROUTER_API_KEY",
-        "OPENROUTER_MODEL",
+        "OMNIROUTER_API_KEY",
+        "OMNIROUTER_BASE_URL",
+        "OMNIROUTER_MODELS",
         "DEBUG_DUMP_DIR",
         "DEBUG_DUMP_ENABLED",
         "DEBUG_CLOUD_ALERTS",
@@ -741,8 +742,9 @@ def test_config_env_names(monkeypatch):
             "KLEINANZEIGEN_POLL_SECONDS": "33",
             "POLL_JITTER_SECONDS": "3",
             "AI_FILTER_ENABLED": "1",
-            "OPENROUTER_API_KEY": "openrouter-key",
-            "OPENROUTER_MODEL": "test-model",
+            "OMNIROUTER_API_KEY": "omni-key",
+            "OMNIROUTER_BASE_URL": "https://omnirouter.li/v1",
+            "OMNIROUTER_MODELS": "gpt-5-6-luna,gemini-3-1-flash-lite",
             "DEBUG_DUMP_DIR": "debug_dumps",
             "DEBUG_DUMP_ENABLED": "1",
             "DEBUG_CLOUD_ALERTS": "1",
@@ -806,8 +808,9 @@ def test_config_env_names(monkeypatch):
     assert config.kleinanzeigen_poll_seconds == 33
     assert config.poll_jitter_seconds == 3
     assert config.ai_filter_enabled is True
-    assert config.openrouter_api_key == "openrouter-key"
-    assert config.openrouter_model == "test-model"
+    assert config.omnirouter_api_key == "omni-key"
+    assert config.omnirouter_base_url == "https://omnirouter.li/v1"
+    assert config.omnirouter_models == ["gpt-5-6-luna", "gemini-3-1-flash-lite"]
     assert config.day_start_hour == 7
     assert config.night_start_hour == 23
     assert config.day_target_rpm == 1.5

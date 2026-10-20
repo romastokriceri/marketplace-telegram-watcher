@@ -9,7 +9,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OMNIROUTER_BASE_URL = "https://omnirouter.li/v1"
 
 # ──────────────────────────────────────────────────────────────────────
 # Детерміністичний прешар категорій — спрацьовує ДО виклику AI.
@@ -19,7 +19,7 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # книги/друковані видання/відео, меблі та будиночки для ляльок, а також
 # однозначний мерч (постери / trading cards / art print). Це банимо за
 # назвою тут, а не лишаємо на AI, з двох причин:
-#   1) економія безкоштовного ліміту OpenRouter;
+#   1) економія запитів до OmniRouter;
 #   2) детермінізм: слабкі :free vision-моделі іноді помиляються.
 #
 # Список свідомо КОНСЕРВАТИВНИЙ: без голих "clothes"/"shoes"/"dress"/"top"/
@@ -325,11 +325,10 @@ def _clearly_allowed_collectible(title: str) -> bool:
     return False
 
 
-# Лише платні VL — стабільні відповіді без ранкового free-burst.
+# OmniRouter model IDs for the configured OpenAI and Gemini providers.
 DEFAULT_MODELS: tuple[str, ...] = (
-    "qwen/qwen3.7-flash",  # ~$0.03/$0.13 /1M, ~0.7s — primary
-    "google/gemini-2.5-flash-lite",  # ~$0.10/$0.40, ~0.5s — fast backup
-    "qwen/qwen3-vl-8b-instruct",  # ~$0.12/$0.46 — третій запас
+    "gpt-5-6-luna",
+    "gemini-3-1-flash-lite",
 )
 
 # Paid 429: короткий skip + зсув ротації на наступну (у тому ж запиті continue вже миттєвий).
@@ -340,7 +339,7 @@ CONNECTION_ERROR_COOLDOWN_SECONDS = 15.0
 MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 300.0
 PAYMENT_REQUIRED_COOLDOWN_SECONDS = 600.0
 EMPTY_CONTENT_COOLDOWN_SECONDS = 120.0
-# Якщо в OPENROUTER_MODELS хтось знову додасть :free — demote після 429.
+# Legacy helper retained for callers that still configure a :free model ID.
 FREE_EXHAUSTED_MIN_SECONDS = 3600.0
 
 
@@ -442,11 +441,11 @@ SYSTEM_PROMPT = (
 
 
 class _RateLimited(Exception):
-    """429 від OpenRouter для конкретної моделі."""
+    """429 від OmniRouter або upstream-моделі."""
 
 
 class _Forbidden(Exception):
-    """403 від OpenRouter для конкретної моделі."""
+    """403 від OmniRouter або upstream-моделі."""
 
 
 class _ConnectionIssue(Exception):
@@ -461,8 +460,12 @@ class _PaymentRequired(Exception):
     """402 — немає кредитів на (зазвичай платну) модель."""
 
 
+class _AuthenticationFailed(Exception):
+    """401 — ключ OmniRouter відсутній або недійсний."""
+
+
 class AiFilter:
-    """OpenRouter (:free + ротація). Fail-open, якщо всі моделі недоступні."""
+    """OmniRouter chat client with model rotation and fail-open filtering."""
 
     def __init__(
         self,
@@ -470,11 +473,13 @@ class AiFilter:
         models: list[str] | tuple[str, ...] | None = None,
         timeout: float = 20.0,
         enabled: bool = False,
+        base_url: str = OMNIROUTER_BASE_URL,
     ):
         self.api_key = api_key
         self.models: list[str] = list(models) if models else list(DEFAULT_MODELS)
         self.timeout = timeout
         self._enabled = enabled
+        self.base_url = base_url.rstrip("/")
         self._cooldown_until: dict[str, float] = {}
         self._rotation_start = 0
 
@@ -586,6 +591,9 @@ class AiFilter:
                     FORBIDDEN_COOLDOWN_SECONDS,
                 )
                 continue
+            except _AuthenticationFailed as exc:
+                logger.error("OmniRouter authentication failed: %s", exc)
+                return True
             except _ConnectionIssue as exc:
                 self._set_cooldown(model, CONNECTION_ERROR_COOLDOWN_SECONDS)
                 logger.warning(
@@ -608,8 +616,7 @@ class AiFilter:
                 self._set_cooldown(model, PAYMENT_REQUIRED_COOLDOWN_SECONDS)
                 logger.warning(
                     "AI filter: %s payment required (402), cooldown %.0fs — "
-                    "поповніть OpenRouter або приберіть платну модель з "
-                    "OPENROUTER_MODELS; trying next model (%s)",
+                    "перевірте баланс OmniRouter; trying next model (%s)",
                     model,
                     PAYMENT_REQUIRED_COOLDOWN_SECONDS,
                     exc,
@@ -712,6 +719,9 @@ class AiFilter:
                     FORBIDDEN_COOLDOWN_SECONDS,
                 )
                 continue
+            except _AuthenticationFailed as exc:
+                logger.error("OmniRouter authentication failed: %s", exc)
+                return None
             except _ConnectionIssue as exc:
                 self._set_cooldown(model, CONNECTION_ERROR_COOLDOWN_SECONDS)
                 logger.warning(
@@ -734,8 +744,7 @@ class AiFilter:
                 self._set_cooldown(model, PAYMENT_REQUIRED_COOLDOWN_SECONDS)
                 logger.warning(
                     "AI filter: %s payment required (402), cooldown %.0fs — "
-                    "поповніть OpenRouter або приберіть платну модель з "
-                    "OPENROUTER_MODELS; trying next model (%s)",
+                    "перевірте баланс OmniRouter; trying next model (%s)",
                     model,
                     PAYMENT_REQUIRED_COOLDOWN_SECONDS,
                     exc,
@@ -762,12 +771,12 @@ class AiFilter:
         temperature: float = 0,
     ) -> dict:
         if not self.api_key:
-            raise RuntimeError("OpenRouter API key is not configured")
+            raise RuntimeError("OmniRouter API key is not configured")
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.post(
-                    OPENROUTER_URL,
+                    f"{self.base_url}/chat/completions",
                     headers={
                         "Authorization": f"Bearer {self.api_key}",
                         "Content-Type": "application/json",
@@ -785,7 +794,9 @@ class AiFilter:
         if response.status_code == 429:
             raise _RateLimited(model)
         if response.status_code == 403:
-            raise _Forbidden(f"HTTP 403: {response.text[:200]}")
+            raise _Forbidden(f"OmniRouter HTTP 403: {response.text[:200]}")
+        if response.status_code == 401:
+            raise _AuthenticationFailed("HTTP 401: invalid or missing API key")
         if response.status_code == 402:
             raise _PaymentRequired(f"HTTP 402: {response.text[:200]}")
         if response.status_code in (400, 404):

@@ -208,7 +208,7 @@ async def diagnose_field(
     ai_client: AiFilter,
 ) -> str | None:
     if not ai_client.api_key:
-        logger.info("Skipping extractor diagnosis for %s: no OpenRouter key", field)
+        logger.info("Skipping extractor diagnosis for %s: no OmniRouter key", field)
         return None
 
     prompt = {

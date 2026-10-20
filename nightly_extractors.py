@@ -196,9 +196,10 @@ async def run_vinted_extractor_diagnostics(config: Config) -> None:
         )
 
     ai_client = AiFilter(
-        api_key=config.openrouter_api_key,
-        models=config.openrouter_models,
+        api_key=config.omnirouter_api_key,
+        models=config.omnirouter_models,
         enabled=True,
+        base_url=config.omnirouter_base_url,
     )
     parser = VintedParser()
     try:

@@ -5,36 +5,15 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OMNIROUTER_URL = "https://omnirouter.li/v1/chat/completions"
 
-# Перевірені на вересень 2026 безкоштовні :free моделі OpenRouter з
-# підтримкою vision (приймають зображення) —
-# https://openrouter.ai/collections/free-models
-#
-# nvidia/nemotron-nano-12b-v2-vl:free прибрано зі списку: станом на
-# 05.09.2026 її вже немає в поточному каталозі free-моделей OpenRouter
-# (вочевидь, видалена з тіру) — замінена на дійсно присутні зараз
-# vision-моделі, відсортовані за якістю в їхньому ж рейтингу.
-#
-# Порядок має значення: спершу якісніші vision-моделі, останнім —
-# openrouter/free (роутер OpenRouter, який сам підбирає доступну free
-# vision-модель) як універсальний fallback, коли всі перелічені вище
-# недоступні/видалені з тіру/вичерпали ліміт. Безкоштовний каталог
-# OpenRouter регулярно змінюється (моделі видаляють без попередження),
-# тому список краще тримати з кількома незалежними кандидатами, а не
-# з однієї моделі.
+# Legacy AI client; retained for compatibility, but points to OmniRouter too.
 DEFAULT_MODELS: tuple[str, ...] = (
-    "minimax/minimax-m3:free",
-    "thinkingmachines/inkling-small:free",
-    "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-    "openrouter/free",
+    "gpt-5-6-luna",
+    "gemini-3-1-flash-lite",
 )
 
-# Безкоштовний тір OpenRouter лімітує запити/хв на кожну модель окремо
-# (офіційно ~20 запитів/хв, 200/день на модель станом на вересень 2026).
-# Після 429 не пробуємо ту саму модель раніше, ніж через цей час —
-# натомість ротуємось на наступну в списку.
+# Після 429 ротуємося на наступну модель зі списку.
 RATE_LIMIT_COOLDOWN_SECONDS = 60.0
 
 # 403 від OpenRouter для конкретної моделі (найчастіше — модель тимчасово
@@ -71,12 +50,12 @@ SYSTEM_PROMPT = (
 
 
 class _RateLimited(Exception):
-    """429 від OpenRouter для конкретної моделі — не помилка сама по собі,
+    """429 від OmniRouter для конкретної моделі — не помилка сама по собі,
     сигнал ротувати на наступну модель і поставити цю в кулдаун."""
 
 
 class _Forbidden(Exception):
-    """403 від OpenRouter для конкретної моделі — модель зараз недоступна
+    """403 від OmniRouter для конкретної моделі — модель зараз недоступна
     для цього ключа/тіру/регіону. Ротуємо і ставимо в довший кулдаун,
     бо причина зазвичай не минається за секунди."""
 
@@ -94,7 +73,7 @@ class _ModelUnavailable(Exception):
 
 
 class AiFilter:
-    """Обгортка над OpenRouter (:free моделі, з ротацією) для бінарної
+    """Обгортка над OmniRouter (з ротацією) для бінарної
     класифікації 'відповідає keywords (і фото) чи ні'. Fail-open: якщо ВСІ
     моделі в списку недоступні (мережа, 4xx, вичерпаний ліміт) — вважаємо
     лот релевантним, щоб не втрачати реальні знахідки через тимчасову
@@ -312,12 +291,12 @@ class AiFilter:
         temperature: float = 0,
     ) -> dict:
         if not self.api_key:
-            raise RuntimeError("OpenRouter API key is not configured")
+            raise RuntimeError("OmniRouter API key is not configured")
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.post(
-                    OPENROUTER_URL,
+                    OMNIROUTER_URL,
                     headers={
                         "Authorization": f"Bearer {self.api_key}",
                         "Content-Type": "application/json",
