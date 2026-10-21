@@ -325,10 +325,10 @@ def _clearly_allowed_collectible(title: str) -> bool:
     return False
 
 
-# OmniRouter model IDs for the configured OpenAI and Gemini providers.
+# OmniRouter model IDs verified against this account's live /models catalog.
 DEFAULT_MODELS: tuple[str, ...] = (
-    "gpt-5-6-luna",
-    "gemini-3-1-flash-lite",
+    "gemini/gemini-3.1-flash-lite",
+    "openrouter/google/gemini-3.1-flash-lite",
 )
 
 # Paid 429: короткий skip + зсув ротації на наступну (у тому ж запиті continue вже миттєвий).

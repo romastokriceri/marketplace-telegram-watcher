@@ -746,7 +746,7 @@ def test_config_env_names(monkeypatch):
             "AI_API_KEY": "omni-key",
             "AI_BASE_URL": "https://omnirouter.li/v1",
             "AI_MODEL": "auto",
-            "AI_MODELS": "gpt-5-6-luna,gemini-3-1-flash-lite",
+            "AI_MODELS": "gemini/gemini-3.1-flash-lite,openrouter/google/gemini-3.1-flash-lite",
             "DEBUG_DUMP_DIR": "debug_dumps",
             "DEBUG_DUMP_ENABLED": "1",
             "DEBUG_CLOUD_ALERTS": "1",
@@ -812,7 +812,10 @@ def test_config_env_names(monkeypatch):
     assert config.ai_filter_enabled is True
     assert config.omnirouter_api_key == "omni-key"
     assert config.omnirouter_base_url == "https://omnirouter.li/v1"
-    assert config.omnirouter_models == ["gpt-5-6-luna", "gemini-3-1-flash-lite"]
+    assert config.omnirouter_models == [
+        "gemini/gemini-3.1-flash-lite",
+        "openrouter/google/gemini-3.1-flash-lite",
+    ]
     assert config.ai_model == "auto"
     assert config.day_start_hour == 7
     assert config.night_start_hour == 23

@@ -130,7 +130,10 @@ def load_config() -> Config:
     if configured_models:
         omnirouter_models = configured_models
     elif ai_model.lower() == "auto":
-        omnirouter_models = ["gpt-5-6-luna", "gemini-3-1-flash-lite"]
+        omnirouter_models = [
+            "gemini/gemini-3.1-flash-lite",
+            "openrouter/google/gemini-3.1-flash-lite",
+        ]
     else:
         omnirouter_models = [ai_model]
     omnirouter_api_key = (

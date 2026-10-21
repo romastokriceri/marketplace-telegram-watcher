@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -12,9 +13,17 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_PROJECT_ROOT_OVERRIDE = os.getenv("OMNIROUTER_DIAGNOSTIC_ROOT", "").strip()
+PROJECT_ROOT = (
+    Path(_PROJECT_ROOT_OVERRIDE)
+    if _PROJECT_ROOT_OVERRIDE
+    else Path(__file__).resolve().parents[2]
+)
 DEFAULT_BASE_URL = "https://omnirouter.li/v1"
-DEFAULT_MODELS = ("gpt-5-6-luna", "gemini-3-1-flash-lite")
+DEFAULT_MODELS = (
+    "gemini/gemini-3.1-flash-lite",
+    "openrouter/google/gemini-3.1-flash-lite",
+)
 
 
 def _load_env_file(path: Path) -> None:
@@ -79,6 +88,34 @@ def _print_http_problem(status: int, body: dict) -> None:
 
 
 def main() -> int:
+    # Windows SSH sessions often use cp1252, which cannot encode the Ukrainian
+    # diagnostics below. Keep remote runs readable instead of crashing early.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List every model returned by OmniRouter without making paid chat requests.",
+    )
+    parser.add_argument(
+        "--base-url",
+        help="Override AI_BASE_URL for this diagnostic run (HTTP is allowed only on loopback).",
+    )
+    parser.add_argument(
+        "--probe-configured",
+        action="store_true",
+        help="Try configured models even if GET /models fails (chat requests may incur cost).",
+    )
+    parser.add_argument(
+        "--search",
+        action="append",
+        default=[],
+        help="With --list-models, show IDs containing this text (repeatable).",
+    )
+    args = parser.parse_args()
+    if args.list_models and args.probe_configured:
+        parser.error("--list-models cannot be combined with --probe-configured")
     env_path = PROJECT_ROOT / ".env"
     print("OmniRouter diagnostic — marketplace-telegram-watcher")
     print(f"Project: {PROJECT_ROOT}")
@@ -92,6 +129,8 @@ def main() -> int:
                or os.getenv("OMNIROUTER_API_KEY", "").strip())
     base_url = (os.getenv("AI_BASE_URL", "").strip()
                 or os.getenv("OMNIROUTER_BASE_URL", DEFAULT_BASE_URL).strip()).rstrip("/")
+    if args.base_url:
+        base_url = args.base_url.strip().rstrip("/")
     ai_model = os.getenv("AI_MODEL", "auto").strip() or "auto"
     model_text = (os.getenv("AI_MODELS", "").strip()
                   or os.getenv("OMNIROUTER_MODELS", "").strip())
@@ -116,10 +155,21 @@ def main() -> int:
     if old_openrouter_key and not api_key:
         print("  Знайдений лише OPENROUTER_API_KEY; цей ключ не використовується для OmniRouter.")
     parsed_base = urlparse(base_url)
-    base_ok = parsed_base.scheme == "https" and bool(parsed_base.netloc) and not parsed_base.username
-    print(f"Gateway: {parsed_base.hostname or '[невалідний URL]'}; HTTPS {'OK' if base_ok else 'ПОМИЛКА'}")
+    loopback_http = parsed_base.scheme == "http" and parsed_base.hostname in {
+        "localhost", "127.0.0.1", "::1"
+    }
+    base_ok = (
+        parsed_base.scheme == "https" and bool(parsed_base.netloc)
+        or loopback_http
+    ) and not parsed_base.username
+    transport = (
+        "HTTP loopback"
+        if loopback_http
+        else f"{parsed_base.scheme.upper()} {'OK' if base_ok else 'ПОМИЛКА'}"
+    )
+    print(f"Gateway: {parsed_base.hostname or '[невалідний URL]'}; {transport}")
     if not base_ok:
-        print("  Що зробити: AI_BASE_URL має бути HTTPS URL, типово https://omnirouter.li/v1.")
+        print("  Що зробити: AI_BASE_URL має бути HTTPS URL або локальний HTTP endpoint (127.0.0.1/localhost).")
         errors += 1
     print(f"AI_MODEL: {ai_model}; моделі для перевірки: {', '.join(models)}")
     if not api_key or not base_ok:
@@ -136,26 +186,49 @@ def main() -> int:
         return 1
     if status != 200:
         _print_http_problem(status, result)
-        print(f"\nПІДСУМОК: gateway відхилив перевірку (HTTP {status}).")
-        return 1
-    data = result.get("data", [])
-    if not isinstance(data, list) or not data:
-        print("  ПОМИЛКА: API відповів 200, але не повернув список моделей у data[].")
-        print("  Перевірте сумісність відповіді OmniRouter та доступ API key до каталогу.")
-        return 1
-    available = {
-        item.get("id")
-        for item in data
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    } if isinstance(data, list) else set()
-    print(f"  OK: ключ прийнятий; API повернув {len(available)} model ID.")
-    print("  Далі буде по одному короткому запиту на кожен доступний model ID (можлива оплата).")
+        errors += 1
+        if not args.probe_configured:
+            print(f"\nПІДСУМОК: gateway відхилив перевірку (HTTP {status}).")
+            return 1
+        print("  Продовжую перевірку налаштованих моделей за --probe-configured.")
+        available: set[str] = set()
+    else:
+        data = result.get("data", [])
+        if not isinstance(data, list) or not data:
+            print("  ПОМИЛКА: API відповів 200, але не повернув список моделей у data[].")
+            print("  Перевірте сумісність відповіді OmniRouter та доступ API key до каталогу.")
+            return 1
+        available = {
+            item.get("id")
+            for item in data
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        print(f"  OK: ключ прийнятий; API повернув {len(available)} model ID.")
+        print("  Доступні моделі:")
+        shown = sorted(
+            (
+                model_id for model_id in available
+                if not args.search
+                or any(term.casefold() in model_id.casefold() for term in args.search)
+            ),
+            key=str.casefold,
+        )
+        for model_id in shown:
+            print(f"    {model_id}")
+        if args.search:
+            print(f"  Показано {len(shown)} ID за фільтром; повний каталог: {len(available)}.")
+        if args.list_models:
+            print("\nРежим --list-models: live chat-запити не виконувалися.")
+            return 0
+    print("\nДалі буде по одному короткому запиту для налаштованих моделей (можлива оплата).")
 
     for model in models:
         if available and model not in available:
             print(f"  МОДЕЛЬ {model}: НЕМАЄ у відповіді /models — перевірте точний ID/доступ.")
             errors += 1
-            continue
+            if not args.probe_configured:
+                continue
+            print("  Пробую ID попри відсутність у каталозі через --probe-configured.")
         print(f"\n2) Короткий live chat-completion: {model}")
         started = time.monotonic()
         try:
