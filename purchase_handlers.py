@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import html
 import logging
+import time
+from dataclasses import replace
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import CallbackQueryHandler, ContextTypes
@@ -102,7 +104,19 @@ def _intent_summary(intent: purchase_intents.PurchaseIntent) -> str:
 def _resolve_prep_chat_id(
     config: Config, requester: int, intent: purchase_intents.PurchaseIntent
 ) -> tuple[int | None, str]:
-    from vinted_actor import _domain_from_item_url, resolve_buyer_chat_id
+    from vinted_actor import (
+        _domain_from_item_url,
+        local_checkout_mode_enabled,
+        resolve_buyer_chat_id,
+        resolve_local_buyer_chat_id,
+    )
+
+    if local_checkout_mode_enabled():
+        return resolve_local_buyer_chat_id(
+            requester,
+            owner_chat_id=config.owner_chat_id,
+            owner_client_chat_id=config.owner_client_chat_id,
+        )
 
     domain = _domain_from_item_url(intent.url)
     return resolve_buyer_chat_id(
@@ -112,6 +126,23 @@ def _resolve_prep_chat_id(
         owner_client_chat_id=config.owner_client_chat_id,
         domain=domain,
     )
+
+
+def _timing_summary(result: vinted_actor.PrepareCheckoutResult) -> str:
+    if not result.elapsed_ms:
+        return ""
+    slowest = None
+    for stage in result.timings:
+        try:
+            duration = int(stage.get("duration_ms", 0))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if slowest is None or duration > slowest[1]:
+            slowest = (str(stage.get("name") or "етап"), duration)
+    total = result.elapsed_ms / 1_000
+    if slowest is None:
+        return f"\n\n⏱ Checkout: {total:.1f} с"
+    return f"\n\n⏱ Checkout: {total:.1f} с · найдовше: {slowest[0]} ({slowest[1] / 1_000:.1f} с)"
 
 
 def _prefs_status_block(
@@ -147,7 +178,7 @@ async def _run_vinted_prep(
     status_thread_id: int | None = None,
 ) -> None:
     config: Config = context.application.bot_data["config"]
-    if not config.accounts_encryption_key:
+    if not config.accounts_encryption_key and not vinted_actor.local_checkout_mode_enabled():
         text = (
             "❌ ACCOUNTS_ENCRYPTION_KEY не заданий — неможливо завантажити Vinted-сесію."
         )
@@ -166,15 +197,29 @@ async def _run_vinted_prep(
         )
         return
 
+    prep_started = time.perf_counter()
     result = await vinted_actor.prepare_checkout(
         chat_id,
         intent.url,
-        config.accounts_encryption_key,
+        config.accounts_encryption_key or "",
         config.accounts_db_path,
         headless=True,
         click_pay=False,
         prefs_db_path=config.checkout_prefs_db_path,
         checkout_id=str(intent.id),
+    )
+    prep_elapsed_ms = round((time.perf_counter() - prep_started) * 1_000)
+    result = replace(
+        result,
+        elapsed_ms=max(result.elapsed_ms, prep_elapsed_ms),
+        timings=result.timings
+        + (
+            {
+                "name": "server_checkout_request",
+                "duration_ms": prep_elapsed_ms,
+                "outcome": "ok",
+            },
+        ),
     )
 
     # Never present the listing URL as a payment URL. This is a second guard
@@ -194,6 +239,7 @@ async def _run_vinted_prep(
             f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}\n"
             f"{intent.price:g} {html.escape(intent.currency)}\n\n"
             f"{html.escape(result.message)}\n\n"
+            f"{html.escape(_timing_summary(result))}"
             + (
                 "Checkout відкритий у Chrome на Mac. Перевірте суму, доставку й "
                 "картку там; Pay і 3DS виконує людина безпосередньо у браузері."
@@ -232,7 +278,17 @@ async def _run_vinted_prep(
         )
         return
 
-    purchase_intents.mark_failed(intent.id, config.purchase_intents_db_path)
+    human_retry = (
+        result.code == "datadome_challenge"
+        and vinted_actor.local_checkout_mode_enabled()
+        and intent.requester_chat_id is not None
+    )
+    if human_retry:
+        purchase_intents.mark_awaiting_confirm(
+            intent.id, intent.requester_chat_id, config.purchase_intents_db_path
+        )
+    else:
+        purchase_intents.mark_failed(intent.id, config.purchase_intents_db_path)
     if result.ok and result.checkout_url and not checkout_ready:
         result_message = (
             "Playwright повідомив про checkout, але Vinted повернув URL сторінки лоту. "
@@ -248,7 +304,26 @@ async def _run_vinted_prep(
     # A failed checkout must never look like a successful Buy action that
     # simply opens the listing. Show the failure details without a listing CTA.
     fail += "\n\nПридбання не підготовлено. Перехід на сторінку оголошення не виконано."
-    markup = None
+    fail += _timing_summary(result)
+    markup = (
+        InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🔄 Перевірити після ручної перевірки",
+                        callback_data=f"buy:retry:{intent.id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "❌ Скасувати checkout", callback_data=f"buy:no:{intent.id}"
+                    )
+                ],
+            ]
+        )
+        if human_retry
+        else None
+    )
     if status_message_id:
         try:
             await context.bot.edit_message_text(
@@ -295,7 +370,15 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     requester = update.effective_user.id if update.effective_user else 0
 
-    if action in {"prep", "ask", "yes", "pay"} and intent.platform.lower() != "vinted":
+    if action == "retry":
+        if intent.requester_chat_id and intent.requester_chat_id != requester:
+            await query.answer("Повторити може лише той, хто запустив checkout.", show_alert=True)
+            return
+        # This is intentionally human-triggered after the person completes the
+        # challenge in visible Chrome. The bot never accepts or solves CAPTCHA.
+        action = "prep"
+
+    if action in {"prep", "ask", "yes", "pay", "retry"} and intent.platform.lower() != "vinted":
         await query.answer(
             "eBay-покупку та sniping вимкнено. Відкрийте лот на eBay вручну.",
             show_alert=True,

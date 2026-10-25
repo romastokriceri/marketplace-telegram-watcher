@@ -3,7 +3,11 @@ from __future__ import annotations
 import pytest
 
 from purchase_handlers import _pay_keyboard
-from vinted_actor import _prepare_checkout_on_mac, local_checkout_mode_enabled
+from vinted_actor import (
+    _prepare_checkout_on_mac,
+    local_checkout_mode_enabled,
+    resolve_local_buyer_chat_id,
+)
 
 
 def test_local_checkout_mode_is_explicit(monkeypatch):
@@ -44,6 +48,9 @@ async def test_mac_agent_prepare_returns_only_a_parked_local_checkout(monkeypatc
                 "message": "Ready in local Chrome.",
                 "checkout_id": "intent-123",
                 "domain": "de",
+                "trace_id": "intent-123",
+                "elapsed_ms": 321,
+                "timings": [{"name": "item_navigation", "duration_ms": 123, "outcome": "ok"}],
             },
         )
         result = await _prepare_checkout_on_mac(
@@ -59,6 +66,24 @@ async def test_mac_agent_prepare_returns_only_a_parked_local_checkout(monkeypatc
     assert result.local_browser is True
     assert result.checkout_url == ""
     assert result.checkout_id == "intent-123"
+    assert result.elapsed_ms == 321
+    assert result.timings[0]["name"] == "item_navigation"
+
+
+def test_local_buyer_requires_explicit_binding_for_multiple_owners(monkeypatch):
+    monkeypatch.delenv("VINTED_BUYER_CHAT_ID", raising=False)
+    buyer, reason = resolve_local_buyer_chat_id(
+        11, owner_chat_id=12, owner_client_chat_id=13
+    )
+    assert buyer is None
+    assert "VINTED_BUYER_CHAT_ID" in reason
+
+    monkeypatch.setenv("VINTED_BUYER_CHAT_ID", "13")
+    buyer, reason = resolve_local_buyer_chat_id(
+        11, owner_chat_id=12, owner_client_chat_id=13
+    )
+    assert buyer == 13
+    assert reason == "ok"
 
 
 @pytest.mark.asyncio

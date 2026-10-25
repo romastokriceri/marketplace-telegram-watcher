@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from checkout.timing import CheckoutTrace
 from vinted_antibot import html_looks_like_hard_challenge
 from vinted_checkout_selectors import BUY_BUTTON_SELECTORS, PAY_SCREEN_SELECTORS
 
@@ -62,6 +63,13 @@ def _shots_dir() -> Path:
     return Path.home() / "Library" / "Logs" / "marketplace-vinted" / "shots"
 
 
+def _timings_path() -> Path:
+    configured = os.getenv("MAC_VINTED_TIMINGS_PATH", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / "Library" / "Logs" / "marketplace-vinted" / "checkout-timings.jsonl"
+
+
 def _timeout_ms(name: str, default: int) -> int:
     try:
         return max(1_000, int(os.getenv(name, str(default))))
@@ -81,6 +89,10 @@ class PrepareRequest(BaseModel):
     item_url: str = Field(min_length=20, max_length=1_500)
 
 
+class ProbeRequest(PrepareRequest):
+    """Read-only browser diagnostic: navigation only, never clicks Buy."""
+
+
 class PrepareResponse(BaseModel):
     ok: bool
     code: str
@@ -88,6 +100,9 @@ class PrepareResponse(BaseModel):
     checkout_id: str | None = None
     domain: str | None = None
     screenshot_saved: bool = False
+    trace_id: str = ""
+    elapsed_ms: int = 0
+    timings: list[dict[str, object]] = Field(default_factory=list)
 
 
 class MacVintedAgent:
@@ -211,10 +226,38 @@ class MacVintedAgent:
         except Exception:
             return False
 
-    async def prepare(self, request: PrepareRequest) -> PrepareResponse:
+    def _response(
+        self,
+        trace: CheckoutTrace,
+        *,
+        ok: bool,
+        code: str,
+        message: str,
+        **kwargs,
+    ) -> PrepareResponse:
+        trace.persist(_timings_path(), result_code=code)
+        return PrepareResponse(
+            ok=ok,
+            code=code,
+            message=message,
+            trace_id=trace.trace_id,
+            elapsed_ms=trace.elapsed_ms,
+            timings=trace.stages(),
+            **kwargs,
+        )
+
+    async def probe(self, request: ProbeRequest) -> PrepareResponse:
+        """Measure the real browser path without advancing an order state.
+
+        The probe deliberately does not dismiss gates, click Buy, select a
+        delivery point, or touch Pay. It is safe for a randomly selected
+        listing that has already been posted by this bot.
+        """
+        trace = CheckoutTrace(request.request_id, kind="probe")
         domain = domain_from_item_url(request.item_url)
         if not domain:
-            return PrepareResponse(
+            return self._response(
+                trace,
                 ok=False,
                 code="invalid_item_url",
                 message="Потрібен HTTPS URL лота на підтримуваному Vinted-домені.",
@@ -222,7 +265,96 @@ class MacVintedAgent:
 
         async with self._lock:
             if self._pending is not None and not self._pending.page.is_closed():
-                return PrepareResponse(
+                return self._response(
+                    trace,
+                    ok=False,
+                    code="checkout_busy",
+                    message="На Mac вже відкритий checkout; probe не торкався браузера.",
+                    checkout_id=self._pending.checkout_id,
+                    domain=self._pending.domain,
+                )
+            page = None
+            try:
+                with trace.stage("browser_context"):
+                    context = await self._context(domain)
+                    page = await context.new_page()
+                    page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
+                with trace.stage("item_navigation"):
+                    response = await page.goto(
+                        request.item_url,
+                        wait_until="domcontentloaded",
+                        timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
+                    )
+                with trace.stage("challenge_check"):
+                    html = await page.content()
+                    status = getattr(response, "status", None)
+                    challenge = html_looks_like_hard_challenge(html) or status == 403
+                with trace.stage("screenshot"):
+                    shot = await self._screenshot(page, f"probe_{request.request_id}")
+                if challenge:
+                    return self._response(
+                        trace,
+                        ok=False,
+                        code="datadome_challenge",
+                        message="Vinted показав anti-bot перевірку під час read-only probe. Buy не натиснуто.",
+                        domain=domain,
+                        screenshot_saved=shot,
+                    )
+                if status == 401:
+                    return self._response(
+                        trace,
+                        ok=False,
+                        code="login_required",
+                        message="У локальному Chrome потрібен вхід у Vinted. Buy не натиснуто.",
+                        domain=domain,
+                        screenshot_saved=shot,
+                    )
+                if status == 404:
+                    return self._response(
+                        trace,
+                        ok=False,
+                        code="item_unavailable",
+                        message="Випадковий тестовий лот уже недоступний. Buy не натиснуто.",
+                        domain=domain,
+                        screenshot_saved=shot,
+                    )
+                return self._response(
+                    trace,
+                    ok=True,
+                    code="probe_ready",
+                    message="Read-only probe завершено: лот відкрито у локальному Chrome, Buy не натиснуто.",
+                    domain=domain,
+                    screenshot_saved=shot,
+                )
+            except Exception as exc:
+                logger.exception("Mac Vinted probe failed domain=%s", domain)
+                return self._response(
+                    trace,
+                    ok=False,
+                    code="browser_error",
+                    message=f"Локальний Chrome не зміг виконати probe ({type(exc).__name__}).",
+                    domain=domain,
+                    screenshot_saved=bool(page and await self._screenshot(page, f"probe_{request.request_id}")),
+                )
+            finally:
+                if page is not None and not page.is_closed():
+                    await page.close()
+
+    async def prepare(self, request: PrepareRequest) -> PrepareResponse:
+        trace = CheckoutTrace(request.request_id, kind="prepare")
+        domain = domain_from_item_url(request.item_url)
+        if not domain:
+            return self._response(
+                trace,
+                ok=False,
+                code="invalid_item_url",
+                message="Потрібен HTTPS URL лота на підтримуваному Vinted-домені.",
+            )
+
+        async with self._lock:
+            if self._pending is not None and not self._pending.page.is_closed():
+                return self._response(
+                    trace,
                     ok=False,
                     code="checkout_busy",
                     message="На Mac вже відкритий інший checkout. Завершіть або закрийте його у Chrome.",
@@ -232,27 +364,33 @@ class MacVintedAgent:
             self._pending = None
             page = None
             try:
-                context = await self._context(domain)
-                page = context.pages[0] if context.pages else await context.new_page()
+                with trace.stage("browser_context"):
+                    context = await self._context(domain)
+                    page = context.pages[0] if context.pages else await context.new_page()
                 page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
-                response = await page.goto(
-                    request.item_url,
-                    wait_until="domcontentloaded",
-                    timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
-                )
-                html = await page.content()
+                with trace.stage("item_navigation"):
+                    response = await page.goto(
+                        request.item_url,
+                        wait_until="domcontentloaded",
+                        timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
+                    )
+                with trace.stage("challenge_check"):
+                    html = await page.content()
                 status = getattr(response, "status", None)
-                shot = await self._screenshot(page, request.request_id)
+                with trace.stage("initial_screenshot"):
+                    shot = await self._screenshot(page, request.request_id)
                 if html_looks_like_hard_challenge(html) or status == 403:
-                    return PrepareResponse(
+                    return self._response(
+                        trace,
                         ok=False,
                         code="datadome_challenge",
-                        message="Vinted показав anti-bot перевірку. Checkout не просували.",
+                        message="Vinted показав anti-bot перевірку. Chrome лишився відкритим на Mac: пройдіть її вручну там, потім натисніть «Купити» ще раз. Checkout не просували.",
                         domain=domain,
                         screenshot_saved=shot,
                     )
                 if status == 401:
-                    return PrepareResponse(
+                    return self._response(
+                        trace,
                         ok=False,
                         code="login_required",
                         message="У локальному Chrome потрібен вхід у Vinted.",
@@ -260,7 +398,8 @@ class MacVintedAgent:
                         screenshot_saved=shot,
                     )
                 if status == 404:
-                    return PrepareResponse(
+                    return self._response(
+                        trace,
                         ok=False,
                         code="item_unavailable",
                         message="Лот Vinted більше недоступний.",
@@ -268,12 +407,15 @@ class MacVintedAgent:
                         screenshot_saved=shot,
                     )
 
-                await self._dismiss_gates(page)
-                checkout_page = await self._click_buy(
-                    page, _timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000)
-                )
+                with trace.stage("consent_gate"):
+                    await self._dismiss_gates(page)
+                with trace.stage("buy_click"):
+                    checkout_page = await self._click_buy(
+                        page, _timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000)
+                    )
                 if checkout_page is None:
-                    return PrepareResponse(
+                    return self._response(
+                        trace,
                         ok=False,
                         code="buy_not_found",
                         message="Не знайдено кнопку Buy. Лот міг зникнути або Vinted змінив UI.",
@@ -281,23 +423,28 @@ class MacVintedAgent:
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
                 page = checkout_page
-                await self._click_non_payment_continue(page)
-                html = await page.content()
+                with trace.stage("checkout_continue"):
+                    await self._click_non_payment_continue(page)
+                with trace.stage("checkout_challenge_check"):
+                    html = await page.content()
                 if html_looks_like_hard_challenge(html):
-                    return PrepareResponse(
+                    return self._response(
+                        trace,
                         ok=False,
                         code="datadome_challenge",
-                        message="Vinted показав anti-bot перевірку під час checkout. Pay не натиснуто.",
+                        message="Vinted показав anti-bot перевірку під час checkout. Chrome лишився відкритим на Mac: пройдіть її вручну там, потім натисніть «Купити» ще раз. Pay не натиснуто.",
                         domain=domain,
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
-                pay_selector = await self._first_visible(
-                    page,
-                    PAY_SCREEN_SELECTORS,
-                    _timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000),
-                )
+                with trace.stage("pay_screen_wait"):
+                    pay_selector = await self._first_visible(
+                        page,
+                        PAY_SCREEN_SELECTORS,
+                        _timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000),
+                    )
                 if not pay_selector:
-                    return PrepareResponse(
+                    return self._response(
+                        trace,
                         ok=False,
                         code="pay_screen_not_found",
                         message="Після Buy не знайдено екран Pay. Pay не натиснуто.",
@@ -310,7 +457,8 @@ class MacVintedAgent:
                 # browser data back to the server.
                 checkout_id = request.request_id
                 self._pending = ParkedCheckout(checkout_id, domain, page)
-                return PrepareResponse(
+                return self._response(
+                    trace,
                     ok=True,
                     code="checkout_ready",
                     message="Checkout готовий у локальному Chrome на Mac. Перевірте доставку, суму й картку; Pay/3DS робить людина.",
@@ -320,7 +468,8 @@ class MacVintedAgent:
                 )
             except Exception as exc:
                 logger.exception("Mac Vinted prepare failed domain=%s", domain)
-                return PrepareResponse(
+                return self._response(
+                    trace,
                     ok=False,
                     code="browser_error",
                     message=f"Локальний Chrome не зміг підготувати checkout ({type(exc).__name__}).",
@@ -366,6 +515,15 @@ async def prepare_checkout(
 ) -> PrepareResponse:
     _verify_secret(x_mac_agent_secret)
     return await agent.prepare(payload)
+
+
+@app.post("/v1/probe", response_model=PrepareResponse)
+async def probe_checkout(
+    payload: ProbeRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> PrepareResponse:
+    _verify_secret(x_mac_agent_secret)
+    return await agent.probe(payload)
 
 
 @app.post("/v1/cancel/{checkout_id}")

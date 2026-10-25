@@ -116,6 +116,34 @@ def get_intent(intent_id: int, db_path: str = DEFAULT_DB_PATH) -> PurchaseIntent
     return _from_row(row) if row else None
 
 
+def random_recent_vinted_intent(
+    *,
+    max_age_hours: float = 24.0,
+    db_path: str = DEFAULT_DB_PATH,
+) -> PurchaseIntent | None:
+    """Choose an already posted Vinted lot for a read-only browser probe.
+
+    The selector never creates a search request and callers must use the
+    agent's ``/v1/probe`` endpoint, which never clicks Buy.
+    """
+    init_db(db_path)
+    cutoff = time.time() - max(0.0, max_age_hours) * 3_600
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT * FROM purchase_intents
+            WHERE lower(platform) = 'vinted'
+              AND url LIKE 'https://%/items/%'
+              AND created_at >= ?
+            ORDER BY RANDOM()
+            LIMIT 1
+            """,
+            (cutoff,),
+        ).fetchone()
+    return _from_row(row) if row else None
+
+
 def mark_awaiting_confirm(
     intent_id: int, requester_chat_id: int, db_path: str = DEFAULT_DB_PATH
 ) -> PurchaseIntent | None:

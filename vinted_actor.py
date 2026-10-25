@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,6 +132,32 @@ def resolve_buyer_chat_id(
     return None, _NO_SESSION_HINT
 
 
+def resolve_local_buyer_chat_id(
+    requester_id: int,
+    *,
+    owner_chat_id: int | None = None,
+    owner_client_chat_id: int | None = None,
+) -> tuple[int | None, str]:
+    """Return the explicitly configured owner of the one attached Mac.
+
+    A local Mac profile deliberately has no server-side Vinted session.  The
+    explicit environment binding avoids silently using a different person's
+    browser when a group contains several buyers.
+    """
+    configured = (os.getenv("VINTED_BUYER_CHAT_ID") or "").strip()
+    if configured.isdigit() and int(configured) > 0:
+        return int(configured), "ok"
+    if owner_chat_id and owner_client_chat_id and owner_chat_id == owner_client_chat_id:
+        return int(owner_chat_id), "ok"
+    if owner_chat_id and not owner_client_chat_id:
+        return int(owner_chat_id), "ok"
+    return (
+        None,
+        "Для локального Mac checkout задайте VINTED_BUYER_CHAT_ID — Telegram ID "
+        "людини, чий Vinted відкритий на цьому Mac. Checkout зупинено.",
+    )
+
+
 @dataclass(frozen=True)
 class SessionCheckResult:
     ok: bool
@@ -149,6 +176,10 @@ class PrepareCheckoutResult:
     persistent_browser: bool = False
     checkout_id: str = ""
     local_browser: bool = False
+    code: str = ""
+    trace_id: str = ""
+    elapsed_ms: int = 0
+    timings: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -518,6 +549,7 @@ async def _prepare_checkout_on_mac(
             "MAC_CHECKOUT_URL=http://127.0.0.1:PORT і MAC_AGENT_SECRET. "
             "Оплату не запускали.",
         )
+    started = time.perf_counter()
     try:
         timeout = httpx.Timeout(35.0, connect=5.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -551,8 +583,27 @@ async def _prepare_checkout_on_mac(
         return PrepareCheckoutResult(False, domain, "", "Mac-agent повернув некоректну відповідь.")
     result_domain = str(payload.get("domain") or domain)
     message = str(payload.get("message") or "Mac-agent не повернув деталі.")
+    code = str(payload.get("code") or "")
+    trace_id = str(payload.get("trace_id") or checkout_id)
+    try:
+        elapsed_ms = max(0, int(payload.get("elapsed_ms") or 0))
+    except (TypeError, ValueError):
+        elapsed_ms = 0
+    raw_timings = payload.get("timings")
+    timings = tuple(item for item in raw_timings if isinstance(item, dict)) if isinstance(raw_timings, list) else ()
+    roundtrip_ms = round((time.perf_counter() - started) * 1_000)
+    timings += ({"name": "server_to_mac_roundtrip", "duration_ms": roundtrip_ms, "outcome": "ok"},)
     if not payload.get("ok"):
-        return PrepareCheckoutResult(False, result_domain, "", message)
+        return PrepareCheckoutResult(
+            False,
+            result_domain,
+            "",
+            message,
+            code=code,
+            trace_id=trace_id,
+            elapsed_ms=max(elapsed_ms, roundtrip_ms),
+            timings=timings,
+        )
     agent_checkout_id = str(payload.get("checkout_id") or "")
     if not agent_checkout_id:
         return PrepareCheckoutResult(False, result_domain, "", "Mac-agent не повернув ID checkout.")
@@ -564,6 +615,62 @@ async def _prepare_checkout_on_mac(
         persistent_browser=True,
         checkout_id=agent_checkout_id,
         local_browser=True,
+        code=code,
+        trace_id=trace_id,
+        elapsed_ms=max(elapsed_ms, roundtrip_ms),
+        timings=timings,
+    )
+
+
+async def probe_checkout_on_mac(
+    *, item_url: str, request_id: str | None = None
+) -> PrepareCheckoutResult:
+    """Read-only local Chrome timing probe. It never presses Buy or Pay."""
+    domain = _domain_from_item_url(item_url)
+    if not domain:
+        return PrepareCheckoutResult(False, "", "", "Потрібен HTTPS URL лота Vinted.")
+    agent_url, secret = _mac_agent_settings()
+    if not agent_url or not secret:
+        return PrepareCheckoutResult(
+            False,
+            domain,
+            "",
+            "Локальний Mac checkout не налаштований: MAC_CHECKOUT_URL і MAC_AGENT_SECRET.",
+        )
+    trace_id = request_id or f"probe-{uuid.uuid4().hex}"
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=5.0)) as client:
+            response = await client.post(
+                f"{agent_url}/v1/probe",
+                headers={"X-Mac-Agent-Secret": secret},
+                json={"request_id": trace_id, "item_url": item_url},
+            )
+        payload = response.json() if response.status_code == 200 else {}
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Mac checkout probe unavailable domain=%s: %s", domain, type(exc).__name__)
+        return PrepareCheckoutResult(
+            False, domain, "", "Mac-agent недоступний; probe не виконував Buy."
+        )
+    if not isinstance(payload, dict):
+        return PrepareCheckoutResult(False, domain, "", "Mac-agent повернув некоректну probe-відповідь.")
+    raw_timings = payload.get("timings")
+    timings = tuple(item for item in raw_timings if isinstance(item, dict)) if isinstance(raw_timings, list) else ()
+    roundtrip_ms = round((time.perf_counter() - started) * 1_000)
+    timings += ({"name": "server_to_mac_roundtrip", "duration_ms": roundtrip_ms, "outcome": "ok"},)
+    try:
+        elapsed_ms = max(0, int(payload.get("elapsed_ms") or 0))
+    except (TypeError, ValueError):
+        elapsed_ms = 0
+    return PrepareCheckoutResult(
+        bool(payload.get("ok")),
+        str(payload.get("domain") or domain),
+        "",
+        str(payload.get("message") or "Mac-agent не повернув деталі."),
+        code=str(payload.get("code") or ""),
+        trace_id=str(payload.get("trace_id") or trace_id),
+        elapsed_ms=max(elapsed_ms, roundtrip_ms),
+        timings=timings,
     )
 
 
@@ -974,6 +1081,15 @@ async def prepare_checkout(
             f"Регіон не збігається: посилання веде на Vinted {url_domain}, а вибрано {requested_domain}. Checkout зупинено.",
         )
     prefer = url_domain
+    # In local mode, the visible Mac Chrome owns Vinted login/cookies. The
+    # server intentionally has neither and must not demand accounts.db.
+    if local_checkout_mode_enabled():
+        return await _prepare_checkout_on_mac(
+            item_url=item_url,
+            domain=prefer,
+            checkout_id=str(checkout_id or f"mac-{uuid.uuid4().hex}"),
+        )
+
     sessions = [
         s
         for s in sessions_db.list_sessions(chat_id, sessions_db.PLATFORM_VINTED, db_path)
@@ -999,15 +1115,6 @@ async def prepare_checkout(
             prefer,
             "",
             "Не вдалося однозначно визначити регіон Vinted. Checkout зупинено.",
-        )
-
-    # The buyer-Mac flow deliberately owns login, cookies, delivery and the
-    # payment UI on the residential device. Do not export server session data.
-    if local_checkout_mode_enabled():
-        return await _prepare_checkout_on_mac(
-            item_url=item_url,
-            domain=target.domain,
-            checkout_id=str(checkout_id or f"mac-{uuid.uuid4().hex}"),
         )
 
     storage_state = sessions_db.load_blob(
