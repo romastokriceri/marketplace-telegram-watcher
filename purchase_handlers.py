@@ -6,6 +6,7 @@ Buy → persistent checkout. A second Telegram confirmation starts Pay.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import time
@@ -221,6 +222,21 @@ async def _run_vinted_prep(
             },
         ),
     )
+    try:
+        import checkout_metrics
+
+        await asyncio.to_thread(
+            checkout_metrics.record_attempt,
+            trace_id=result.trace_id or str(intent.id),
+            code=result.code or ("checkout_ready" if result.ok else "unknown_failure"),
+            ok=result.ok,
+            elapsed_ms=result.elapsed_ms,
+            timings=result.timings,
+            db_path=config.checkout_metrics_db_path,
+        )
+    except Exception:
+        # Metrics must never make a real checkout slower or fail.
+        logger.exception("Could not record Vinted checkout timing")
 
     # Never present the listing URL as a payment URL. This is a second guard
     # in the Telegram layer in case an actor/provider returns a false-positive

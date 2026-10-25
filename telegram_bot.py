@@ -2505,6 +2505,63 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.effective_message.reply_text(text, parse_mode="HTML")
 
 
+def _format_checkout_stats_html(summary, *, hours: float) -> str:
+    def seconds(value: int | None) -> str:
+        return "—" if value is None else f"{value / 1_000:.1f} с"
+
+    if not summary.total:
+        return (
+            f"⏱ <b>Vinted checkout, останні {hours:g} год</b>\n"
+            "Спроб ще немає. Метрики з’являться після першого натискання «Придбати»."
+        )
+    lines = [
+        f"⏱ <b>Vinted checkout, останні {hours:g} год</b>",
+        f"Спроб: {summary.total} · до Pay: {summary.ready} · CAPTCHA: {summary.captcha}",
+        f"Медіана: {seconds(summary.median_ms)} · p95: {seconds(summary.p95_ms)}",
+    ]
+    if summary.stages:
+        lines.extend(["", "<b>Найповільніші етапи</b>"])
+        for index, stage in enumerate(summary.stages, start=1):
+            lines.append(
+                f"{index}. <code>{html.escape(stage.name)}</code> — "
+                f"середнє {stage.average_ms / 1_000:.1f} с · "
+                f"p95 {stage.p95_ms / 1_000:.1f} с · n={stage.samples}"
+            )
+    failures = [(code, count) for code, count in summary.codes if code != "checkout_ready"]
+    if failures:
+        lines.extend(["", "<b>Причини незавершених спроб</b>"])
+        lines.extend(f"• <code>{html.escape(code)}</code>: {count}" for code, count in failures)
+    return "\n".join(lines)
+
+
+async def checkout_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only aggregate, intentionally without browser or buyer data."""
+    config: Config = context.application.bot_data["config"]
+    caller = update.effective_user.id if update.effective_user else None
+    caller_access = access.get_user(caller, config.access_db_path) if caller else None
+    if caller_access is None or caller_access.role not in ADMIN_ROLES:
+        await update.effective_message.reply_text("Ця команда доступна лише власникам.")
+        return
+    try:
+        hours = float(context.args[0]) if context.args else 24.0
+    except ValueError:
+        await update.effective_message.reply_text("Формат: /checkout_stats [години від 0.25 до 720]")
+        return
+    if not 0.25 <= hours <= 720:
+        await update.effective_message.reply_text("Вкажи період від 0.25 до 720 годин.")
+        return
+    import checkout_metrics
+
+    summary = await asyncio.to_thread(
+        checkout_metrics.summarize,
+        hours=hours,
+        db_path=config.checkout_metrics_db_path,
+    )
+    await update.effective_message.reply_text(
+        _format_checkout_stats_html(summary, hours=hours), parse_mode="HTML"
+    )
+
+
 async def whoami_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     username = _telegram_username(update)
@@ -2602,9 +2659,11 @@ def build_application(config: Config) -> Application:
     import purchase_intents
     import purchase_handlers
     import snipe_handlers
+    import checkout_metrics
 
     checkout_prefs.init_db(config.checkout_prefs_db_path)
     purchase_intents.init_db(config.purchase_intents_db_path)
+    checkout_metrics.init_db(config.checkout_metrics_db_path)
 
     # сідимо owner / owner_client з .env при кожному старті
     access.ensure_seed_user(config.owner_chat_id, "owner", "owner", config.access_db_path)
@@ -2620,6 +2679,7 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("pause_tag", pause_tag_command))
     application.add_handler(CommandHandler("remove", remove_command))
     application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("checkout_stats", checkout_stats_command))
     application.add_handler(CommandHandler("whoami", whoami_command))
     application.add_handler(CommandHandler("require_pets", require_pets_command))
     application.add_handler(CommandHandler("ai_filter", ai_filter_command))

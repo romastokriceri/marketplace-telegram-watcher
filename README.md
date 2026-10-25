@@ -159,15 +159,31 @@ compose-файли в `.gitignore`); на Windows-сервері — NSSM / Task
 
 ```text
 /start [інвайт]     реєстрація; з кодом — клон активних watches інвайтера
+/help               показати стартове меню та довідку
 /whoami             chat_id
-/list /pause /resume /pause_tag /remove
+/list               мої активні та призупинені підписки
+/pause <id>         призупинити свою підписку
+/resume <id>        відновити свою підписку
+/pause_tag <назва>  призупинити всі свої підписки з тегом
+/remove <id>        видалити свою підписку
 /stats              RPM зараз + found/posted/AI за 24 год
 /ai_filter [on|off] персональний AI (кнопка «AI-фільтр» у меню теж)
 /ai_filter_tags     AI по окремих тегах
 /require_pets <id>  Kleinanzeigen: лише «тварини дозволені»
-/approve_extractor <id>   адмін: затвердити AI-пропозицію екстрактора
-/diagnose_extractors      адмін: одразу прогнати нічну діагностику (аліас /nightly)
-/register_topic …         адмін: прив’язка теми супергрупи
+/snipes             історичні/збережені eBay auction intents; нові ставки UI не створює
+
+# Лише owner / owner_client
+/checkout_stats [години]  Vinted checkout: медіана/p95, CAPTCHA, повільні етапи; типово 24 год
+/vinted_proxies           стан ручного Vinted proxy pool
+/vinted_proxies test      HTTPS-перевірка кожного IP
+/vinted_proxies upload    очікувати .txt з host:port:user:pass
+/vinted_proxies clear     стерти ручний список
+/vinted_proxies cancel    скасувати очікування .txt
+/diagnose_extractors      одразу запустити діагностику Vinted + Kleinanzeigen
+/nightly                  аліас /diagnose_extractors
+/silence_check            примусова перевірка тиші постингу
+/approve_extractor <id>   затвердити запропонований extractor/selector
+/register_topic <тип> <owner_chat_id>  прив’язати тему супергрупи
 ```
 
 Watch також створюється вставкою URL пошуку (Vinted / eBay / Kleinanzeigen).
@@ -210,6 +226,38 @@ Watch також створюється вставкою URL пошуку (Vinte
    після «Придбати» Buy → checkout у постійному браузері; окреме підтвердження
    в Telegram запускає Pay. 3DS/банківське підтвердження лишається людині.
 4. `purchase_intents` + Telegram Confirm / Cancel.
+
+### Локальний Mac checkout і таймінги
+
+Якщо `CHECKOUT_MODE=local_playwright`, сервер надсилає до Mac-agent лише
+URL лота та не передає cookies, адресу чи карткові дані. Agent відкриває
+видимий **Google Chrome** автоматично лише після натискання `Придбати` в
+Telegram. Це не фонове відкриття браузера від звичайного Vinted-полінгу.
+
+Для цього одночасно потрібні `scripts/mac_home_proxy.sh start` і
+`scripts/mac_vinted_agent.sh`; перший тримає reverse proxy та agent tunnel,
+другий слухає тільки `127.0.0.1:43128` на Mac. CAPTCHA/Datadome не
+розв’язується ботом: Chrome лишається відкритим, людина проходить перевірку
+в ньому, а потім вручну тисне Telegram-кнопку повторної перевірки.
+
+Кожна спроба checkout вимірює `browser_context`, `item_navigation`,
+`consent_gate`, `buy_click`, `checkout_continue`, `pay_screen_wait` та
+server-to-Mac roundtrip. Агрегати без URL, cookies, карток, адрес і вмісту
+сторінок зберігаються на сервері у `CHECKOUT_METRICS_DB_PATH` і доступні
+власникам командою `/checkout_stats [години]`.
+
+Безпечна разова перевірка реального шляху браузера без Buy/Pay:
+
+```powershell
+.\venv\Scripts\python.exe scripts\diagnostics\vinted_mac_checkout_probe.py
+```
+
+Вона вибирає випадковий недавній Vinted intent із власної БД, лише відкриває
+його в Chrome та повертає JSON-таймінги. Щоб явно вказати лот:
+
+```powershell
+.\venv\Scripts\python.exe scripts\diagnostics\vinted_mac_checkout_probe.py --item-url https://www.vinted.de/items/...
+```
 
 ### Як підключити Vinted (для клієнта)
 

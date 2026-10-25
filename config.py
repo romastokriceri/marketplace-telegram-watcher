@@ -106,6 +106,7 @@ class Config:
     omnirouter_base_url: str = "https://omnirouter.li/v1"
     omnirouter_models: list[str] | None = None
     ai_model: str = "auto"
+    checkout_metrics_db_path: str = "data/checkout_metrics.db"
 
 
 def load_config() -> Config:
@@ -213,4 +214,7 @@ def load_config() -> Config:
         omnirouter_base_url=omnirouter_base_url,
         omnirouter_models=omnirouter_models,
         ai_model=ai_model,
+        checkout_metrics_db_path=os.getenv(
+            "CHECKOUT_METRICS_DB_PATH", "data/checkout_metrics.db"
+        ),
     )
