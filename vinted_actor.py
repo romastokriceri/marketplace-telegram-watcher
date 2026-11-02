@@ -556,18 +556,25 @@ async def _prepare_checkout_on_mac(
             response = await client.post(
                 f"{agent_url}/v1/prepare",
                 headers={"X-Mac-Agent-Secret": secret},
-                json={"request_id": checkout_id, "item_url": item_url},
+                json={"request_id": f"checkout-{checkout_id or uuid.uuid4().hex}", "item_url": item_url},
             )
         if response.status_code == 401:
             return PrepareCheckoutResult(
                 False, domain, "", "Mac-agent відхилив секрет. Оплату не запускали."
             )
         if response.status_code != 200:
+            detail = ""
+            if response.status_code == 422:
+                try:
+                    detail = f" Деталі: {response.json().get('detail')}"
+                except ValueError:
+                    pass
+            logger.warning("Mac agent HTTP %s: %s", response.status_code, response.text[:300])
             return PrepareCheckoutResult(
                 False,
                 domain,
                 "",
-                f"Mac-agent недоступний (HTTP {response.status_code}). Оплату не запускали.",
+                f"Mac-agent відхилив запит (HTTP {response.status_code}).{detail[:200]} Оплату не запускали.",
             )
         payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
