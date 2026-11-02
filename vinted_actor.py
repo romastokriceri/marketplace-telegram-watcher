@@ -600,6 +600,10 @@ async def _prepare_checkout_on_mac(
     timings = tuple(item for item in raw_timings if isinstance(item, dict)) if isinstance(raw_timings, list) else ()
     roundtrip_ms = round((time.perf_counter() - started) * 1_000)
     timings += ({"name": "server_to_mac_roundtrip", "duration_ms": roundtrip_ms, "outcome": "ok"},)
+    logger.info(
+        "Mac agent prepare: ok=%s code=%s trace=%s elapsed_ms=%s message=%s",
+        payload.get("ok"), code, trace_id, max(elapsed_ms, roundtrip_ms), message[:200],
+    )
     if not payload.get("ok"):
         return PrepareCheckoutResult(
             False,
