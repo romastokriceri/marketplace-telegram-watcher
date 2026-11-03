@@ -82,11 +82,13 @@ class ParkedCheckout:
     checkout_id: str
     domain: str
     page: object
+    context: object = None
 
 
 class PrepareRequest(BaseModel):
     request_id: str = Field(min_length=8, max_length=128)
     item_url: str = Field(min_length=20, max_length=1_500)
+    storage_state: dict | None = None
 
 
 class ProbeRequest(PrepareRequest):
@@ -131,7 +133,8 @@ class MacVintedAgent:
         try:
             context = await self._playwright.chromium.launch_persistent_context(
                 user_data_dir=str(profile),
-                channel="chrome",
+                **({"executable_path": os.environ["MAC_CHROME_PATH"]}
+                   if os.environ.get("MAC_CHROME_PATH") else {"channel": "chrome"}),
                 headless=False,
                 viewport={"width": 1440, "height": 1000},
             )
@@ -142,6 +145,33 @@ class MacVintedAgent:
             ) from exc
         self._contexts[domain] = context
         return context
+
+    async def _ephemeral_context(self, storage_state: dict):
+        """Fresh in-memory context with the user's cookies. Nothing is written to the Chrome profile."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:
+            raise RuntimeError("Playwright is not installed on this Mac.") from exc
+        if self._playwright is None:
+            self._playwright = await async_playwright().start()
+        browser = getattr(self, "_browser", None)
+        if browser is None or not browser.is_connected():
+            chrome = os.environ.get("MAC_CHROME_PATH")
+            kwargs = {"executable_path": chrome} if chrome else {"channel": "chrome"}
+            browser = await self._playwright.chromium.launch(headless=False, **kwargs)
+            self._browser = browser
+        return await browser.new_context(
+            storage_state=storage_state, viewport={"width": 1440, "height": 1000}
+        )
+
+    async def _close_pending_context(self) -> None:
+        pending = self._pending
+        ctx = getattr(pending, "context", None) if pending is not None else None
+        if ctx is not None:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
 
     async def _first_visible(self, page, selectors: list[str], timeout_ms: int) -> str | None:
         per_selector = max(1_000, timeout_ms // max(1, len(selectors)))
@@ -154,24 +184,80 @@ class MacVintedAgent:
                 continue
         return None
 
-    async def _dismiss_gates(self, page) -> None:
-        selectors = (
+    COUNTRY_NAMES = {
+        "fr": ("France",),
+        "uk": ("United Kingdom",),
+        "de": ("Deutschland",),
+        "at": ("Österreich",),
+        "be": ("België / Belgique",),
+        "es": ("España",),
+        "it": ("Italia",),
+        "nl": ("Nederland",),
+        "pl": ("Polska",),
+        "cz": ("Česká republika",),
+        "lt": ("Lietuva",),
+        "pt": ("Portugal",),
+    }
+
+    async def _dismiss_gates(self, page, domain: str = "") -> None:
+        accept = (
             "button:has-text('Accept all')",
+            "button:has-text('Accept All')",
             "button:has-text('Alle zulassen')",
+            "button:has-text('Alle akzeptieren')",
             "button:has-text('Tout accepter')",
+            "button:has-text('Accepter tout')",
             "button:has-text('Aceptar todo')",
             "button:has-text('Accetta tutto')",
             "button:has-text('Akceptuj wszystkie')",
             "[id*='onetrust-accept']",
         )
-        for selector in selectors:
+        country_heading = re.compile(
+            r"Dans quel pays|In which country|In welchem Land|Where do you live", re.I
+        )
+        for _round in range(3):
+            handled = False
+            for selector in accept:
+                try:
+                    button = page.locator(selector).first
+                    if await button.is_visible(timeout=800):
+                        await button.click(timeout=2_000)
+                        handled = True
+                        break
+                except Exception:
+                    continue
             try:
-                button = page.locator(selector).first
-                if await button.is_visible(timeout=800):
-                    await button.click(timeout=2_000)
-                    return
+                heading = page.get_by_text(country_heading).first
+                if await heading.is_visible(timeout=800):
+                    clicked = False
+                    for name in self.COUNTRY_NAMES.get(domain, ()):
+                        try:
+                            item = page.get_by_text(name, exact=True).first
+                            if await item.is_visible(timeout=800):
+                                await item.click(timeout=2_000)
+                                clicked = True
+                                break
+                        except Exception:
+                            continue
+                    if not clicked:
+                        await page.keyboard.press("Escape")
+                    handled = True
             except Exception:
-                continue
+                pass
+            if not handled:
+                return
+            await page.wait_for_timeout(400)
+
+    async def _looks_logged_out(self, page) -> bool:
+        if os.getenv("MAC_AGENT_REQUIRE_LOGIN", "1").strip().lower() in ("0", "false", "no"):
+            return False
+        pattern = re.compile(
+            r"Se connecter|Log in|Einloggen|Anmelden|Iniciar sesi|Accedi|Zaloguj", re.I
+        )
+        try:
+            return await page.locator("header").get_by_text(pattern).first.is_visible(timeout=1_500)
+        except Exception:
+            return False
 
     async def _click_buy(self, page, timeout_ms: int):
         try:
@@ -361,12 +447,19 @@ class MacVintedAgent:
                     checkout_id=self._pending.checkout_id,
                     domain=self._pending.domain,
                 )
+            await self._close_pending_context()
             self._pending = None
             page = None
+            ephemeral = None
             try:
                 with trace.stage("browser_context"):
-                    context = await self._context(domain)
-                    page = context.pages[0] if context.pages else await context.new_page()
+                    if request.storage_state:
+                        ephemeral = await self._ephemeral_context(request.storage_state)
+                        context = ephemeral
+                        page = await context.new_page()
+                    else:
+                        context = await self._context(domain)
+                        page = context.pages[0] if context.pages else await context.new_page()
                 page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
                 with trace.stage("item_navigation"):
                     response = await page.goto(
@@ -408,7 +501,18 @@ class MacVintedAgent:
                     )
 
                 with trace.stage("consent_gate"):
-                    await self._dismiss_gates(page)
+                    await self._dismiss_gates(page, domain)
+                with trace.stage("login_check"):
+                    logged_out = await self._looks_logged_out(page)
+                if logged_out:
+                    return self._response(
+                        trace,
+                        ok=False,
+                        code="login_required",
+                        message=("Сесія Vinted застаріла або порожня: перезайдіть у боті. Checkout не просували." if request.storage_state else f"У профілі Chrome «{domain}» на Mac немає входу у Vinted. Checkout не просували."),
+                        domain=domain,
+                        screenshot_saved=await self._screenshot(page, request.request_id),
+                    )
                 with trace.stage("buy_click"):
                     checkout_page = await self._click_buy(
                         page, _timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000)
@@ -456,7 +560,7 @@ class MacVintedAgent:
                 # page without introducing another state store or sending any
                 # browser data back to the server.
                 checkout_id = request.request_id
-                self._pending = ParkedCheckout(checkout_id, domain, page)
+                self._pending = ParkedCheckout(checkout_id, domain, page, context=ephemeral)
                 return self._response(
                     trace,
                     ok=True,
@@ -476,8 +580,27 @@ class MacVintedAgent:
                     domain=domain,
                     screenshot_saved=bool(page and await self._screenshot(page, request.request_id)),
                 )
+            finally:
+                if ephemeral is not None and not (
+                    self._pending is not None and self._pending.context is ephemeral
+                ):
+                    try:
+                        await ephemeral.close()
+                    except Exception:
+                        pass
 
     async def cancel(self, checkout_id: str) -> bool:
+        pending = self._pending
+        result = await self._cancel_inner(checkout_id)
+        ctx = getattr(pending, "context", None) if pending is not None else None
+        if ctx is not None and getattr(pending, "checkout_id", None) == checkout_id:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
+        return result
+
+    async def _cancel_inner(self, checkout_id: str) -> bool:
         async with self._lock:
             pending = self._pending
             if pending is None or not hmac.compare_digest(pending.checkout_id, checkout_id):

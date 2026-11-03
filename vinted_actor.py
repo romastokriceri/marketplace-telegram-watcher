@@ -531,8 +531,19 @@ def _mac_agent_settings() -> tuple[str | None, str | None]:
     return url, secret or None
 
 
+def _mac_prepare_body(checkout_id, item_url, storage_state):
+    """Body for the Mac agent. storage_state = the user's cookies; localhost tunnel only, never log it."""
+    body = {
+        "request_id": f"checkout-{checkout_id or uuid.uuid4().hex}",
+        "item_url": item_url,
+    }
+    if storage_state is not None:
+        body["storage_state"] = storage_state
+    return body
+
+
 async def _prepare_checkout_on_mac(
-    *, item_url: str, domain: str, checkout_id: str
+    *, item_url: str, domain: str, checkout_id: str, storage_state: dict | None = None
 ) -> PrepareCheckoutResult:
     """Ask the localhost-only Mac agent to stop at Pay in visible Chrome.
 
@@ -556,7 +567,7 @@ async def _prepare_checkout_on_mac(
             response = await client.post(
                 f"{agent_url}/v1/prepare",
                 headers={"X-Mac-Agent-Secret": secret},
-                json={"request_id": f"checkout-{checkout_id or uuid.uuid4().hex}", "item_url": item_url},
+                json=_mac_prepare_body(checkout_id, item_url, storage_state),
             )
         if response.status_code == 401:
             return PrepareCheckoutResult(
@@ -566,10 +577,15 @@ async def _prepare_checkout_on_mac(
             detail = ""
             if response.status_code == 422:
                 try:
-                    detail = f" Деталі: {response.json().get('detail')}"
-                except ValueError:
+                    errs = response.json().get("detail") or []
+                    detail = " Деталі: " + "; ".join(
+                        f"{'.'.join(str(x) for x in e.get('loc', []))}: {e.get('msg')}"
+                        for e in errs
+                        if isinstance(e, dict)
+                    )
+                except (ValueError, AttributeError, TypeError):
                     pass
-            logger.warning("Mac agent HTTP %s: %s", response.status_code, response.text[:300])
+            logger.warning("Mac agent HTTP %s%s", response.status_code, detail[:300])
             return PrepareCheckoutResult(
                 False,
                 domain,
@@ -1095,10 +1111,22 @@ async def prepare_checkout(
     # In local mode, the visible Mac Chrome owns Vinted login/cookies. The
     # server intentionally has neither and must not demand accounts.db.
     if local_checkout_mode_enabled():
+        mac_session = None
+        if _env_truthy("MAC_AGENT_USER_SESSIONS", "1"):
+            try:
+                mac_session = sessions_db.load_blob(
+                    chat_id, sessions_db.PLATFORM_VINTED, prefer, encryption_key, db_path
+                )
+            except Exception:
+                logger.warning("Could not decrypt Vinted session for Mac checkout", exc_info=True)
+                mac_session = None
+            if mac_session is None:
+                return PrepareCheckoutResult(False, prefer or "", "", _NO_SESSION_HINT)
         return await _prepare_checkout_on_mac(
             item_url=item_url,
             domain=prefer,
             checkout_id=str(checkout_id or f"mac-{uuid.uuid4().hex}"),
+            storage_state=mac_session,
         )
 
     sessions = [
