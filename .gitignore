@@ -54,3 +54,5 @@ deploy-podman.sh
 response.jsonscripts/diagnostics/
 .DS_Store
 .DS_Store
+*.bak*
+patch_*.py
