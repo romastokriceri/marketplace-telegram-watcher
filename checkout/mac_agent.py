@@ -37,8 +37,8 @@ SUPPORTED_HOSTS = {
 }
 
 
-def domain_from_item_url(item_url: str) -> str | None:
-    """Return the supported Vinted domain code only for an HTTPS item URL."""
+def _supported_host(item_url: str) -> str | None:
+    """Canonical Vinted host (e.g. ``vinted.fr``) for an HTTPS item URL, else None."""
     try:
         parsed = urlparse(item_url)
     except Exception:
@@ -46,14 +46,77 @@ def domain_from_item_url(item_url: str) -> str | None:
     if parsed.scheme != "https" or not parsed.path.startswith("/items/"):
         return None
     host = (parsed.hostname or "").lower().removeprefix("www.")
-    return SUPPORTED_HOSTS.get(host)
+    return host if host in SUPPORTED_HOSTS else None
 
 
-def _profile_dir(domain: str) -> Path:
+def domain_from_item_url(item_url: str) -> str | None:
+    """Return the supported Vinted domain code only for an HTTPS item URL."""
+    host = _supported_host(item_url)
+    return SUPPORTED_HOSTS[host] if host else None
+
+
+def host_from_item_url(item_url: str) -> str | None:
+    """Return ``vinted.<tld>`` (the contract's ``domain``) for an HTTPS item URL."""
+    return _supported_host(item_url)
+
+
+_ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+_VINTED_DOMAIN_RE = re.compile(r"vinted\.[a-z.]{2,10}")
+
+
+def valid_account_id(value: object) -> bool:
+    return isinstance(value, str) and _ACCOUNT_ID_RE.fullmatch(value) is not None
+
+
+def normalize_domain(value: object) -> str | None:
+    """``www.Vinted.fr`` -> ``vinted.fr``; None if it is not a ``vinted.<tld>`` host."""
+    if not isinstance(value, str):
+        return None
+    host = value.strip().lower().removeprefix("www.")
+    return host if _VINTED_DOMAIN_RE.fullmatch(host) else None
+
+
+def profile_key(account_id: str, domain: str) -> str:
+    """Stable in-memory key / profile suffix: ``<account_id>-<domain>``."""
+    if not valid_account_id(account_id):
+        raise ValueError("invalid account_id")
+    if normalize_domain(domain) != domain:
+        raise ValueError("invalid domain")
+    return f"{account_id}-{domain}"
+
+
+def profile_name(account_id: str, domain: str) -> str:
+    return f"acct-{profile_key(account_id, domain)}"
+
+
+def _profiles_root() -> Path:
     configured = os.getenv("MAC_VINTED_PROFILE_DIR", "").strip()
     if configured:
-        return Path(configured).expanduser() / domain
-    return Path.home() / "Library" / "Application Support" / "marketplace-vinted" / domain
+        return Path(configured).expanduser()
+    return Path.home() / "Library" / "Application Support" / "marketplace-vinted"
+
+
+def _profile_for(account_id: str, domain: str) -> Path:
+    """The one place that maps (account_id, domain) to a Chrome profile directory."""
+    return _profiles_root() / profile_name(account_id, domain)
+
+
+def _check_target(account_id: object, domain: object, host: str) -> tuple[str, str] | None:
+    """Validate account_id and the optional request domain against the item host."""
+    if not valid_account_id(account_id):
+        return "bad_account", "Невірний account_id."
+    if domain:
+        normalized = normalize_domain(domain)
+        if normalized is None:
+            return "bad_domain", "Невірний домен Vinted."
+        if normalized != host:
+            return "invalid_item_url", "Домен акаунта не збігається з посиланням на лот."
+    return None
+
+
+def _chrome_launch_kwargs() -> dict:
+    chrome = os.environ.get("MAC_CHROME_PATH")
+    return {"executable_path": chrome} if chrome else {"channel": "chrome"}
 
 
 def _shots_dir() -> Path:
@@ -77,22 +140,59 @@ def _timeout_ms(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float, minimum: float) -> float:
+    try:
+        return max(minimum, float(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+def _park_ttl_s() -> float:
+    return _env_float("MAC_AGENT_PARK_TTL_S", 600.0, 0.05)
+
+
+def _lock_wait_s() -> float:
+    return _env_float("MAC_AGENT_LOCK_WAIT_S", 60.0, 0.0)
+
+
+def _storage_state_allowed() -> bool:
+    return os.getenv("MAC_AGENT_ALLOW_STORAGE_STATE", "0").strip().lower() in ("1", "true", "yes")
+
+
 @dataclass
 class ParkedCheckout:
     checkout_id: str
     domain: str
     page: object
     context: object = None
+    account_id: str = ""
 
 
 class PrepareRequest(BaseModel):
     request_id: str = Field(min_length=8, max_length=128)
     item_url: str = Field(min_length=20, max_length=1_500)
+    account_id: str = Field(min_length=1, max_length=40)
+    domain: str | None = Field(default=None, max_length=40)  # напр. "vinted.fr"
+    # Ignored unless MAC_AGENT_ALLOW_STORAGE_STATE=1: sessions live in the Mac profiles.
     storage_state: dict | None = None
 
 
-class ProbeRequest(PrepareRequest):
+class ProbeRequest(BaseModel):
     """Read-only browser diagnostic: navigation only, never clicks Buy."""
+
+    request_id: str = Field(min_length=8, max_length=128)
+    item_url: str = Field(min_length=20, max_length=1_500)
+    # Optional so the existing server probe call keeps working; defaults to
+    # MAC_AGENT_PROBE_ACCOUNT (test1).
+    account_id: str | None = Field(default=None, max_length=40)
+    domain: str | None = Field(default=None, max_length=40)
 
 
 class PrepareResponse(BaseModel):
@@ -136,46 +236,234 @@ def _strip_datadome(state):
     return {**state, "cookies": kept}
 
 
+class ProfileLaunchError(RuntimeError):
+    """Persistent Chrome profile could not be opened (e.g. already open elsewhere)."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(cause)
+        self.cause = cause
+
+
+@dataclass
+class _Slot:
+    """A Chrome context deliberately left open for a human.
+
+    ``parked``: a checkout that reached the pay screen.
+    ``held``: a DataDome challenge window the human is solving.
+    """
+
+    key: str
+    context: object
+    kind: str
+    checkout: ParkedCheckout | None = None
+    closed: bool = False
+
+
+class ProfileLease:
+    """Per-account lock + one "active Chrome" permit, released together."""
+
+    def __init__(self, agent: "MacVintedAgent", key: str, lock: asyncio.Lock) -> None:
+        self._agent = agent
+        self.key = key
+        self._lock = lock
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._agent._active.release()
+        self._lock.release()
+
+    async def __aenter__(self) -> "ProfileLease":
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        self.release()
+
+
 class MacVintedAgent:
-    """One visible persistent Chrome context per Vinted country on the Mac."""
+    """One visible persistent Chrome profile per (account_id, Vinted domain).
+
+    Concurrency model:
+      * one request at a time per profile; a second one waits up to
+        MAC_AGENT_LOCK_WAIT_S (60 s) and then gets ``profile_busy``;
+      * at most MAC_AGENT_MAX_ACTIVE (1) automated operations run at once, so
+        the Mac never drives several Chrome windows simultaneously;
+      * a checkout parked for the human keeps its own window open (up to
+        MAC_AGENT_MAX_PARKED, 5) and is closed after MAC_AGENT_PARK_TTL_S.
+    """
 
     def __init__(self) -> None:
         self._playwright = None
-        self._contexts: dict[str, object] = {}
-        self._pending: ParkedCheckout | None = None
-        self._lock = asyncio.Lock()
+        self._browser = None
+        self._challenge_ctx = None
+        self._account_locks: dict[str, asyncio.Lock] = {}
+        self._active = asyncio.Semaphore(_env_int("MAC_AGENT_MAX_ACTIVE", 1, 1))
+        self._slots: dict[str, _Slot] = {}
+        self._ttl_tasks: dict[str, asyncio.Task] = {}
 
-    async def _context(self, domain: str):
-        existing = self._contexts.get(domain)
-        if existing is not None and not existing.is_closed():
-            return existing
+    # ---- leases -------------------------------------------------------
 
+    async def acquire_profile(self, account_id: str, domain: str) -> ProfileLease | None:
+        """Lock one profile and take an active-Chrome permit; None if busy for too long."""
+        key = profile_key(account_id, domain)
+        wait = _lock_wait_s()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        lock = self._account_locks.setdefault(key, asyncio.Lock())
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=wait)
+        except TimeoutError:
+            return None
+        try:
+            await asyncio.wait_for(self._active.acquire(), timeout=max(0.0, deadline - loop.time()))
+        except TimeoutError:
+            lock.release()
+            return None
+        except BaseException:
+            lock.release()
+            raise
+        return ProfileLease(self, key, lock)
+
+    # ---- Chrome profiles ----------------------------------------------
+
+    async def _pw(self):
         try:
             from playwright.async_api import async_playwright
         except ImportError as exc:
             raise RuntimeError("Playwright is not installed on this Mac.") from exc
-
         if self._playwright is None:
             self._playwright = await async_playwright().start()
-        profile = _profile_dir(domain)
+        return self._playwright
+
+    async def _launch_profile(self, account_id: str, domain: str):
+        profile = _profile_for(account_id, domain)
         profile.mkdir(parents=True, exist_ok=True)
+        key = profile_key(account_id, domain)
+        pw = await self._pw()
         try:
-            context = await self._playwright.chromium.launch_persistent_context(
+            context = await pw.chromium.launch_persistent_context(
                 user_data_dir=str(profile),
-                **({"executable_path": os.environ["MAC_CHROME_PATH"]}
-                   if os.environ.get("MAC_CHROME_PATH") else {"channel": "chrome"}),
+                **_chrome_launch_kwargs(),
                 headless=False,
                 no_viewport=True,
                 ignore_default_args=["--enable-automation"],
                 args=["--disable-blink-features=AutomationControlled"],
             )
         except Exception as exc:
-            raise RuntimeError(
-                "Could not start visible Google Chrome. Close other automation "
-                "using this profile and make sure Chrome is installed."
-            ) from exc
-        self._contexts[domain] = context
+            raise ProfileLaunchError(type(exc).__name__) from exc
+        context.on("close", lambda *_: self._mark_closed(key, context))
         return context
+
+    def _mark_closed(self, key: str, context: object) -> None:
+        slot = self._slots.get(key)
+        if slot is not None and slot.context is context:
+            slot.closed = True
+
+    async def _profile_context(self, key: str, account_id: str, domain: str):
+        """Persistent context for the profile.
+
+        Reuses a window left open after a DataDome challenge; anything else
+        that still holds the profile (an old parked checkout) is closed first,
+        so a new request for the same account replaces it.
+        """
+        slot = self._slots.pop(key, None)
+        self._cancel_ttl(key)
+        if slot is not None:
+            if slot.kind == "held" and self._slot_alive(slot):
+                return slot.context
+            await self._close_ctx(slot.context)
+        return await self._launch_profile(account_id, domain)
+
+    async def _close_ctx(self, context) -> None:
+        if context is None:
+            return
+        try:
+            await context.close()
+        except Exception:
+            pass
+
+    # ---- parked / held windows ----------------------------------------
+
+    def _slot_alive(self, slot: _Slot) -> bool:
+        if slot.closed:
+            return False
+        if slot.checkout is not None:
+            try:
+                return not slot.checkout.page.is_closed()
+            except Exception:
+                return False
+        return True
+
+    def has_parked(self, key: str) -> bool:
+        slot = self._slots.get(key)
+        return bool(slot is not None and slot.kind == "parked" and self._slot_alive(slot))
+
+    def _slot_available(self, key: str) -> bool:
+        if key in self._slots:
+            return True  # it will be reused or replaced, not added
+        alive = sum(1 for slot in self._slots.values() if self._slot_alive(slot))
+        return alive < _env_int("MAC_AGENT_MAX_PARKED", 5, 1)
+
+    def _park(self, key: str, parked: ParkedCheckout) -> None:
+        self._slots[key] = _Slot(key, parked.context, "parked", parked)
+        self._arm_ttl(key)
+
+    def _hold(self, key: str, context: object) -> None:
+        self._slots[key] = _Slot(key, context, "held")
+        self._arm_ttl(key)
+
+    async def _drop_slot(self, key: str) -> bool:
+        """Close whatever a profile keeps open. True if a parked checkout was closed."""
+        slot = self._slots.pop(key, None)
+        self._cancel_ttl(key)
+        if slot is None:
+            return False
+        if slot.checkout is not None:
+            try:
+                if not slot.checkout.page.is_closed():
+                    await slot.checkout.page.close()
+            except Exception:
+                pass
+        await self._close_ctx(slot.context)
+        return slot.kind == "parked"
+
+    def _arm_ttl(self, key: str) -> None:
+        self._cancel_ttl(key)
+        self._ttl_tasks[key] = asyncio.get_running_loop().create_task(
+            self._expire_after(key, _park_ttl_s())
+        )
+
+    def _cancel_ttl(self, key: str) -> None:
+        task = self._ttl_tasks.pop(key, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _expire_after(self, key: str, ttl: float) -> None:
+        try:
+            await asyncio.sleep(ttl)
+            lock = self._account_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                # A newer request may have replaced or closed the slot meanwhile.
+                if self._ttl_tasks.get(key) is not asyncio.current_task():
+                    return
+                await self._drop_slot(key)
+            print("[park] TTL минув: вікно Chrome закрито", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[park] TTL cleanup error: {type(exc).__name__}", flush=True)
+
+    def _busy_response(self, trace: CheckoutTrace, domain: str | None = None, message: str = "") -> "PrepareResponse":
+        return self._response(
+            trace,
+            ok=False,
+            code="profile_busy",
+            message=message
+            or "Профіль цього акаунта на Mac зайнятий іншою операцією. Повторіть за хвилину.",
+            domain=domain,
+        )
 
     async def _ephemeral_context(self, storage_state: dict):
         """Fresh in-memory context with the user's cookies. Nothing is written to the Chrome profile."""
@@ -199,15 +487,6 @@ class MacVintedAgent:
         if held is not None:
             try:
                 await held[2].close()
-            except Exception:
-                pass
-
-    async def _close_pending_context(self) -> None:
-        pending = self._pending
-        ctx = getattr(pending, "context", None) if pending is not None else None
-        if ctx is not None:
-            try:
-                await ctx.close()
             except Exception:
                 pass
 
@@ -402,28 +681,38 @@ class MacVintedAgent:
         """
         trace = CheckoutTrace(request.request_id, kind="probe")
         domain = domain_from_item_url(request.item_url)
-        if not domain:
+        host = host_from_item_url(request.item_url)
+        if not domain or not host:
             return self._response(
                 trace,
                 ok=False,
                 code="invalid_item_url",
                 message="Потрібен HTTPS URL лота на підтримуваному Vinted-домені.",
             )
+        account_id = (request.account_id or os.getenv("MAC_AGENT_PROBE_ACCOUNT", "test1")).strip()
+        bad = _check_target(account_id, request.domain, host)
+        if bad is not None:
+            return self._response(trace, ok=False, code=bad[0], message=bad[1], domain=domain)
 
-        async with self._lock:
-            if self._pending is not None and not self._pending.page.is_closed():
+        lease = await self.acquire_profile(account_id, host)
+        if lease is None:
+            return self._busy_response(trace, domain)
+        key = profile_key(account_id, host)
+        async with lease:
+            if self.has_parked(key):
                 return self._response(
                     trace,
                     ok=False,
                     code="checkout_busy",
                     message="На Mac вже відкритий checkout; probe не торкався браузера.",
-                    checkout_id=self._pending.checkout_id,
-                    domain=self._pending.domain,
+                    checkout_id=self._slots[key].checkout.checkout_id,
+                    domain=domain,
                 )
             page = None
+            context = None
             try:
                 with trace.stage("browser_context"):
-                    context = await self._context(domain)
+                    context = await self._profile_context(key, account_id, host)
                     page = await context.new_page()
                     page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
                 with trace.stage("item_navigation"):
@@ -484,39 +773,47 @@ class MacVintedAgent:
                     screenshot_saved=bool(page and await self._screenshot(page, f"probe_{request.request_id}")),
                 )
             finally:
-                if page is not None and not page.is_closed():
-                    await page.close()
+                await self._close_ctx(context)
 
     async def prepare(self, request: PrepareRequest) -> PrepareResponse:
         trace = CheckoutTrace(request.request_id, kind="prepare")
         domain = domain_from_item_url(request.item_url)
-        if not domain:
+        host = host_from_item_url(request.item_url)
+        if not domain or not host:
             return self._response(
                 trace,
                 ok=False,
                 code="invalid_item_url",
                 message="Потрібен HTTPS URL лота на підтримуваному Vinted-домені.",
             )
+        bad = _check_target(request.account_id, request.domain, host)
+        if bad is not None:
+            return self._response(trace, ok=False, code=bad[0], message=bad[1], domain=domain)
+        use_state = bool(request.storage_state) and _storage_state_allowed()
+        if request.storage_state and not use_state:
+            print("[prepare] storage_state проігноровано: сесія береться з профілю Mac", flush=True)
 
-        async with self._lock:
-            if self._pending is not None and not self._pending.page.is_closed():
-                return self._response(
+        lease = await self.acquire_profile(request.account_id, host)
+        if lease is None:
+            return self._busy_response(trace, domain)
+        key = profile_key(request.account_id, host)
+        async with lease:
+            if not self._slot_available(key):
+                return self._busy_response(
                     trace,
-                    ok=False,
-                    code="checkout_busy",
-                    message="На Mac вже відкритий інший checkout. Завершіть або закрийте його у Chrome.",
-                    checkout_id=self._pending.checkout_id,
-                    domain=self._pending.domain,
+                    domain,
+                    "На Mac уже відкрито максимум checkout-вікон. Завершіть або скасуйте один із них.",
                 )
-            await self._close_pending_context()
-            self._pending = None
             page = None
+            ctx = None
             ephemeral = None
             keep_open = False
+            parked = False
             skey = None
             try:
                 with trace.stage("browser_context"):
-                    if request.storage_state and os.getenv("MAC_AGENT_FORCE_PROFILE", "0") != "1":
+                    if use_state and os.getenv("MAC_AGENT_FORCE_PROFILE", "0") != "1":
+                        await self._drop_slot(key)
                         import hashlib as _hashlib
                         import json as _json
 
@@ -540,8 +837,9 @@ class MacVintedAgent:
                     else:
                         await self._close_held_context(getattr(self, "_challenge_ctx", None))
                         self._challenge_ctx = None
-                        context = await self._context(domain)
-                        page = context.pages[0] if context.pages else await context.new_page()
+                        ctx = await self._profile_context(key, request.account_id, host)
+                        context = ctx
+                        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
                 page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
                 with trace.stage("item_navigation"):
                     response = await page.goto(
@@ -622,7 +920,7 @@ class MacVintedAgent:
                         trace,
                         ok=False,
                         code="login_required",
-                        message=("Сесія Vinted застаріла або порожня: перезайдіть у боті. Checkout не просували." if request.storage_state else f"У профілі Chrome «{domain}» на Mac немає входу у Vinted. Checkout не просували."),
+                        message=("Сесія Vinted застаріла або порожня: перезайдіть у боті. Checkout не просували." if use_state else "У профілі Chrome цього акаунта на Mac немає входу у Vinted. Checkout не просували."),
                         domain=domain,
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
@@ -697,7 +995,13 @@ class MacVintedAgent:
                 # page without introducing another state store or sending any
                 # browser data back to the server.
                 checkout_id = request.request_id
-                self._pending = ParkedCheckout(checkout_id, domain, page, context=ephemeral)
+                self._park(
+                    key,
+                    ParkedCheckout(
+                        checkout_id, domain, page, context=context, account_id=request.account_id
+                    ),
+                )
+                parked = True
                 return self._response(
                     trace,
                     ok=True,
@@ -706,6 +1010,15 @@ class MacVintedAgent:
                     checkout_id=checkout_id,
                     domain=domain,
                     screenshot_saved=await self._screenshot(page, request.request_id),
+                )
+            except ProfileLaunchError as exc:
+                logger.error("Mac Vinted profile launch failed domain=%s cause=%s", domain, exc.cause)
+                return self._response(
+                    trace,
+                    ok=False,
+                    code="browser_error",
+                    message=f"Не вдалось відкрити профіль Chrome ({exc.cause}). Закрийте інший Chrome з цим профілем і повторіть.",
+                    domain=domain,
                 )
             except Exception as exc:
                 logger.exception("Mac Vinted prepare failed domain=%s", domain)
@@ -718,37 +1031,44 @@ class MacVintedAgent:
                     screenshot_saved=bool(page and await self._screenshot(page, request.request_id)),
                 )
             finally:
-                if ephemeral is not None and not (
-                    self._pending is not None and self._pending.context is ephemeral
-                ):
+                if parked:
+                    pass  # the window now belongs to the parked slot (closed by cancel/TTL)
+                elif ephemeral is not None:
                     if keep_open:
                         self._challenge_ctx = (skey, domain, ephemeral)
                     else:
-                        try:
-                            await ephemeral.close()
-                        except Exception:
-                            pass
+                        await self._close_ctx(ephemeral)
+                elif ctx is not None:
+                    if keep_open:
+                        self._hold(key, ctx)  # human solves the challenge in this window
+                    else:
+                        await self._close_ctx(ctx)
 
     async def cancel(self, checkout_id: str) -> bool:
-        pending = self._pending
-        result = await self._cancel_inner(checkout_id)
-        ctx = getattr(pending, "context", None) if pending is not None else None
-        if ctx is not None and getattr(pending, "checkout_id", None) == checkout_id:
-            try:
-                await ctx.close()
-            except Exception:
-                pass
-        return result
+        """Close the parked checkout with this id. False if unknown or its profile is busy."""
+        wanted = checkout_id.encode("utf-8", "replace")
 
-    async def _cancel_inner(self, checkout_id: str) -> bool:
-        async with self._lock:
-            pending = self._pending
-            if pending is None or not hmac.compare_digest(pending.checkout_id, checkout_id):
+        def _matches(slot: _Slot | None) -> bool:
+            return (
+                slot is not None
+                and slot.checkout is not None
+                and hmac.compare_digest(slot.checkout.checkout_id.encode("utf-8", "replace"), wanted)
+            )
+
+        key = next((k for k, slot in list(self._slots.items()) if _matches(slot)), None)
+        if key is None:
+            return False
+        lock = self._account_locks.setdefault(key, asyncio.Lock())
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=min(_lock_wait_s(), 5.0))
+        except TimeoutError:
+            return False
+        try:
+            if not _matches(self._slots.get(key)):
                 return False
-            self._pending = None
-            if not pending.page.is_closed():
-                await pending.page.close()
-            return True
+            return await self._drop_slot(key)
+        finally:
+            lock.release()
 
 
 def _expected_secret() -> str:
@@ -825,6 +1145,12 @@ async def validate_session(
 ) -> ValidateResponse:
     """Відкриває сесію клієнта на Mac, дає Vinted оновити токени і повертає свіжий storage_state."""
     _verify_secret(x_mac_agent_secret)
+    if not _storage_state_allowed():
+        return ValidateResponse(
+            ok=False,
+            code="disabled",
+            message="Передача storage_state вимкнена (MAC_AGENT_ALLOW_STORAGE_STATE=0). Використовуйте /v1/login.",
+        )
     domain = payload.domain.strip().lower().removeprefix("www.")
     if not re.fullmatch(r"vinted\.[a-z.]{2,10}", domain):
         return ValidateResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
@@ -882,7 +1208,7 @@ async def validate_session(
 
 
 class LoginRequest(BaseModel):
-    account_id: str = Field(min_length=1, max_length=64)
+    account_id: str = Field(min_length=1, max_length=40)
     domain: str = Field(min_length=4, max_length=40)  # напр. "vinted.fr"
     email: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=1, max_length=256, repr=False)
@@ -898,7 +1224,6 @@ class LoginResponse(BaseModel):
     profile: str | None = None
 
 
-_ACCT_LOCKS: dict = {}
 _LOGIN_EMAIL_SEL = [
     "input[type='email']", "input[name='username']", "input[name='email']",
     "input[autocomplete='username']", "input[id*='username' i]",
@@ -935,14 +1260,12 @@ async def login_account(
 ) -> LoginResponse:
     """Вхід в акаунт Vinted у постійному профілі Chrome на Mac. Пароль не зберігається."""
     _verify_secret(x_mac_agent_secret)
-    import asyncio
     import time as _time
-    from pathlib import Path as _Path
 
-    domain = payload.domain.strip().lower().removeprefix("www.")
-    if not re.fullmatch(r"vinted\.[a-z.]{2,10}", domain):
+    domain = normalize_domain(payload.domain)
+    if domain is None:
         return LoginResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", payload.account_id):
+    if not valid_account_id(payload.account_id):
         return LoginResponse(ok=False, code="bad_account", message="Невірний account_id.")
     try:
         from vinted_session_capture import (
@@ -954,31 +1277,26 @@ async def login_account(
             message=f"Не вдалось імпортувати vinted_session_capture: {type(exc).__name__}",
         )
 
-    key = f"{payload.account_id}-{domain}"
-    lock = _ACCT_LOCKS.setdefault(key, asyncio.Lock())
-    if lock.locked():
-        return LoginResponse(ok=False, code="busy", message="Для цього акаунта вже йде вхід.")
+    key = profile_key(payload.account_id, domain)
+    lease = await agent.acquire_profile(payload.account_id, domain)
+    if lease is None:
+        return LoginResponse(
+            ok=False, code="profile_busy",
+            message="Mac зайнятий: для цього акаунта вже йде операція або відкритий інший Chrome. Повторіть за хвилину.",
+        )
 
-    async with lock:
-        profile = _Path(_profile_dir(domain)).parent / f"acct-{key}"
-        profile.mkdir(parents=True, exist_ok=True)
-        print(f"[login] account={key} profile={profile}", flush=True)
+    async with lease:
+        profile = _profile_for(payload.account_id, domain)
+        print(f"[login] account={key} profile={profile.name}", flush=True)
+        if agent.has_parked(key):
+            return LoginResponse(
+                ok=False, code="profile_busy", profile=profile.name,
+                message="У цьому акаунті відкритий припаркований checkout. Завершіть або скасуйте його.",
+            )
         ctx = None
         try:
-            from playwright.async_api import async_playwright
-
-            if agent._playwright is None:
-                agent._playwright = await async_playwright().start()
             try:
-                ctx = await agent._playwright.chromium.launch_persistent_context(
-                    user_data_dir=str(profile),
-                    **({"executable_path": os.environ["MAC_CHROME_PATH"]}
-                       if os.environ.get("MAC_CHROME_PATH") else {"channel": "chrome"}),
-                    headless=False,
-                    no_viewport=True,
-                    ignore_default_args=["--enable-automation"],
-                    args=["--disable-blink-features=AutomationControlled"],
-                )
+                ctx = await agent._profile_context(key, payload.account_id, domain)
             except Exception as exc:
                 return LoginResponse(
                     ok=False, code="profile_busy",
