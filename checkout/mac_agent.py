@@ -12,7 +12,9 @@ import asyncio
 import hmac
 import logging
 import os
+import random
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -112,6 +114,16 @@ def _check_target(account_id: object, domain: object, host: str) -> tuple[str, s
         if normalized != host:
             return "invalid_item_url", "Домен акаунта не збігається з посиланням на лот."
     return None
+
+
+def _gate_code(domain: str) -> str:
+    """``vinted.fr`` / ``fr`` / ``www.vinted.co.uk`` -> the key used by COUNTRY_NAMES."""
+    host = (domain or "").strip().lower().removeprefix("www.")
+    return SUPPORTED_HOSTS.get(host) or host.removeprefix("vinted.")
+
+
+def _human_pause_ms(lo: int = 500, hi: int = 1_500) -> int:
+    return random.randint(lo, hi)
 
 
 def _chrome_launch_kwargs() -> dict:
@@ -539,6 +551,7 @@ class MacVintedAgent:
                 try:
                     button = page.locator(selector).first
                     if await button.is_visible(timeout=800):
+                        await page.wait_for_timeout(_human_pause_ms())
                         await button.click(timeout=2_000)
                         handled = True
                         break
@@ -548,10 +561,11 @@ class MacVintedAgent:
                 heading = page.get_by_text(country_heading).first
                 if await heading.is_visible(timeout=800):
                     clicked = False
-                    for name in self.COUNTRY_NAMES.get(domain, ()):
+                    for name in self.COUNTRY_NAMES.get(_gate_code(domain), ()):
                         try:
                             item = page.get_by_text(name, exact=True).first
                             if await item.is_visible(timeout=800):
+                                await page.wait_for_timeout(_human_pause_ms())
                                 await item.click(timeout=2_000)
                                 clicked = True
                                 break
@@ -1253,6 +1267,249 @@ def _fresh_access_token(cookies) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Login stages (in memory) and shared page helpers
+# ---------------------------------------------------------------------------
+
+LOGIN_STAGES = (
+    "idle", "opening", "gates", "switching", "email_form",
+    "typing", "submitted", "waiting_human", "verifying", "done",
+)
+_STAGES: dict[str, dict[str, object]] = {}
+_STAGE_KEEP_S = 6 * 3600
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def set_stage(account_id: str, stage: str, detail: str = "") -> None:
+    """Record the current login stage. ``detail`` must be a fixed, non-sensitive string."""
+    if stage not in LOGIN_STAGES:
+        raise ValueError(f"unknown login stage: {stage}")
+    if not valid_account_id(account_id):
+        return
+    now = _now()
+    current = _STAGES.get(account_id)
+    since = current["since"] if current and current["stage"] == stage else now
+    _STAGES[account_id] = {"stage": stage, "since": since, "detail": detail[:120]}
+    for stale in [k for k, v in _STAGES.items() if now - int(v["since"]) > _STAGE_KEEP_S]:
+        _STAGES.pop(stale, None)
+
+
+def get_stage(account_id: str) -> dict[str, object]:
+    current = _STAGES.get(account_id) if valid_account_id(account_id) else None
+    if current is None:
+        return {"stage": "idle", "since": 0, "detail": ""}
+    return dict(current)
+
+
+def _emit(on_stage, stage: str, detail: str = "") -> None:
+    if on_stage is None:
+        return
+    try:
+        on_stage(stage, detail)
+    except Exception:
+        pass
+
+
+class _LoginRun:
+    """Set by _login_impl once it owns the profile (so busy replies never touch stages)."""
+
+    owns = False
+
+
+class LoginStatusResponse(BaseModel):
+    stage: str
+    since: int  # unix seconds when this stage began; 0 = never
+    detail: str = ""
+
+
+@app.get("/v1/login/status/{account_id}", response_model=LoginStatusResponse)
+async def login_status(
+    account_id: str,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> LoginStatusResponse:
+    """Current login stage. Takes no lock, so it answers while a login is running."""
+    _verify_secret(x_mac_agent_secret)
+    if not valid_account_id(account_id):
+        return LoginStatusResponse(stage="idle", since=0, detail="bad_account")
+    return LoginStatusResponse(**get_stage(account_id))
+
+
+async def _captcha_on_page(page) -> bool:
+    """True if the page shows a hard anti-bot challenge. Never raises."""
+    try:
+        from vinted_session_capture import _page_looks_like_captcha
+
+        return bool(await _page_looks_like_captcha(page))
+    except Exception:
+        return False
+
+
+async def _settle_page(page, domain: str) -> None:
+    try:
+        await page.wait_for_load_state("networkidle", timeout=8_000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(1_500)
+    await agent._dismiss_gates(page, domain)
+
+
+# Selectors of Vinted's "wrong email or password" message on the login form.
+# TODO(A3): capture with ONE deliberate wrong login (MAC_AGENT_DEBUG=1 prints the
+# candidates), then list them here. While empty, wrong credentials end as
+# login_timeout, never as a guessed bad_credentials.
+_LOGIN_ERROR_SEL: list[str] = []
+_LOGIN_ERROR_MIN_DELAY_S = 2.0
+
+
+def _login_error_selectors() -> list[str]:
+    extra = os.getenv("MAC_AGENT_LOGIN_ERROR_SEL", "").strip()
+    return list(_LOGIN_ERROR_SEL) + ([extra] if extra else [])
+
+
+async def _login_error_visible(page) -> bool:
+    """True when the login form shows its error message and we are still on /member/login."""
+    selectors = _login_error_selectors()
+    if not selectors:
+        return False
+    try:
+        if "/member/login" not in urlparse(page.url).path:
+            return False
+    except Exception:
+        return False
+    for selector in selectors:
+        if await _careful_visible(page, selector):
+            return not await _captcha_on_page(page)
+    return False
+
+
+def _debug_enabled() -> bool:
+    return os.getenv("MAC_AGENT_DEBUG", "0").strip().lower() in ("1", "true", "yes")
+
+
+async def _dbg_login_error_candidates(page) -> None:
+    """MAC_AGENT_DEBUG=1 only: list elements that may be the login error message."""
+    if not _debug_enabled():
+        return
+    try:
+        rows = await page.evaluate(
+            """() => [...document.querySelectorAll(
+                "[role='alert'], [aria-invalid='true'], [data-testid*='error' i], [class*='error' i], [class*='Error']"
+            )].slice(0, 12).map(e => ({
+                tag: e.tagName.toLowerCase(),
+                testid: e.getAttribute('data-testid') || '',
+                role: e.getAttribute('role') || '',
+                text: (e.innerText || '').trim().slice(0, 80),
+            }))"""
+        )
+    except Exception as exc:
+        print(f"[login][debug] candidates error: {type(exc).__name__}", flush=True)
+        return
+    for row in rows or []:
+        text = row.get("text", "")
+        if "@" in text:  # never echo anything that looks like the typed email
+            text = "<hidden>"
+        print(f"[login][debug] error-candidate tag={row.get('tag')} testid={row.get('testid')!r} role={row.get('role')!r} text={text!r}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# /v1/session/check
+# ---------------------------------------------------------------------------
+
+
+class SessionCheckRequest(BaseModel):
+    account_id: str = Field(min_length=1, max_length=40)
+    domain: str = Field(min_length=4, max_length=40)  # напр. "vinted.fr"
+
+
+class SessionCheckResponse(BaseModel):
+    ok: bool
+    code: str
+    message: str = ""
+    logged_in: bool = False
+    token_fresh: bool = False
+
+
+@app.post("/v1/session/check", response_model=SessionCheckResponse)
+async def check_session(
+    payload: SessionCheckRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> SessionCheckResponse:
+    """Is the profile still logged in? Opens the home page, closes cookie/country
+    gates and reads the session state. No other clicks; the window is closed after."""
+    _verify_secret(x_mac_agent_secret)
+    domain = normalize_domain(payload.domain)
+    if domain is None:
+        return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
+    if not valid_account_id(payload.account_id):
+        return SessionCheckResponse(ok=False, code="bad_account", message="Невірний account_id.")
+    left = _block_cooldown_left()
+    if left > 0:
+        return SessionCheckResponse(
+            ok=False, code="blocked",
+            message=f"Cooldown після блокування: ще {int(left // 60)} хв. Chrome не відкривався.",
+        )
+
+    lease = await agent.acquire_profile(payload.account_id, domain)
+    if lease is None:
+        return SessionCheckResponse(
+            ok=False, code="profile_busy",
+            message="Mac зайнятий іншою операцією. Повторіть за хвилину.",
+        )
+    key = profile_key(payload.account_id, domain)
+    async with lease:
+        if agent.has_parked(key):
+            return SessionCheckResponse(
+                ok=False, code="profile_busy",
+                message="У цьому акаунті відкритий припаркований checkout.",
+            )
+        ctx = None
+        token_fresh = False
+        try:
+            try:
+                ctx = await agent._profile_context(key, payload.account_id, domain)
+            except Exception as exc:
+                return SessionCheckResponse(
+                    ok=False, code="profile_busy",
+                    message=f"Не вдалось відкрити профіль (вже відкритий?): {type(exc).__name__}",
+                )
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await page.goto(f"https://www.{domain}/", wait_until="domcontentloaded", timeout=30_000)
+            for attempt in (1, 2):
+                await _settle_page(page, domain)
+                if await _careful_blocked(page):
+                    _mark_blocked()
+                    return SessionCheckResponse(
+                        ok=False, code="blocked",
+                        message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин.",
+                    )
+                if await _captcha_on_page(page):
+                    return SessionCheckResponse(
+                        ok=False, code="datadome_challenge",
+                        message="Vinted показує перевірку (капча). Пройдіть її вручну на Mac.",
+                    )
+                token_fresh = _fresh_access_token(await ctx.cookies())
+                if token_fresh and not await agent._looks_logged_out(page):
+                    return SessionCheckResponse(
+                        ok=True, code="ok", logged_in=True, token_fresh=True, message="Сесія жива.",
+                    )
+                if attempt == 1:
+                    await _careful_pause(page, 0.8, 1.6)
+                    await page.reload(wait_until="domcontentloaded")
+            return SessionCheckResponse(
+                ok=False, code="login_required", logged_in=False, token_fresh=token_fresh,
+                message="Сесія застаріла або порожня: потрібен новий вхід.",
+            )
+        except Exception as exc:
+            return SessionCheckResponse(
+                ok=False, code="browser_error", message=f"Помилка перевірки: {type(exc).__name__}",
+            )
+        finally:
+            await agent._close_ctx(ctx)
+
+
 @app.post("/v1/login", response_model=LoginResponse)
 async def login_account(
     payload: LoginRequest,
@@ -1260,6 +1517,22 @@ async def login_account(
 ) -> LoginResponse:
     """Вхід в акаунт Vinted у постійному профілі Chrome на Mac. Пароль не зберігається."""
     _verify_secret(x_mac_agent_secret)
+    run = _LoginRun()
+    try:
+        response = await _login_impl(payload, run)
+    except BaseException:
+        if run.owns:
+            set_stage(payload.account_id, "idle", "error")
+        raise
+    if run.owns:  # a busy reply must not overwrite the stage of the login that is running
+        if response.ok:
+            set_stage(payload.account_id, "done", "already_logged_in" if response.already_logged_in else "")
+        else:
+            set_stage(payload.account_id, "idle", response.code)
+    return response
+
+
+async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
     import time as _time
 
     domain = normalize_domain(payload.domain)
@@ -1268,9 +1541,7 @@ async def login_account(
     if not valid_account_id(payload.account_id):
         return LoginResponse(ok=False, code="bad_account", message="Невірний account_id.")
     try:
-        from vinted_session_capture import (
-            _click_first, _fill_first, _page_looks_like_captcha, _reveal_email_form,
-        )
+        from vinted_session_capture import _click_first
     except Exception as exc:
         return LoginResponse(
             ok=False, code="helpers_missing",
@@ -1286,6 +1557,8 @@ async def login_account(
         )
 
     async with lease:
+        run.owns = True
+        set_stage(payload.account_id, "opening")
         profile = _profile_for(payload.account_id, domain)
         print(f"[login] account={key} profile={profile.name}", flush=True)
         if agent.has_parked(key):
@@ -1306,12 +1579,8 @@ async def login_account(
             await page.goto(f"https://www.{domain}/", wait_until="domcontentloaded", timeout=30_000)
 
             async def settle():
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=8_000)
-                except Exception:
-                    pass
-                await page.wait_for_timeout(1_500)
-                await agent._dismiss_gates(page, domain)
+                set_stage(payload.account_id, "gates")
+                await _settle_page(page, domain)
 
             async def logged_in() -> bool:
                 if not _fresh_access_token(await ctx.cookies()):
@@ -1333,6 +1602,7 @@ async def login_account(
                     message=f'Cooldown після блокування: ще {int(_left // 60)} хв.',
                 )
             await settle()
+            set_stage(payload.account_id, "verifying", "existing_session")
             if await logged_in():
                 print("[login] вже залогінений", flush=True)
                 return _done(True)
@@ -1342,35 +1612,49 @@ async def login_account(
                 print("[login] вже залогінений (після reload)", flush=True)
                 return _done(True)
 
-            code = domain.split("vinted.", 1)[1]
             revealed = False
             try:
                 if os.getenv("MAC_AGENT_LOGIN_MANUAL", "0").strip().lower() in ("1", "true", "yes"):
                     print("[login] ручний режим: автоклік вимкнено", flush=True)
                 else:
-                    revealed = await _careful_reveal(page, full_domain=domain)
+                    revealed = await _careful_reveal(
+                        page,
+                        full_domain=domain,
+                        on_stage=lambda st, d="": set_stage(payload.account_id, st, d),
+                    )
             except Exception as exc:
                 print(f"[login] reveal error: {type(exc).__name__}", flush=True)
+            submitted_at = 0.0
             if revealed:
+                set_stage(payload.account_id, "typing", "email")
                 email_ok = await _human_fill(page, _LOGIN_EMAIL_SEL, payload.email)
-                await page.wait_for_timeout(int(__import__("random").uniform(700, 1500)))
+                await page.wait_for_timeout(_human_pause_ms(700, 1_500))
+                set_stage(payload.account_id, "typing", "password")
                 pass_ok = await _human_fill(page, _LOGIN_PASS_SEL, payload.password, timeout=3_000)
                 if email_ok and not pass_ok:
                     await _click_first(page, _LOGIN_SUBMIT_SEL)
                     pass_ok = await _human_fill(page, _LOGIN_PASS_SEL, payload.password)
                 print(f"[login] форма: email={email_ok} password={pass_ok}", flush=True)
                 if email_ok and pass_ok:
+                    await page.wait_for_timeout(_human_pause_ms(600, 1_600))
                     if not await _click_first(page, _LOGIN_SUBMIT_SEL):
                         await page.keyboard.press("Enter")
+                    submitted_at = _time.monotonic()
+                    set_stage(payload.account_id, "submitted")
+                else:
+                    set_stage(payload.account_id, "waiting_human", "form_incomplete")
             else:
                 print("[login] форма не відкрилась автоматично: заповніть її вручну у вікні", flush=True)
+                set_stage(payload.account_id, "waiting_human", "form_not_opened")
 
             started = _time.monotonic()
             deadline = started + payload.timeout_s
             warned = False
             last_diag = 0.0
+            debug_dumped = False
             while _time.monotonic() < deadline:
                 if await logged_in():
+                    set_stage(payload.account_id, "verifying", "token")
                     await page.wait_for_timeout(1_500)
                     fn = globals().get("_log_token_ages")
                     if fn:
@@ -1384,6 +1668,16 @@ async def login_account(
                         ok=False, code='blocked', profile=profile.name,
                         message='Vinted обмежив доступ. Не повторюйте спроби кілька годин.',
                     )
+                if submitted_at and _time.monotonic() - submitted_at >= _LOGIN_ERROR_MIN_DELAY_S:
+                    if await _login_error_visible(page):
+                        print("[login] Vinted відхилив email або пароль", flush=True)
+                        return LoginResponse(
+                            ok=False, code="bad_credentials", profile=profile.name,
+                            message="Невірний email або пароль.",
+                        )
+                    if not debug_dumped and _time.monotonic() - submitted_at >= 4.0:
+                        debug_dumped = True
+                        await _dbg_login_error_candidates(page)
                 if _time.monotonic() - last_diag > 10:
                     last_diag = _time.monotonic()
                     try:
@@ -1394,11 +1688,8 @@ async def login_account(
                         print(f'[login] diag error: {type(_exc).__name__}', flush=True)
                 if not warned and _time.monotonic() - started > 20:
                     warned = True
-                    captcha = False
-                    try:
-                        captcha = await _page_looks_like_captcha(page)
-                    except Exception:
-                        pass
+                    captcha = await _captcha_on_page(page)
+                    set_stage(payload.account_id, "waiting_human", "captcha" if captcha else "human_check")
                     print(
                         "[login] чекаю людину у вікні Chrome (капча/2FA/код з пошти)"
                         + (" — схоже на капчу" if captcha else ""),
@@ -1576,7 +1867,7 @@ async def _careful_country(page, full_domain: str) -> bool:
     return False
 
 
-async def _careful_reveal(page, *, full_domain: str) -> bool:
+async def _careful_reveal(page, *, full_domain: str, on_stage=None) -> bool:
     """Один прохід до форми email. Клікає лише відомі data-testid, ніколи соцмережі."""
     email_btn = "[data-testid='auth-select-type--login-email']"
     switch_btn = "[data-testid='auth-select-type--register-switch']"
@@ -1585,23 +1876,25 @@ async def _careful_reveal(page, *, full_domain: str) -> bool:
         if await _careful_blocked(page):
             print("[login] БЛОКУВАННЯ сайтом: нічого не роблю", flush=True)
             return False
-        try:
-            if await _page_looks_like_captcha(page):
-                print("[login] капча на сторінці: не чіпаю, чекаю людину", flush=True)
-                return False
-        except Exception:
-            pass
+        if await _captcha_on_page(page):
+            print("[login] капча на сторінці: не чіпаю, чекаю людину", flush=True)
+            _emit(on_stage, "waiting_human", "captcha")
+            return False
+        _emit(on_stage, "gates")
         try:
             await agent._dismiss_gates(page, full_domain)
         except Exception:
             pass
-        await _careful_country(page, full_domain)
+        if await _careful_country(page, full_domain):
+            _emit(on_stage, "switching", "country")
         if await _careful_email_form_visible(page):
             print("[login] форма email відкрита", flush=True)
+            _emit(on_stage, "email_form")
             return True
         if await _careful_visible(page, email_btn):
             if await _careful_click(page, email_btn):
                 print("[login] клік: e-mail", flush=True)
+                _emit(on_stage, "switching", "email_button")
                 try:
                     await page.locator(_LOGIN_EMAIL_SEL[0]).first.wait_for(
                         state="visible", timeout=8000
@@ -1611,6 +1904,7 @@ async def _careful_reveal(page, *, full_domain: str) -> bool:
         elif await _careful_visible(page, switch_btn):
             if await _careful_click(page, switch_btn):
                 print("[login] клік: Se connecter (перемикач)", flush=True)
+                _emit(on_stage, "switching", "login_switch")
                 try:
                     await page.wait_for_url("**/member/login/**", timeout=10000)
                 except Exception:
@@ -1618,8 +1912,12 @@ async def _careful_reveal(page, *, full_domain: str) -> bool:
         elif await _careful_visible(page, header_btn):
             if await _careful_click(page, header_btn):
                 print("[login] клік: Se connecter (хедер)", flush=True)
+                _emit(on_stage, "switching", "header_button")
         await _careful_pause(page)
-    return await _careful_email_form_visible(page)
+    visible = await _careful_email_form_visible(page)
+    if visible:
+        _emit(on_stage, "email_form")
+    return visible
 
 
 @app.post("/v1/cancel/{checkout_id}")
