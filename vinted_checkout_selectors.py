@@ -17,8 +17,8 @@ BUY_BUTTON_SELECTORS: list[str] = [
     "[data-testid='item-buy-button']",
     "[data-testid='buy-now-button']",
     "[data-testid='item-sidebar-buy-button']",
-    "button[data-testid*='buy']",
-    "a[data-testid*='buy']",
+    "button[data-testid*='buy']:not([data-testid*='buyer']):not([data-testid*='protect'])",
+    "a[data-testid*='buy']:not([data-testid*='buyer']):not([data-testid*='protect'])",
     "button:has-text('Buy now')",
     "button:has-text('Buy')",
     "button:has-text('Kaufen')",
@@ -35,16 +35,10 @@ BUY_BUTTON_SELECTORS: list[str] = [
 
 # Ознака, що ми вже на екрані з кнопкою оплати (Pay ще НЕ тиснемо).
 PAY_SCREEN_SELECTORS: list[str] = [
+    "[data-testid='single-checkout-order-summary-purchase-button']",
     "[data-testid='checkout-submit']",
     "[data-testid='pay-button']",
     "[data-testid='checkout-pay-button']",
-    "button[data-testid*='pay']",
-    "button:has-text('Pay')",
-    "button:has-text('Pay now')",
-    "button:has-text('Zahlen')",
-    "button:has-text('Payer')",
-    "button:has-text('Zapłać')",
-    "button:has-text('Оплатить')",
 ]
 
 HOME_DELIVERY_SELECTORS: list[str] = [

@@ -276,6 +276,95 @@ async def _click_by_text_fuzzy(page, patterns: tuple[str, ...]) -> bool:
     return False
 
 
+import re as _re
+
+_SOCIAL_TEXT_RE = _re.compile(r"facebook|google|apple", _re.I)
+_SOCIAL_URL_RE = _re.compile(
+    r"facebook\.com|accounts\.google|appleid\.apple|apple\.com/auth", _re.I
+)
+
+
+async def _close_social_popups(page) -> int:
+    closed = 0
+    try:
+        for other in list(page.context.pages):
+            if other is page:
+                continue
+            if _SOCIAL_URL_RE.search(getattr(other, "url", "") or ""):
+                try:
+                    await other.close()
+                    closed += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return closed
+
+
+async def _click_by_text_fuzzy_safe(page, patterns) -> bool:
+    for pat in patterns:
+        rx = _re.compile(pat, _re.I)
+        loc = page.locator("button, a, [role='button']").filter(has_text=rx)
+        try:
+            n = await loc.count()
+        except Exception:
+            continue
+        for i in range(min(n, 8)):
+            el = loc.nth(i)
+            try:
+                txt = (await el.inner_text()) or ""
+                if _SOCIAL_TEXT_RE.search(txt):
+                    continue
+                if not await el.is_visible():
+                    continue
+                await el.click(timeout=3000)
+                print(f"[capture] clicked email button {txt.strip()[:60]!r}", flush=True)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+_SOCIAL_ROUTE_RE = _re.compile(
+    r"https?://([^/]*\.)?(facebook\.com|accounts\.google\.com|appleid\.apple\.com)/", _re.I
+)
+
+
+async def _abort_social(route):
+    try:
+        await route.abort()
+    except Exception:
+        pass
+
+
+async def _block_social_routes(page) -> None:
+    ctx = page.context
+    if getattr(ctx, "_social_blocked", False):
+        return
+    try:
+        await ctx.route(_SOCIAL_ROUTE_RE, _abort_social)
+        ctx._social_blocked = True
+        print("[capture] social routes blocked", flush=True)
+    except Exception as exc:
+        print(f"[capture] block social failed: {exc}", flush=True)
+
+
+async def _dump_buttons(page) -> None:
+    try:
+        items = await page.evaluate(
+            """() => [...document.querySelectorAll("button, a, [role='button']")]
+                .filter(e => e.offsetParent !== null)
+                .map(e => (e.getAttribute('data-testid') || '-') + ' | ' + (e.innerText || '').trim().slice(0, 50))"""
+        )
+        print(f"[capture] visible buttons url={page.url}: {items}", flush=True)
+        try:
+            await page.screenshot(path="/tmp/vinted_modal.png")
+        except Exception:
+            pass
+    except Exception as exc:
+        print(f"[capture] dump buttons failed: {exc}", flush=True)
+
+
 async def _reveal_email_form(page, *, mode: str, domain: str = "de") -> bool:
     """До 3 спроб відкрити крок з полем email (Continue with email / Mit E-Mail fortfahren)."""
     clicks = _REGISTER_EMAIL_CLICKS if mode == "register" else _LOGIN_EMAIL_CLICKS
@@ -293,13 +382,31 @@ async def _reveal_email_form(page, *, mode: str, domain: str = "de") -> bool:
             r"mit\s*e-?mail\s*anmelden",
             r"log\s*in\s*with\s*e-?mail",
             r"continue\s*with\s*e-?mail",
+            r"continuer\s*avec\s*(ton\s*|votre\s*|un\s*)?e-?mail",
+            r"se\s*connecter\s*avec\s*(ton\s*|votre\s*|un\s*)?e-?mail",
             r"connecter.*e-?mail",
             r"continue\s*with\s*email",
-            r"fortfahren",
+            r"avec\s*(ton\s*|votre\s*)?(adresse\s*)?e-?mail",
         )
     )
+    await _block_social_routes(page)
     for attempt in range(1, 4):
         await _dismiss_gate_modals(page, domain)
+        await _dump_buttons(page)
+        if mode != "register" and "/member/login" not in page.url:
+            try:
+                sw = page.locator("[data-testid='auth-select-type--register-switch']").first
+                if await sw.count() and await sw.is_visible():
+                    await sw.click(timeout=3000)
+                    print("[capture] clicked register-switch (Se connecter)", flush=True)
+                    try:
+                        await page.wait_for_url("**/member/login/**", timeout=10000)
+                    except Exception:
+                        pass
+                    await page.wait_for_timeout(1200)
+                    await _dump_buttons(page)
+            except Exception as exc:
+                print(f"[capture] switch click failed: {exc}", flush=True)
         if await _page_is_session_refresh(page):
             await page.wait_for_timeout(1000)
             continue
@@ -307,8 +414,9 @@ async def _reveal_email_form(page, *, mode: str, domain: str = "de") -> bool:
             return True
         clicked = await _click_first(page, clicks, timeout=5000)
         if not clicked:
-            clicked = await _click_by_text_fuzzy(page, fuzzy)
+            clicked = await _click_by_text_fuzzy_safe(page, fuzzy)
         await page.wait_for_timeout(900 + attempt * 400)
+        await _close_social_popups(page)
         if await _email_field_visible(page):
             return True
         logger.info(
