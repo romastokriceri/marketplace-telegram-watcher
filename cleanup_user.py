@@ -17,6 +17,7 @@
     4. Видаляє, звітує скільки рядків прибрано з кожної БД
 
 Свідомо НЕ чіпає:
+    - профіль Chrome на Mac (acct-c<chat_id>-<домен>): лише нагадує про ручне видалення
     - group_topics.db — схема таблиці не переглядалась (group_topics.py не
       надавався), тож замість вгадувати назви колонок і ризикувати видалити
       не те, скрипт лише попереджає, що там може лишитись осиротілий запис
@@ -38,8 +39,14 @@ TARGETS = [
     ("db_path", "watches", "owner_chat_id"),
     ("accounts_db_path", "user_accounts", "chat_id"),
     ("accounts_db_path", "user_sessions", "chat_id"),
+    ("accounts_db_path", "user_sessions_archive", "chat_id"),
+    ("accounts_db_path", "vinted_accounts", "chat_id"),
+    ("accounts_db_path", "pending_credentials", "chat_id"),
+    ("accounts_db_path", "test_account", "chat_id"),
+    ("checkout_prefs_db_path", "checkout_prefs", "chat_id"),
     ("snipes_db_path", "snipes", "owner_chat_id"),
     ("purchase_intents_db_path", "purchase_intents", "posted_chat_id"),
+    ("purchase_intents_db_path", "purchase_intents", "requester_chat_id"),
 ]
 
 
@@ -74,6 +81,7 @@ def _backup(db_path: str) -> str | None:
 
 def _delete(db_path: str, table: str, column: str, chat_id: int) -> int:
     with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA secure_delete=ON")  # затирає видалені сторінки (паролі, blob)
         cursor = conn.execute(f"DELETE FROM {table} WHERE {column} = ?", (chat_id,))
         conn.commit()
         return cursor.rowcount
@@ -93,28 +101,32 @@ def main() -> None:
         "accounts_db_path": config.accounts_db_path,
         "snipes_db_path": config.snipes_db_path,
         "purchase_intents_db_path": config.purchase_intents_db_path,
+        "checkout_prefs_db_path": config.checkout_prefs_db_path,
     }
 
     print(f"Прев'ю видалення для chat_id={args.chat_id}:\n")
     found_any = False
-    previews: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    previews: dict[tuple[str, str, str], list[sqlite3.Row]] = {}
 
     for path_key, table, column in TARGETS:
         db_path = path_for[path_key]
         rows = _preview(db_path, table, column, args.chat_id)
-        previews[(path_key, table)] = rows
+        previews[(path_key, table, column)] = rows
         if rows:
             found_any = True
             print(f"  {db_path} :: {table} — {len(rows)} рядок(ів)")
             for row in rows:
                 shown = dict(row)
-                if shown.get("blob_enc"):
-                    shown["blob_enc"] = "<encrypted>"
+                for key in shown:
+                    if key.endswith("_enc") and shown[key]:
+                        shown[key] = "<encrypted>"
                 print(f"      {shown}")
         else:
             print(f"  {db_path} :: {table} — нічого не знайдено")
 
     print(
+        "\n⚠️  Профіль Chrome на Mac цей скрипт НЕ видаляє: виконайте на Mac "
+        "`rm -rf \"$HOME/Library/Application Support/marketplace-vinted/acct-c<chat_id>-*\"`."
         "\n⚠️  group_topics.db НЕ перевіряється автоматично (схема таблиці не відома "
         "цьому скрипту) — якщо в юзера були призначені теми супергрупи, там може "
         "лишитись осиротілий запис. Перевір вручну за потреби."
@@ -136,7 +148,7 @@ def main() -> None:
 
     print()
     for path_key, table, column in TARGETS:
-        rows = previews[(path_key, table)]
+        rows = previews[(path_key, table, column)]
         if not rows:
             continue
         db_path = path_for[path_key]
