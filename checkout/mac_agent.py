@@ -1395,23 +1395,50 @@ async def _dbg_login_error_candidates(page) -> None:
         return
     try:
         rows = await page.evaluate(
-            """() => [...document.querySelectorAll(
-                "[role='alert'], [aria-invalid='true'], [data-testid*='error' i], [class*='error' i], [class*='Error']"
-            )].slice(0, 12).map(e => ({
-                tag: e.tagName.toLowerCase(),
-                testid: e.getAttribute('data-testid') || '',
-                role: e.getAttribute('role') || '',
-                text: (e.innerText || '').trim().slice(0, 80),
-            }))"""
+            """() => {
+  const out = [];
+  const seen = new Set();
+  const add = (kind, e) => {
+    if (!e || seen.has(e) || out.length >= 40) return;
+    seen.add(e);
+    const r = e.getBoundingClientRect();
+    out.push({
+      kind: kind,
+      tag: e.tagName.toLowerCase(),
+      testid: e.getAttribute('data-testid') || '',
+      role: e.getAttribute('role') || '',
+      visible: r.width > 0 && r.height > 0,
+      text: (e.innerText || '').trim().slice(0, 80),
+    });
+  };
+  document.querySelectorAll("[role='alert'], [aria-invalid='true'], [data-testid*='error' i], [class*='error' i], [class*='invalid' i], [class*='notice' i]").forEach(e => add('sel', e));
+  document.querySelectorAll("form [data-testid]").forEach(e => add('form', e));
+  const re = /incorrect|invalid|erreur|mot de passe|password|wrong|impossible|unable|essayer/i;
+  document.querySelectorAll('div, span, p, li').forEach(e => {
+    if (e.children.length === 0 && re.test(e.innerText || '')) add('text', e);
+  });
+  return out;
+}"""
         )
     except Exception as exc:
         print(f"[login][debug] candidates error: {type(exc).__name__}", flush=True)
         return
-    for row in rows or []:
+    try:
+        path = urlparse(page.url).path
+    except Exception:
+        path = "?"
+    rows = rows or []
+    print(f"[login][debug] candidates={len(rows)} path={path}", flush=True)
+    for row in rows:
         text = row.get("text", "")
         if "@" in text:  # never echo anything that looks like the typed email
             text = "<hidden>"
-        print(f"[login][debug] error-candidate tag={row.get('tag')} testid={row.get('testid')!r} role={row.get('role')!r} text={text!r}", flush=True)
+        print(
+            f"[login][debug] cand kind={row.get('kind')} tag={row.get('tag')} "
+            f"testid={row.get('testid')!r} role={row.get('role')!r} "
+            f"visible={row.get('visible')} text={text!r}",
+            flush=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1540,6 +1567,13 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
         return LoginResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
     if not valid_account_id(payload.account_id):
         return LoginResponse(ok=False, code="bad_account", message="Невірний account_id.")
+    _early = _block_cooldown_left()
+    if _early > 0:
+        print(f"[login] cooldown після блокування: ще {int(_early // 60)} хв, Chrome не відкриваю", flush=True)
+        return LoginResponse(
+            ok=False, code="blocked",
+            message=f"Cooldown після блокування: ще {int(_early // 60)} хв. Chrome не відкривався.",
+        )
     try:
         from vinted_session_capture import _click_first
     except Exception as exc:
@@ -1565,6 +1599,12 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
             return LoginResponse(
                 ok=False, code="profile_busy", profile=profile.name,
                 message="У цьому акаунті відкритий припаркований checkout. Завершіть або скасуйте його.",
+            )
+        _left0 = _block_cooldown_left()
+        if _left0 > 0:
+            return LoginResponse(
+                ok=False, code="blocked", profile=profile.name,
+                message=f"Cooldown після блокування: ще {int(_left0 // 60)} хв. Chrome не відкривався.",
             )
         ctx = None
         try:
@@ -1594,13 +1634,6 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                     message="Сесія вже жива." if already else "Вхід виконано, сесію збережено в профілі Mac.",
                 )
 
-            _left = _block_cooldown_left()
-            if _left > 0:
-                print(f'[login] cooldown після блокування: ще {int(_left // 60)} хв', flush=True)
-                return LoginResponse(
-                    ok=False, code='blocked', profile=profile.name,
-                    message=f'Cooldown після блокування: ще {int(_left // 60)} хв.',
-                )
             await settle()
             set_stage(payload.account_id, "verifying", "existing_session")
             if await logged_in():
@@ -1651,7 +1684,7 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
             deadline = started + payload.timeout_s
             warned = False
             last_diag = 0.0
-            debug_dumped = False
+            dumps_done = 0
             while _time.monotonic() < deadline:
                 if await logged_in():
                     set_stage(payload.account_id, "verifying", "token")
@@ -1675,8 +1708,8 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                             ok=False, code="bad_credentials", profile=profile.name,
                             message="Невірний email або пароль.",
                         )
-                    if not debug_dumped and _time.monotonic() - submitted_at >= 4.0:
-                        debug_dumped = True
+                    if dumps_done < 3 and _time.monotonic() - submitted_at >= (4.0, 12.0, 25.0)[dumps_done]:
+                        dumps_done += 1
                         await _dbg_login_error_candidates(page)
                 if _time.monotonic() - last_diag > 10:
                     last_diag = _time.monotonic()
