@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -19,7 +20,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
+import mac_client
 import sessions_db
+import vinted_accounts_db
+import vinted_checkout_codes as checkout_codes
 import vinted_checkout_selectors as checkout_sel
 
 logger = logging.getLogger(__name__)
@@ -180,6 +184,7 @@ class PrepareCheckoutResult:
     trace_id: str = ""
     elapsed_ms: int = 0
     timings: tuple[dict[str, object], ...] = ()
+    summary: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -531,82 +536,104 @@ def _mac_agent_settings() -> tuple[str | None, str | None]:
     return url, secret or None
 
 
-def _mac_prepare_body(checkout_id, item_url, storage_state):
-    """Body for the Mac agent. storage_state = the user's cookies; localhost tunnel only, never log it."""
-    body = {
-        "request_id": f"checkout-{checkout_id or uuid.uuid4().hex}",
-        "item_url": item_url,
-    }
-    if storage_state is not None:
-        body["storage_state"] = storage_state
-    return body
+PROFILE_BUSY_RETRY_DELAY_S = 30.0
+
+
+def _mac_gate(account_id: str, host: str, db_path: str) -> str | None:
+    """Стан акаунта на сервері до виклику Mac. None означає, що можна готувати checkout."""
+    acc = vinted_accounts_db.get_account(account_id, host, db_path)
+    if acc is None:
+        return "account_missing"
+    if acc.blocked_until and acc.blocked_until > time.time():
+        return "blocked_cooldown"
+    if acc.status != vinted_accounts_db.LOGGED_IN:
+        return "login_required"
+    return None
+
+
+def _mac_failure(
+    domain: str,
+    code: str,
+    agent_message: str = "",
+    *,
+    summary: dict | None = None,
+    trace_id: str = "",
+    elapsed_ms: int = 0,
+    timings: tuple = (),
+) -> PrepareCheckoutResult:
+    info = checkout_codes.describe_prepare(code, agent_message, summary)
+    return PrepareCheckoutResult(
+        False,
+        domain,
+        "",
+        info.message,
+        code=code,
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        timings=timings,
+        summary=summary,
+    )
+
+
+def _record_account_code(account_id: str, host: str, code: str, db_path: str | None) -> None:
+    if not db_path or code not in checkout_codes.STATUS_CHANGING_CODES:
+        return
+    try:
+        vinted_accounts_db.apply_agent_code(
+            account_id, host, code,
+            detail=checkout_codes.PREPARE_MESSAGES.get(code, ""),
+            source=vinted_accounts_db.SOURCE_CHECK, db_path=db_path,
+        )
+    except Exception as exc:  # noqa: BLE001 - статус не має ламати відповідь клієнту
+        logger.warning("Could not record Vinted account status: %s", type(exc).__name__)
 
 
 async def _prepare_checkout_on_mac(
-    *, item_url: str, domain: str, checkout_id: str, storage_state: dict | None = None
+    *,
+    item_url: str,
+    domain: str,
+    checkout_id: str,
+    chat_id: int | None = None,
+    account_id: str | None = None,
+    db_path: str | None = None,
+    storage_state: dict | None = None,
 ) -> PrepareCheckoutResult:
     """Ask the localhost-only Mac agent to stop at Pay in visible Chrome.
 
-    The server does not send credentials, storage state, preferences or card
-    data. The Mac owns its Vinted browser profile and payment confirmation.
+    The server sends only account_id and the region: the session lives in the Mac
+    Chrome profile (storage_state is no longer accepted and is ignored here).
+    With db_path, the account must be logged_in on the server, and the codes
+    login_required / blocked / datadome_challenge update its status.
     """
-    agent_url, secret = _mac_agent_settings()
-    if not agent_url or not secret:
-        return PrepareCheckoutResult(
-            False,
-            domain,
-            "",
-            "Локальний Mac checkout не налаштований: потрібні "
-            "MAC_CHECKOUT_URL=http://127.0.0.1:PORT і MAC_AGENT_SECRET. "
-            "Оплату не запускали.",
-        )
-    started = time.perf_counter()
-    try:
-        timeout = httpx.Timeout(35.0, connect=5.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{agent_url}/v1/prepare",
-                headers={"X-Mac-Agent-Secret": secret},
-                json=_mac_prepare_body(checkout_id, item_url, storage_state),
-            )
-        if response.status_code == 401:
-            return PrepareCheckoutResult(
-                False, domain, "", "Mac-agent відхилив секрет. Оплату не запускали."
-            )
-        if response.status_code != 200:
-            detail = ""
-            if response.status_code == 422:
-                try:
-                    errs = response.json().get("detail") or []
-                    detail = " Деталі: " + "; ".join(
-                        f"{'.'.join(str(x) for x in e.get('loc', []))}: {e.get('msg')}"
-                        for e in errs
-                        if isinstance(e, dict)
-                    )
-                except (ValueError, AttributeError, TypeError):
-                    pass
-            logger.warning("Mac agent HTTP %s%s", response.status_code, detail[:300])
-            return PrepareCheckoutResult(
-                False,
-                domain,
-                "",
-                f"Mac-agent відхилив запит (HTTP {response.status_code}).{detail[:200]} Оплату не запускали.",
-            )
-        payload = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Mac checkout agent unavailable domain=%s: %s", domain, type(exc).__name__)
-        return PrepareCheckoutResult(
-            False,
-            domain,
-            "",
-            "Не вдалося зв’язатися з Mac-agent. Перевірте Mac, agent і SSH-тунель; оплату не запускали.",
-        )
+    del storage_state  # deprecated: the Mac profile owns the session
+    host = vinted_accounts_db.host_for_short(domain)
+    if host is None:
+        return _mac_failure(domain, "bad_request")
+    if account_id is None:
+        if chat_id is None:
+            return _mac_failure(domain, "bad_request")
+        account_id = vinted_accounts_db.client_account_id(chat_id)
+    if db_path:
+        gate = _mac_gate(account_id, host, db_path)
+        if gate:
+            return _mac_failure(domain, gate, trace_id=checkout_id)
 
-    if not isinstance(payload, dict):
-        return PrepareCheckoutResult(False, domain, "", "Mac-agent повернув некоректну відповідь.")
+    started = time.perf_counter()
+    request_id = f"checkout-{checkout_id or uuid.uuid4().hex}"
+    payload = await asyncio.to_thread(mac_client.prepare, request_id, item_url, account_id, host)
+    if str(payload.get("code") or "") == "profile_busy":
+        logger.info("Mac profile busy; one retry in %.0fs", PROFILE_BUSY_RETRY_DELAY_S)
+        await asyncio.sleep(PROFILE_BUSY_RETRY_DELAY_S)
+        payload = await asyncio.to_thread(mac_client.prepare, request_id, item_url, account_id, host)
+
     result_domain = str(payload.get("domain") or domain)
-    message = str(payload.get("message") or "Mac-agent не повернув деталі.")
+    agent_message = str(payload.get("message") or "")
+    ok = payload.get("ok") is True
     code = str(payload.get("code") or "")
+    if ok and not code:
+        code = "checkout_ready"
+    if not code:
+        code = "browser_error"
     trace_id = str(payload.get("trace_id") or checkout_id)
     try:
         elapsed_ms = max(0, int(payload.get("elapsed_ms") or 0))
@@ -616,36 +643,35 @@ async def _prepare_checkout_on_mac(
     timings = tuple(item for item in raw_timings if isinstance(item, dict)) if isinstance(raw_timings, list) else ()
     roundtrip_ms = round((time.perf_counter() - started) * 1_000)
     timings += ({"name": "server_to_mac_roundtrip", "duration_ms": roundtrip_ms, "outcome": "ok"},)
-    logger.info(
-        "Mac agent prepare: ok=%s code=%s trace=%s elapsed_ms=%s message=%s",
-        payload.get("ok"), code, trace_id, max(elapsed_ms, roundtrip_ms), message[:200],
-    )
-    if not payload.get("ok"):
-        return PrepareCheckoutResult(
-            False,
-            result_domain,
-            "",
-            message,
-            code=code,
-            trace_id=trace_id,
-            elapsed_ms=max(elapsed_ms, roundtrip_ms),
-            timings=timings,
+    elapsed_ms = max(elapsed_ms, roundtrip_ms)
+    summary = checkout_codes.clean_summary(payload.get("summary"))
+    logger.info("Mac agent prepare: ok=%s code=%s trace=%s elapsed_ms=%s", ok, code, trace_id, elapsed_ms)
+
+    if not ok:
+        _record_account_code(account_id, host, code, db_path)
+        return _mac_failure(
+            result_domain, code, agent_message, summary=summary,
+            trace_id=trace_id, elapsed_ms=elapsed_ms, timings=timings,
         )
     agent_checkout_id = str(payload.get("checkout_id") or "")
     if not agent_checkout_id:
-        return PrepareCheckoutResult(False, result_domain, "", "Mac-agent не повернув ID checkout.")
+        return _mac_failure(
+            result_domain, "agent_error", "Mac-agent не повернув ID checkout.",
+            trace_id=trace_id, elapsed_ms=elapsed_ms, timings=timings,
+        )
     return PrepareCheckoutResult(
         True,
         result_domain,
         "",
-        message,
+        checkout_codes.describe_prepare("checkout_ready", agent_message).message,
         persistent_browser=True,
         checkout_id=agent_checkout_id,
         local_browser=True,
         code=code,
         trace_id=trace_id,
-        elapsed_ms=max(elapsed_ms, roundtrip_ms),
+        elapsed_ms=elapsed_ms,
         timings=timings,
+        summary=summary,
     )
 
 
@@ -702,17 +728,11 @@ async def probe_checkout_on_mac(
 
 
 async def _cancel_mac_checkout(checkout_id: str) -> None:
-    agent_url, secret = _mac_agent_settings()
-    if not agent_url or not secret or not checkout_id:
+    if not checkout_id:
         return
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
-            await client.post(
-                f"{agent_url}/v1/cancel/{checkout_id}",
-                headers={"X-Mac-Agent-Secret": secret},
-            )
-    except httpx.HTTPError:
-        logger.warning("Could not cancel Mac checkout", exc_info=True)
+    result = await asyncio.to_thread(mac_client.cancel, checkout_id)
+    if result.get("cancelled") is not True:
+        logger.warning("Could not cancel Mac checkout: code=%s", result.get("code"))
 
 
 async def _prepare_checkout_persistent(
@@ -1108,25 +1128,15 @@ async def prepare_checkout(
             f"Регіон не збігається: посилання веде на Vinted {url_domain}, а вибрано {requested_domain}. Checkout зупинено.",
         )
     prefer = url_domain
-    # In local mode, the visible Mac Chrome owns Vinted login/cookies. The
-    # server intentionally has neither and must not demand accounts.db.
+    # In local mode the Mac Chrome profile owns the Vinted session. The server sends
+    # only account_id + region and requires a logged_in account in vinted_accounts.
     if local_checkout_mode_enabled():
-        mac_session = None
-        if _env_truthy("MAC_AGENT_USER_SESSIONS", "1"):
-            try:
-                mac_session = sessions_db.load_blob(
-                    chat_id, sessions_db.PLATFORM_VINTED, prefer, encryption_key, db_path
-                )
-            except Exception:
-                logger.warning("Could not decrypt Vinted session for Mac checkout", exc_info=True)
-                mac_session = None
-            if mac_session is None:
-                return PrepareCheckoutResult(False, prefer or "", "", _NO_SESSION_HINT)
         return await _prepare_checkout_on_mac(
             item_url=item_url,
             domain=prefer,
             checkout_id=str(checkout_id or f"mac-{uuid.uuid4().hex}"),
-            storage_state=mac_session,
+            chat_id=chat_id,
+            db_path=db_path,
         )
 
     sessions = [

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from fake_mac_agent import SECRET, FakeAgent
+
 from purchase_handlers import _pay_keyboard
 from vinted_actor import (
     _prepare_checkout_on_mac,
@@ -35,14 +37,15 @@ def test_mac_checkout_keyboard_has_no_pay_or_listing_url():
 
 @pytest.mark.asyncio
 async def test_mac_agent_prepare_returns_only_a_parked_local_checkout(monkeypatch):
-    import respx
-
-    monkeypatch.setenv("MAC_CHECKOUT_URL", "http://127.0.0.1:43128")
-    monkeypatch.setenv("MAC_AGENT_SECRET", "test-secret")
-    with respx.mock(assert_all_called=True) as mock:
-        route = mock.post("http://127.0.0.1:43128/v1/prepare").respond(
+    agent = FakeAgent().start()
+    try:
+        monkeypatch.setenv("MAC_CHECKOUT_URL", agent.url)
+        monkeypatch.setenv("MAC_AGENT_SECRET", SECRET)
+        agent.set(
+            "POST",
+            "/v1/prepare",
             200,
-            json={
+            {
                 "ok": True,
                 "code": "checkout_ready",
                 "message": "Ready in local Chrome.",
@@ -57,11 +60,19 @@ async def test_mac_agent_prepare_returns_only_a_parked_local_checkout(monkeypatc
             item_url="https://www.vinted.de/items/123-example",
             domain="de",
             checkout_id="intent-123",
+            chat_id=7,
         )
+    finally:
+        agent.stop()
 
-    assert route.called
-    request = route.calls[0].request
-    assert request.headers["X-Mac-Agent-Secret"] == "test-secret"
+    sent = [body for method, path, body in agent.seen if path == "/v1/prepare"][0]
+    # Сервер передає лише акаунт і регіон: жодних cookies, паролів чи storage_state.
+    assert sent == {
+        "request_id": "checkout-intent-123",
+        "item_url": "https://www.vinted.de/items/123-example",
+        "account_id": "c7",
+        "domain": "vinted.de",
+    }
     assert result.ok is True
     assert result.local_browser is True
     assert result.checkout_url == ""
@@ -88,17 +99,19 @@ def test_local_buyer_requires_explicit_binding_for_multiple_owners(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mac_agent_prepare_fails_closed_on_unauthorized(monkeypatch):
-    import respx
-
-    monkeypatch.setenv("MAC_CHECKOUT_URL", "http://127.0.0.1:43128")
-    monkeypatch.setenv("MAC_AGENT_SECRET", "wrong-secret")
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://127.0.0.1:43128/v1/prepare").respond(401)
+    agent = FakeAgent().start()
+    try:
+        monkeypatch.setenv("MAC_CHECKOUT_URL", agent.url)
+        monkeypatch.setenv("MAC_AGENT_SECRET", "wrong-secret")
         result = await _prepare_checkout_on_mac(
             item_url="https://www.vinted.de/items/123-example",
             domain="de",
             checkout_id="intent-123",
+            chat_id=7,
         )
+    finally:
+        agent.stop()
 
     assert result.ok is False
+    assert result.code == "agent_auth"
     assert "секрет" in result.message
