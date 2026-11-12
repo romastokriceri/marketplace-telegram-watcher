@@ -1,9 +1,10 @@
 """Local Mac agent for preparing a Vinted checkout in visible Chrome.
 
 The agent binds only to localhost.  It never accepts or exports cookies,
-passwords, card data, or a command to press Pay.  A future server integration
-may ask it to prepare an item; the buyer completes payment and 3DS in the
-locally visible Chrome window.
+passwords or card data.  A server may ask it to prepare an item.  Pressing Pay
+through POST /v1/pay is OFF unless MAC_AGENT_ALLOW_PAY=1, and even then it only
+reports "would_click" unless MAC_AGENT_PAY_DRY=0 is set explicitly.  3DS and the
+first real payment stay with a human in the visible Chrome window.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import os
 import random
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -231,6 +233,21 @@ class PrepareResponse(BaseModel):
     summary: CheckoutSummary | None = None
 
 
+class PayRequest(BaseModel):
+    expected_total_cents: int = Field(gt=0, le=10_000_000)
+    currency: str = Field(min_length=3, max_length=3)
+
+
+class PayResponse(BaseModel):
+    ok: bool
+    code: str
+    message: str
+    checkout_id: str | None = None
+    total_cents: int | None = None
+    currency: str | None = None
+    url_path: str | None = None  # path only, never the query
+
+
 def _log_token_ages(cookies):
     import base64, json as _j, time as _t
     for c in cookies:
@@ -326,6 +343,7 @@ class MacVintedAgent:
         self._active = asyncio.Semaphore(_env_int("MAC_AGENT_MAX_ACTIVE", 1, 1))
         self._slots: dict[str, _Slot] = {}
         self._ttl_tasks: dict[str, asyncio.Task] = {}
+        self._paid: dict[str, float] = {}  # checkout_id -> time of the one Pay click
 
     # ---- leases -------------------------------------------------------
 
@@ -1103,6 +1121,133 @@ class MacVintedAgent:
             domain=domain,
         )
 
+    async def pay(self, checkout_id: str, request: "PayRequest") -> "PayResponse":
+        """Press Pay on the parked checkout: once, and only when every flag and check allows it."""
+
+        def reply(code: str, message: str, *, ok: bool = False, **extra) -> PayResponse:
+            return PayResponse(ok=ok, code=code, message=message, checkout_id=checkout_id, **extra)
+
+        def money(cents: int) -> str:
+            return f"{cents / 100:.2f}"
+
+        if not _pay_allowed():
+            return reply("pay_disabled", "Оплата вимкнена: MAC_AGENT_ALLOW_PAY не дорівнює 1. Pay не натиснуто.")
+        already = "Pay для цього checkout уже натискали. Другого кліку не буде."
+        if checkout_id in self._paid:
+            return reply("already_paid", already)
+
+        wanted = checkout_id.encode("utf-8", "replace")
+
+        def _matches(slot: _Slot | None) -> bool:
+            return (
+                slot is not None
+                and slot.checkout is not None
+                and hmac.compare_digest(slot.checkout.checkout_id.encode("utf-8", "replace"), wanted)
+            )
+
+        key = next((k for k, slot in list(self._slots.items()) if _matches(slot)), None)
+        if key is None:
+            return reply("not_ready", "Checkout не знайдено: вікно закрите або минув час очікування. Pay не натиснуто.")
+        lock = self._account_locks.setdefault(key, asyncio.Lock())
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=min(_lock_wait_s(), 5.0))
+        except TimeoutError:
+            return reply("not_ready", "Профіль цього акаунта зайнятий. Pay не натиснуто.")
+        try:
+            if checkout_id in self._paid:
+                return reply("already_paid", already)
+            slot = self._slots.get(key)
+            if not _matches(slot):
+                return reply("not_ready", "Checkout більше не припаркований. Pay не натиснуто.")
+            parked = slot.checkout
+            page = parked.page
+            try:
+                if page.is_closed():
+                    return reply("not_ready", "Вікно checkout закрите. Pay не натиснуто.")
+                parsed = urlparse(page.url)
+            except Exception:
+                return reply("not_ready", "Не вдалося перевірити сторінку. Pay не натиснуто.")
+            hosts = {h for h, code in SUPPORTED_HOSTS.items() if code == parked.domain}
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            if host not in hosts or not parsed.path.startswith("/checkout"):
+                return reply("not_ready", "Сторінка вже не /checkout. Pay не натиснуто.", url_path=parsed.path or None)
+            if await _careful_blocked(page):
+                _mark_blocked(parked.account_id or None)
+                return reply("pay_error", "Vinted тимчасово обмежив доступ. Pay не натиснуто.")
+            for testid, what in (
+                ("empty-shipping-address-details", "адреси доставки"),
+                ("payment-card-add-button", "картки"),
+            ):
+                try:
+                    if await page.locator(f"[data-testid='{testid}']").first.is_visible():
+                        return reply("not_ready", f"У checkout немає {what}. Pay не натиснуто.")
+                except Exception:
+                    pass
+            button = page.locator(_PAY_BUTTON_SEL).first
+            try:
+                if not await button.is_visible(timeout=1_500):
+                    return reply("not_ready", "Кнопки Pay на сторінці немає. Pay не натиснуто.")
+                if not await button.is_enabled(timeout=1_500):
+                    return reply("not_ready", "Кнопка Pay неактивна. Pay не натиснуто.")
+            except Exception:
+                return reply("not_ready", "Не вдалося перевірити кнопку Pay. Pay не натиснуто.")
+            seen = await _read_summary(page, address_present=None, card_present=None)
+            if seen.total_cents is None:
+                return reply("not_ready", "Не вдалося прочитати суму на сторінці. Pay не натиснуто.")
+            if seen.total_cents != request.expected_total_cents or (
+                seen.currency and seen.currency != request.currency.upper()
+            ):
+                return reply(
+                    "amount_mismatch",
+                    f"На сторінці {money(seen.total_cents)} {seen.currency or ''}, очікувалось "
+                    f"{money(request.expected_total_cents)} {request.currency.upper()}. Pay не натиснуто.".replace("  ", " "),
+                    total_cents=seen.total_cents,
+                    currency=seen.currency,
+                )
+            known = {"total_cents": seen.total_cents, "currency": seen.currency}
+            if _pay_dry():
+                print(f"[pay] DRY: would click Pay, checkout={checkout_id} total_cents={seen.total_cents}", flush=True)
+                return reply(
+                    "would_click",
+                    "DRY: усі перевірки пройдені, Pay не натиснуто (MAC_AGENT_PAY_DRY не дорівнює 0).",
+                    url_path=parsed.path or None,
+                    **known,
+                )
+            # Mark BEFORE the click: whatever happens next, a second click is never possible.
+            now = time.time()
+            self._paid = {k: t for k, t in self._paid.items() if now - t < 24 * 3600}
+            self._paid[checkout_id] = now
+            print(f"[pay] CLICK Pay, checkout={checkout_id} total_cents={seen.total_cents}", flush=True)
+            try:
+                await button.click(timeout=5_000)
+            except Exception as exc:
+                self._arm_ttl(key)
+                return reply(
+                    "pay_error",
+                    f"Клік Pay не вдався ({type(exc).__name__}). Перевірте вікно Chrome вручну; повторного кліку не буде.",
+                    url_path=parsed.path or None,
+                    **known,
+                )
+            self._arm_ttl(key)  # keep the window open for 3DS
+            verdict, path = await _watch_after_pay(page)
+            if verdict == "confirmed":
+                return reply("order_confirmed", "Замовлення підтверджено.", ok=True, url_path=path, **known)
+            if verdict == "three_ds":
+                return reply(
+                    "three_ds_required",
+                    "Потрібне підтвердження 3DS: завершіть його у вікні Chrome на Mac.",
+                    url_path=path,
+                    **known,
+                )
+            return reply(
+                "pay_clicked_unverified",
+                "Pay натиснуто, але підтвердження замовлення не розпізнано. Перевірте замовлення у Vinted.",
+                url_path=path,
+                **known,
+            )
+        finally:
+            lock.release()
+
     async def cancel(self, checkout_id: str) -> bool:
         """Close the parked checkout with this id. False if unknown or its profile is busy."""
         wanted = checkout_id.encode("utf-8", "replace")
@@ -1141,7 +1286,99 @@ def _verify_secret(provided: str | None) -> None:
 
 
 agent = MacVintedAgent()
-app = FastAPI(title="Marketplace Vinted Mac Agent", docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def _lifespan(_app):
+    """Starts the keepalive scheduler and makes sure nothing is left running on shutdown."""
+    scheduler = asyncio.get_running_loop().create_task(_keepalive_scheduler())
+    try:
+        yield
+    finally:
+        scheduler.cancel()
+        for task in list(_KEEPALIVE_TASKS):
+            task.cancel()
+        await asyncio.gather(scheduler, *list(_KEEPALIVE_TASKS), return_exceptions=True)
+
+
+app = FastAPI(title="Marketplace Vinted Mac Agent", docs_url=None, redoc_url=None, lifespan=_lifespan)
+
+
+# --- Pay (A5) --------------------------------------------------------------------------------
+
+_PAY_BUTTON_SEL = "[data-testid='single-checkout-order-summary-purchase-button']"
+
+
+def _pay_allowed() -> bool:
+    return os.getenv("MAC_AGENT_ALLOW_PAY", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _pay_dry() -> bool:
+    """Dry run unless MAC_AGENT_PAY_DRY is explicitly switched off. Unset means dry."""
+    return os.getenv("MAC_AGENT_PAY_DRY", "1").strip().lower() not in ("0", "false", "no")
+
+
+# TODO(A5): the 3DS and order-confirmation URLs of Vinted are unknown until the owner makes the
+# first real payment by hand with MAC_AGENT_DEBUG=1 ([dbg:pay] prints the URL path and the hosts of
+# the frames, never the query). While both lists are empty (and no env rule is set) a click ends as
+# pay_clicked_unverified. Patterns are regular expressions tested against "<host><path>".
+# MAC_AGENT_PAY_3DS_RE / MAC_AGENT_PAY_CONFIRM_RE add one pattern each.
+_PAY_3DS_RE: list[str] = []
+_PAY_CONFIRM_RE: list[str] = []
+
+
+def _pay_rules() -> tuple[list, list]:
+    def compile_all(patterns: list[str], env_name: str) -> list:
+        extra = os.getenv(env_name, "").strip()
+        out = []
+        for pattern in list(patterns) + ([extra] if extra else []):
+            try:
+                out.append(re.compile(pattern, re.I))
+            except re.error:
+                pass
+        return out
+
+    return compile_all(_PAY_3DS_RE, "MAC_AGENT_PAY_3DS_RE"), compile_all(_PAY_CONFIRM_RE, "MAC_AGENT_PAY_CONFIRM_RE")
+
+
+def _url_key(url: str) -> str:
+    parsed = urlparse(url or "")
+    return f"{(parsed.hostname or '').lower()}{parsed.path}"
+
+
+async def _watch_after_pay(page) -> tuple[str | None, str | None]:
+    """After the click: "confirmed", "three_ds" or None, plus the URL path (no query).
+    Only configured rules can say more than None. With no rules there is nothing to wait for,
+    so it just observes for MAC_AGENT_PAY_OBSERVE_S (5 s) and reports what it saw."""
+    three_ds, confirm = _pay_rules()
+    if three_ds or confirm:
+        wait_s = _env_float("MAC_AGENT_PAY_WAIT_S", 90.0, 0.0)
+    else:
+        wait_s = _env_float("MAC_AGENT_PAY_OBSERVE_S", 5.0, 0.0)
+    deadline = time.monotonic() + wait_s
+    path: str | None = None
+    frame_hosts: list[str] = []
+    verdict: str | None = None
+    while True:
+        try:
+            if page.is_closed():
+                break
+            path = urlparse(page.url).path or None
+            key = _url_key(page.url)
+            frames = [str(getattr(f, "url", "")) for f in getattr(page, "frames", [])]
+            frame_hosts = sorted({urlparse(u).hostname or "" for u in frames} - {""})
+            if any(rule.search(key) for rule in confirm):
+                verdict = "confirmed"
+                break
+            if any(rule.search(k) for rule in three_ds for k in [key, *[_url_key(u) for u in frames]]):
+                verdict = "three_ds"
+                break
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            break
+        await page.wait_for_timeout(1_000)
+    if _debug_enabled():
+        print(f"[dbg:pay] path={path} frame_hosts={frame_hosts} verdict={verdict}", flush=True)
+    return verdict, path
 
 
 # --- /checkout summary and step pauses (A4) -------------------------------------------------
@@ -1689,6 +1926,10 @@ async def check_session(
     """Is the profile still logged in? Opens the home page, closes cookie/country
     gates and reads the session state. No other clicks; the window is closed after."""
     _verify_secret(x_mac_agent_secret)
+    return await _check_session_impl(payload)
+
+
+async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckResponse:
     domain = normalize_domain(payload.domain)
     if domain is None:
         return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
@@ -2232,6 +2473,119 @@ async def _careful_reveal(page, *, full_domain: str, on_stage=None) -> bool:
     return visible
 
 
+@app.post("/v1/pay/{checkout_id}", response_model=PayResponse)
+async def pay_checkout(
+    checkout_id: str,
+    payload: PayRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> PayResponse:
+    _verify_secret(x_mac_agent_secret)
+    if not 1 <= len(checkout_id) <= 128:
+        return PayResponse(ok=False, code="not_ready", message="Невірний checkout_id. Pay не натиснуто.")
+    return await agent.pay(checkout_id, payload)
+
+
+# --- Keepalive (A6) ---------------------------------------------------------------------------
+# session/check for every acct-* profile, one after another, 30-90 s apart. No clicks beyond what
+# session/check does (it closes cookie/country gates). Stops at the first block or challenge.
+# The log has profile names and result codes only.
+
+_PROFILE_NAME_RE = re.compile(r"acct-([A-Za-z0-9_-]{1,40})-(vinted\.[a-z.]{2,10})")
+_KEEPALIVE_STOP_CODES = {"blocked", "datadome_challenge"}
+_KEEPALIVE: dict = {"running": False, "started_at": 0, "finished_at": 0, "results": []}
+_KEEPALIVE_TASKS: set = set()
+
+
+def _list_profiles() -> list[tuple[str, str]]:
+    """(account_id, domain) of every acct-* profile directory, sorted by name."""
+    try:
+        names = sorted(p.name for p in _profiles_root().iterdir() if p.is_dir())
+    except Exception:
+        return []
+    out: list[tuple[str, str]] = []
+    for name in names:
+        match = _PROFILE_NAME_RE.fullmatch(name)
+        if match and valid_account_id(match.group(1)) and normalize_domain(match.group(2)) == match.group(2):
+            out.append((match.group(1), match.group(2)))
+    return out
+
+
+def _keepalive_pause_s() -> float:
+    low = _env_float("MAC_AGENT_KEEPALIVE_PAUSE_MIN_S", 30.0, 0.0)
+    high = _env_float("MAC_AGENT_KEEPALIVE_PAUSE_MAX_S", 90.0, 0.0)
+    return random.uniform(min(low, high), max(low, high))
+
+
+async def _run_keepalive() -> list[dict]:
+    results: list[dict] = []
+    first = True
+    for account_id, domain in _list_profiles():
+        if _block_cooldown_left() > 0:
+            results.append({"profile": "*", "code": "blocked"})
+            print("[keepalive] cooldown після блокування: зупиняюсь, Chrome не відкриваю", flush=True)
+            break
+        name = profile_name(account_id, domain)
+        if _block_cooldown_left(account_id) > 0:
+            results.append({"profile": name, "code": "blocked"})
+            continue
+        if not first:
+            await asyncio.sleep(_keepalive_pause_s())
+        first = False
+        response = await _check_session_impl(SessionCheckRequest(account_id=account_id, domain=domain))
+        results.append({"profile": name, "code": response.code})
+        print(f"[keepalive] {name} -> {response.code}", flush=True)
+        if response.code in _KEEPALIVE_STOP_CODES:
+            break
+    return results
+
+
+async def _keepalive_body() -> None:
+    try:
+        _KEEPALIVE["results"] = await _run_keepalive()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        print(f"[keepalive] помилка: {type(exc).__name__}", flush=True)
+        _KEEPALIVE["results"] = [{"profile": "*", "code": "error"}]
+    finally:
+        _KEEPALIVE.update(running=False, finished_at=int(time.time()))
+
+
+def _start_keepalive() -> bool:
+    """Start one run in the background. False if a run is already going."""
+    if _KEEPALIVE["running"]:
+        return False
+    _KEEPALIVE.update(running=True, started_at=int(time.time()), results=[])
+    task = asyncio.get_running_loop().create_task(_keepalive_body())
+    _KEEPALIVE_TASKS.add(task)
+    task.add_done_callback(_KEEPALIVE_TASKS.discard)
+    return True
+
+
+async def _keepalive_scheduler() -> None:
+    hours = _env_float("MAC_AGENT_KEEPALIVE_H", 6.0, 0.0)
+    if hours <= 0:
+        return
+    await asyncio.sleep(_env_float("MAC_AGENT_KEEPALIVE_FIRST_S", 300.0, 0.0))
+    while True:
+        _start_keepalive()
+        await asyncio.sleep(hours * 3600)
+
+
+@app.post("/v1/keepalive")
+async def keepalive_start(x_mac_agent_secret: str | None = Header(default=None)) -> dict:
+    """Start a keepalive run now (in the background). Poll GET /v1/keepalive/status."""
+    _verify_secret(x_mac_agent_secret)
+    started = _start_keepalive()
+    return {"started": started, "running": bool(_KEEPALIVE["running"]), "profiles": len(_list_profiles())}
+
+
+@app.get("/v1/keepalive/status")
+async def keepalive_status(x_mac_agent_secret: str | None = Header(default=None)) -> dict:
+    _verify_secret(x_mac_agent_secret)
+    return {**_KEEPALIVE, "results": list(_KEEPALIVE["results"])}
+
+
 @app.post("/v1/cancel/{checkout_id}")
 async def cancel_checkout(
     checkout_id: str,
@@ -2245,6 +2599,11 @@ def main() -> None:
     import uvicorn
 
     _migrate_legacy_block()
+    print(
+        f"[pay] ALLOW_PAY={'1' if _pay_allowed() else '0'} DRY={'1' if _pay_dry() else '0'} "
+        "(клік можливий лише при ALLOW_PAY=1 і явному DRY=0)",
+        flush=True,
+    )
 
     # Localhost only. A server can reach it only through a deliberately
     # configured authenticated SSH reverse tunnel.

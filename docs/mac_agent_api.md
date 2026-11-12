@@ -88,3 +88,64 @@ cooldown (глобальний або цього акаунта), і так са
 | `MAC_AGENT_SUMMARY_SEL_TOTAL`, `_SHIPPING`, `_CARD` | порожньо | Селектор тексту з сумою, доставкою, карткою |
 
 Дампи кнопок (`[dbg:...]`) тепер друкуються лише при `MAC_AGENT_DEBUG=1` (раніше за замовчуванням були увімкнені). У дампі кнопок текст адреси, оплати й контактів замінюється на `<hidden>`.
+
+## Pay (A5)
+
+`POST /v1/pay/{checkout_id}` з тілом `{expected_total_cents, currency}`. Відповідь:
+`{ok, code, message, checkout_id, total_cents, currency, url_path}` (`url_path` без query).
+
+**Прапори.** Без `MAC_AGENT_ALLOW_PAY=1` завжди `pay_disabled`, нічого не перевіряється й не натискається.
+Із `ALLOW_PAY=1`, але без явного `MAC_AGENT_PAY_DRY=0`, це dry-run: усі перевірки виконуються, у лог іде
+`[pay] DRY: would click Pay`, відповідь `would_click` (`ok=false`, гроші не списано). Справжній клік лише при
+`ALLOW_PAY=1` **і** `PAY_DRY=0`. Режим друкується при старті агента.
+
+**Коди.** `order_confirmed` (`ok=true`), `pay_clicked_unverified`, `three_ds_required`, `amount_mismatch`,
+`not_ready`, `already_paid`, `pay_error`, `pay_disabled`, а також `would_click` (лише dry-run, додано до
+контракту; сервер має трактувати його як «не оплачено»).
+
+**Перед кліком** (інакше нічого не натискається): `checkout_id` збігається з припаркованим; вікно відкрите;
+адреса сторінки на домені цього checkout і шлях починається з `/checkout`; немає сторінки блокування;
+немає маркерів порожньої адреси чи картки; кнопка `single-checkout-order-summary-purchase-button` видима й
+активна; сума на сторінці дорівнює `expected_total_cents`, а валюта (якщо прочитана) збігається, інакше
+`amount_mismatch`. Сума, яку не вдалося прочитати, дає `not_ready`.
+
+**Рівно один клік.** `checkout_id` позначається як оплачений ДО кліку. Повторний виклик (також паралельний,
+також після невдалого кліку) дає `already_paid`; для нової спроби потрібен новий prepare. Після кліку вікно
+лишається відкритим (таймер парковки запускається заново), щоб людина могла завершити 3DS.
+
+**Після кліку.** Агент розпізнає 3DS і підтвердження лише за правилами `_PAY_3DS_RE` / `_PAY_CONFIRM_RE`
+(або `MAC_AGENT_PAY_3DS_RE` / `MAC_AGENT_PAY_CONFIRM_RE`, регулярка проти `host+path`). **Правил поки немає:**
+URL 3DS і підтвердження невідомі. Тому будь-який клік закінчується `pay_clicked_unverified` після короткого
+спостереження (`MAC_AGENT_PAY_OBSERVE_S`, 5 с). Щоб їх дізнатись, власник першу справжню оплату робить сам
+вручну з `MAC_AGENT_DEBUG=1`: рядок `[dbg:pay] path=... frame_hosts=[...]` покаже шлях і хости iframe без query.
+
+Перша справжня оплата через агента не робиться, доки правила не знято й не перевірено на тестовій покупці.
+
+| Змінна | Типово | Призначення |
+| --- | --- | --- |
+| `MAC_AGENT_ALLOW_PAY` | `0` | Дозвіл на ендпоінт: без `1` завжди `pay_disabled` |
+| `MAC_AGENT_PAY_DRY` | `1` (якщо не задано) | `0` вмикає справжній клік |
+| `MAC_AGENT_PAY_OBSERVE_S` | `5` | Спостереження після кліку, коли правил немає |
+| `MAC_AGENT_PAY_WAIT_S` | `90` | Очікування після кліку, коли правила задано |
+| `MAC_AGENT_PAY_3DS_RE`, `MAC_AGENT_PAY_CONFIRM_RE` | порожньо | Регулярка для 3DS і підтвердження |
+
+## Keepalive (A6)
+
+Щоб сесії жили, агент сам раз на `MAC_AGENT_KEEPALIVE_H` годин (типово 6; `0` вимикає) робить `session/check`
+для кожного каталогу профілю `acct-<account_id>-<domain>`, по черзі, з паузою 30–90 с між профілями. Перший
+прогін через `MAC_AGENT_KEEPALIVE_FIRST_S` (типово 300 с) після старту. Інших кліків немає (лише закриття
+cookie й вибору країни, як у `session/check`). У логу тільки назва профілю й код.
+
+Прогін зупиняється одразу, якщо діє cooldown, або якщо профіль повернув `blocked` чи `datadome_challenge`.
+Профіль, зайнятий іншою операцією або з припаркованим checkout, дає `profile_busy` й пропускається.
+
+* `POST /v1/keepalive`: запустити прогін зараз у фоні. Відповідь `{started, running, profiles}`
+  (`started=false`, якщо прогін уже триває).
+* `GET /v1/keepalive/status`: `{running, started_at, finished_at, results: [{profile, code}]}`.
+  `profile` це `acct-...`, `*` означає «усе зупинено» (cooldown), `code` це код `session/check` або `error`.
+
+| Змінна | Типово | Призначення |
+| --- | --- | --- |
+| `MAC_AGENT_KEEPALIVE_H` | `6` | Інтервал у годинах; `0` вимикає планувальник |
+| `MAC_AGENT_KEEPALIVE_FIRST_S` | `300` | Затримка першого прогону після старту |
+| `MAC_AGENT_KEEPALIVE_PAUSE_MIN_S`, `_MAX_S` | `30`, `90` | Пауза між профілями |
