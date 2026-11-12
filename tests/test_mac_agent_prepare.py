@@ -112,7 +112,8 @@ class SummaryPage:
         return TextLocator(self.texts.get(selector))
 
 
-def test_summary_without_selectors_keeps_only_the_known_flags():
+def test_summary_without_selectors_keeps_only_the_known_flags(monkeypatch):
+    monkeypatch.setattr(mac_agent, "_SUMMARY_SEL", {"total": [], "shipping": [], "card": []})
     page = SummaryPage({})
     s = run(mac_agent._read_summary(page, address_present=True, card_present=True))
     assert s == CheckoutSummary(address_present=True, card_present=True)

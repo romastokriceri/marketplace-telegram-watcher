@@ -1183,17 +1183,35 @@ def parse_money(text: str) -> tuple[int, str | None] | None:
     return cents, currency
 
 
-def parse_card_last4(text: str) -> str | None:
-    """Last four digits of a masked card ("•••• 4242"); None for anything else."""
-    match = _MASKED_LAST4_RE.search(text or "")
-    return match.group(1) if match else None
+_CARD_WORDS_RE = re.compile(
+    r"(?:termine par|ending in|ends in|endet auf|terminada en|termina en|termina con|finisce con|kończy się na)\D{0,3}(\d{4})(?!\d)",
+    re.I,
+)
 
 
-# TODO(A4): selectors of total / shipping / card text on /checkout are unknown until one
-# MAC_AGENT_DEBUG=1 prepare on test1 (with address and card) prints the candidates
-# ([dbg:summary] lines). While a list is empty its field stays None. For a quick try without
-# editing code: MAC_AGENT_SUMMARY_SEL_TOTAL / _SHIPPING / _CARD (one CSS selector each).
-_SUMMARY_SEL: dict[str, list[str]] = {"total": [], "shipping": [], "card": []}
+def parse_card_last4(text: str, *, card_text: bool = False) -> str | None:
+    """Last four digits of the card shown in ``text``. "•••• 4242" and "... termine par 4242" always count.
+    With ``card_text=True`` (the text comes from the card element itself) a lone 4-digit number counts too."""
+    text = text or ""
+    match = _MASKED_LAST4_RE.search(text) or _CARD_WORDS_RE.search(text)
+    if match:
+        return match.group(1)
+    if card_text:
+        runs = re.findall(r"(?<!\d)\d+(?!\d)", text)
+        if len(runs) == 1 and len(runs[0]) == 4:
+            return runs[0]
+    return None
+
+
+# Selectors found on vinted.fr (account test1, MAC_AGENT_DEBUG=1, November 2026). Other Vinted
+# domains probably share them, but that is not verified. If Vinted renames a testid the field
+# stays None until a new [dbg:summary] run finds the new one. MAC_AGENT_SUMMARY_SEL_TOTAL /
+# _SHIPPING / _CARD add one extra selector each (tried after these).
+_SUMMARY_SEL: dict[str, list[str]] = {
+    "total": ["[data-testid='single-checkout-order-summary-total-to-pay-price']"],
+    "shipping": ["[data-testid='checkout-order-summary-v2-price-shipping-price']"],
+    "card": ["[data-testid='payment-details']"],
+}
 
 
 def _summary_selectors(field: str) -> list[str]:
@@ -1225,7 +1243,7 @@ async def _read_summary(page, *, address_present: bool | None, card_present: boo
         if shipping:
             summary.shipping_cents = shipping[0]
             summary.currency = summary.currency or shipping[1]
-        summary.card_last4 = parse_card_last4(await _read_text(page, _summary_selectors("card")) or "")
+        summary.card_last4 = parse_card_last4(await _read_text(page, _summary_selectors("card")) or "", card_text=True)
     except Exception:
         pass
     return summary
@@ -1283,6 +1301,18 @@ async def _dbg_summary_candidates(page) -> None:
         )
 
 
+_DBG_HIDE_RE = re.compile(r"address|payment|card|phone|email|name|pickup(?!.*empty)", re.I)
+
+
+def _redact_button_dump(items) -> list[str]:
+    """Button dump lines "testid | text", with the text hidden for address, payment and contact buttons."""
+    out: list[str] = []
+    for item in items or []:
+        testid, sep, text = str(item).partition(" | ")
+        out.append(f"{testid} | <hidden>" if sep and text.strip() and _DBG_HIDE_RE.search(testid) else str(item))
+    return out
+
+
 async def _dbg_buttons(page, tag: str) -> None:
     if not _debug_enabled():
         return
@@ -1292,7 +1322,7 @@ async def _dbg_buttons(page, tag: str) -> None:
                 .filter(e => e.offsetParent !== null)
                 .map(e => (e.getAttribute('data-testid') || '-') + ' | ' + (e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 40))"""
         )
-        print(f"[dbg:{tag}] url={page.url.split('?')[0]} buttons={items}", flush=True)
+        print(f"[dbg:{tag}] url={page.url.split('?')[0]} buttons={_redact_button_dump(items)}", flush=True)
     except Exception as exc:
         print(f"[dbg:{tag}] failed: {type(exc).__name__}", flush=True)
 
