@@ -158,11 +158,43 @@ def delete_domain(
     db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
 ) -> None:
     with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA secure_delete=ON")
         conn.execute(
             "DELETE FROM user_sessions WHERE chat_id = ? AND platform = ? AND domain = ?",
             (chat_id, platform, domain),
         )
         conn.commit()
+
+
+def delete_archive(
+    chat_id: int,
+    platform: str,
+    domain: str | None = None,
+    db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
+) -> int:
+    """Стирає архівні копії старих blob (user_sessions_archive). domain=None: усі регіони.
+
+    Викликається лише з видалення акаунта користувачем; службові скрипти скидання
+    архів не чіпають. Якщо таблиці ще немає, повертає 0.
+    """
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA secure_delete=ON")
+        try:
+            if domain is None:
+                cur = conn.execute(
+                    "DELETE FROM user_sessions_archive WHERE chat_id = ? AND platform = ?",
+                    (chat_id, platform),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM user_sessions_archive "
+                    "WHERE chat_id = ? AND platform = ? AND domain = ?",
+                    (chat_id, platform, domain),
+                )
+        except sqlite3.OperationalError:
+            return 0
+        conn.commit()
+        return cur.rowcount
 
 
 def save_blob(
@@ -216,6 +248,93 @@ def save_blob(
         conn.commit()
 
 
+def _archive_blob_row(
+    conn: sqlite3.Connection, chat_id: int, platform: str, domain: str, now: float
+) -> None:
+    """Копіює рядок із непорожнім blob_enc в user_sessions_archive перед перезаписом.
+
+    Старі зашифровані сесії не видаляємо: Mac-вхід у той самий регіон лише замінює
+    робочий рядок, а попередній стан лишається в архіві.
+    """
+    row = conn.execute(
+        "SELECT blob_enc FROM user_sessions WHERE chat_id = ? AND platform = ? AND domain = ?",
+        (chat_id, platform, domain),
+    ).fetchone()
+    if row is None or not row[0]:
+        return
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_sessions_archive (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            platform TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            blob_enc TEXT NOT NULL,
+            key_id INTEGER NOT NULL,
+            consented_at REAL NOT NULL,
+            linked_at REAL NOT NULL,
+            last_validated_at REAL,
+            status TEXT NOT NULL,
+            archived_at REAL NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO user_sessions_archive
+            (chat_id, platform, domain, blob_enc, key_id, consented_at, linked_at,
+             last_validated_at, status, archived_at)
+        SELECT chat_id, platform, domain, blob_enc, key_id, consented_at, linked_at,
+               last_validated_at, status, ?
+        FROM user_sessions WHERE chat_id = ? AND platform = ? AND domain = ?
+        """,
+        (now, chat_id, platform, domain),
+    )
+
+
+def activate_without_blob(
+    chat_id: int,
+    platform: str,
+    domain: str,
+    db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
+) -> None:
+    """Mac-вхід успішний: ставить active з порожнім blob_enc (сесія живе в профілі Chrome на Mac).
+
+    Потрібно лише для сумісності: has_active_session()/list_sessions() у боті
+    мають і далі бачити акаунт активним. load_blob() для такого рядка поверне None.
+    Прибирає pending-рядок після згоди (domain='_'), як save_blob().
+    """
+    if domain == DOMAIN_PENDING:
+        raise ValueError("domain не може бути placeholder")
+    now = time.time()
+    with sqlite3.connect(db_path) as conn:
+        _archive_blob_row(conn, chat_id, platform, domain, now)
+        row = conn.execute(
+            "SELECT MAX(consented_at) FROM user_sessions "
+            "WHERE chat_id = ? AND platform = ? AND consented_at > 0",
+            (chat_id, platform),
+        ).fetchone()
+        consented_at = float(row[0]) if row and row[0] else now
+        conn.execute(
+            """
+            INSERT INTO user_sessions
+                (chat_id, platform, domain, blob_enc, key_id, consented_at,
+                 linked_at, last_validated_at, status)
+            VALUES (?, ?, ?, '', ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, platform, domain) DO UPDATE SET
+                blob_enc = '',
+                last_validated_at = excluded.last_validated_at,
+                status = excluded.status
+            """,
+            (chat_id, platform, domain, CURRENT_KEY_ID, consented_at, now, now, STATUS_ACTIVE),
+        )
+        conn.execute(
+            "DELETE FROM user_sessions WHERE chat_id = ? AND platform = ? AND domain = ?",
+            (chat_id, platform, DOMAIN_PENDING),
+        )
+        conn.commit()
+
+
 def load_blob(
     chat_id: int,
     platform: str,
@@ -244,6 +363,7 @@ def delete_platform(
     db_path: str = DEFAULT_ACCOUNTS_DB_PATH,
 ) -> None:
     with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA secure_delete=ON")
         conn.execute(
             "DELETE FROM user_sessions WHERE chat_id = ? AND platform = ?",
             (chat_id, platform),
