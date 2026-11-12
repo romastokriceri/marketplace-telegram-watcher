@@ -28,6 +28,8 @@ import night_mode
 import ai_filter_prefs
 import accounts_db
 import sessions_db
+import vinted_accounts_db
+import vinted_accounts_ui
 import vinted_actor
 import vinted_extractors
 from config import Config, load_config
@@ -93,14 +95,14 @@ MENU_NIGHT_MODE = "🌙 Нічний режим"
 ADMIN_ROLES = ("owner", "owner_client")
 
 VINTED_CONSENT_TEXT = (
-    "⚠️ <b>Vinted — custodial-сесія</b>\n\n"
-    "Бот збереже cookies вашого логіну (зашифровано). Той, хто має "
-    "<code>ACCOUNTS_ENCRYPTION_KEY</code> і БД, може діяти від вашого "
-    "імені на Vinted. Це суперечить ToS Vinted.\n\n"
-    "Після згоди: <b>Увійти</b> (є акаунт) або <b>Створити акаунт</b>. "
-    "Пароль на диск не пишеться.\n\n"
-    "⚠️ Потрібен живий Mac/residential (рядок proxy у «Мої акаунти» 🟢). "
-    "Інакше Datadome/капча.\n\n"
+    "⚠️ <b>Vinted — вхід через Mac оператора</b>\n\n"
+    "Ви вводите email і пароль від Vinted у формі Connect. Сервер тимчасово "
+    "(до успішного входу, максимум 24 год) зберігає їх зашифровано, щоб можна було "
+    "повторити вхід. Сам вхід і сесія живуть у браузері Chrome на Mac оператора, "
+    "у збереженому профілі. Тому оператор технічно може діяти від вашого імені "
+    "на Vinted. Це суперечить ToS Vinted.\n\n"
+    "Оплата виконується лише після вашого підтвердження в Telegram.\n\n"
+    "Щоб вхід спрацював, Mac оператора має бути ввімкнений.\n\n"
     "Якщо раніше були невдалі спроби — спочатку "
     "<b>♻️ Почати Vinted з нуля</b> (або Відключити всі).\n\n"
     "Важливо: Connect робіть з того Telegram-акаунта, чий id стоїть у "
@@ -114,7 +116,7 @@ ACCOUNTS_MENU_TEXT = (
     "у звичайному браузері, потім сюди лише «Підключити eBay». "
     "Снайп бере токен з <code>OWNER_CHAT_ID</code> або "
     "<code>OWNER_CLIENT_CHAT_ID</code> (ти + власниця).\n\n"
-    "<b>Vinted</b> — Connect лише <b>логін</b> (зашифрована сесія). "
+    "<b>Vinted</b> — вхід виконує Mac оператора (Connect: email і пароль). "
     "Реєстрація — на сайті Vinted у браузері, потім Connect → Увійти. "
     "«Придбати» / снайп-сесія: <code>OWNER_CHAT_ID</code> / "
     "<code>OWNER_CLIENT_CHAT_ID</code> / <code>VINTED_BUYER_CHAT_ID</code>."
@@ -527,6 +529,7 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
     )
     active = [s for s in vinted if s.status == sessions_db.STATUS_ACTIVE]
     awaiting = [s for s in vinted if s.status == sessions_db.STATUS_AWAITING_IMPORT]
+    rows.extend(vinted_accounts_ui.account_rows(chat_id, config.accounts_db_path))
     if active:
         domains = ", ".join(s.domain for s in active)
         rows.append(
@@ -1128,7 +1131,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 [
                     [
                         InlineKeyboardButton(
-                            "Так, зберігайте сесію",
+                            "Так, погоджуюсь",
                             callback_data="account:vinted:consent_yes",
                         )
                     ],
@@ -1171,8 +1174,8 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await _safe_edit_message_text(
             query,
             "Згоду записано.\n\n"
-            "Натисніть <b>Увійти (Connect)</b> — потрібен уже готовий акаунт Vinted "
-            "і живий residential у <code>/vinted_proxies</code>.\n"
+            "Натисніть <b>Увійти (Connect)</b>: введіть email і пароль уже готового "
+            "акаунта Vinted, вхід виконає Mac оператора (він має бути ввімкнений).\n"
             "Новий акаунт створюйте самі на сайті Vinted у браузері, потім знову Connect.\n\n"
             "Посилання ~30 хв.\n\n"
             + accounts_menu_text(config),
@@ -1221,42 +1224,92 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return
 
-    if data == "account:vinted:check":
-        await _safe_edit_message_text(query, "Перевіряю Vinted-сесії (браузер)…")
-        sessions = [
-            s
-            for s in sessions_db.list_sessions(
-                chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
-            )
-            if s.status == sessions_db.STATUS_ACTIVE
-        ]
-        if not sessions:
+    if data.startswith("account:vinted:retry:"):
+        short = data.rsplit(":", 1)[-1].strip().lower()
+        decision = vinted_accounts_ui.decide_retry(chat_id, short, config.accounts_db_path)
+        if decision.kind == "start":
             await _edit_accounts_menu(
                 query,
                 chat_id,
                 config,
-                "❌ Немає активних Vinted-сесій.\n\n" + accounts_menu_text(config),
+                "⏳ Повторюю вхід на Mac. Результат прийде окремим повідомленням.\n\n"
+                + accounts_menu_text(config),
+            )
+            vinted_accounts_ui.spawn(
+                context.application.bot_data,
+                vinted_accounts_ui.retry_and_report(
+                    context.bot,
+                    chat_id,
+                    decision.host,
+                    config=config,
+                    reply_markup_factory=lambda cid: accounts_menu_keyboard(cid, config),
+                ),
             )
             return
-        lines: list[str] = []
-        for s in sessions:
-            result = await vinted_actor.check_session(
-                chat_id,
-                config.accounts_encryption_key,
-                config.accounts_db_path,
-                domain=s.domain,
-                headless=True,
+        if decision.kind == "need_connect":
+            from vinted_connect import build_connect_url, connect_config_problem
+
+            problem = connect_config_problem(config)
+            if problem:
+                await _edit_accounts_menu(
+                    query,
+                    chat_id,
+                    config,
+                    f"Connect не налаштований: <code>{html.escape(problem)}</code>\n\n"
+                    + accounts_menu_text(config),
+                )
+                return
+            url = build_connect_url(chat_id, config, mode="login")
+            await _safe_edit_message_text(
+                query,
+                "Збереженого пароля вже немає (минув термін або вхід не прийняли). "
+                "Введіть email і пароль у формі Connect ще раз.\n\n"
+                + accounts_menu_text(config),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("🌐 Увійти (Connect)", url=url)],
+                        [
+                            InlineKeyboardButton(
+                                "⬅️ До акаунтів", callback_data="account:vinted:consent_no"
+                            )
+                        ],
+                    ]
+                ),
             )
-            icon = "✅" if result.ok else "❌"
-            lines.append(f"{icon} {s.domain}: {result.message}")
+            return
         await _edit_accounts_menu(
             query,
             chat_id,
             config,
-            "Перевірка Vinted:\n"
-            + "\n".join(html.escape(x) for x in lines)
-            + "\n\n"
-            + accounts_menu_text(config),
+            html.escape(decision.text) + "\n\n" + accounts_menu_text(config),
+        )
+        return
+
+    if data == "account:vinted:check":
+        await _safe_edit_message_text(
+            query, "🔎 Перевіряю Vinted. Результат прийде окремим повідомленням."
+        )
+
+        async def _legacy_check(cid: int, domain: str) -> tuple[bool, str]:
+            result = await vinted_actor.check_session(
+                cid,
+                config.accounts_encryption_key,
+                config.accounts_db_path,
+                domain=domain,
+                headless=True,
+            )
+            return bool(result.ok), str(result.message)
+
+        vinted_accounts_ui.spawn(
+            context.application.bot_data,
+            vinted_accounts_ui.check_and_report(
+                context.bot,
+                chat_id,
+                config=config,
+                reply_markup_factory=lambda cid: accounts_menu_keyboard(cid, config),
+                legacy_check=_legacy_check,
+            ),
         )
         return
 
@@ -1264,6 +1317,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         sessions_db.delete_platform(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
+        vinted_accounts_ui.forget_accounts(chat_id, config.accounts_db_path)
         await _safe_edit_message_text(
             query,
             "♻️ Усі попередні Vinted-спроби (сесії / очікування імпорту) стерто.\n\n"
@@ -1275,7 +1329,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 [
                     [
                         InlineKeyboardButton(
-                            "Так, зберігайте сесію",
+                            "Так, погоджуюсь",
                             callback_data="account:vinted:consent_yes",
                         )
                     ],
@@ -1295,6 +1349,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             sessions_db.delete_domain(
                 chat_id, sessions_db.PLATFORM_VINTED, domain, config.accounts_db_path
             )
+            vinted_accounts_ui.forget_accounts(chat_id, config.accounts_db_path, short=domain)
             await _edit_accounts_menu(
                 query,
                 chat_id,
@@ -1307,6 +1362,7 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         sessions_db.delete_platform(
             chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
         )
+        vinted_accounts_ui.forget_accounts(chat_id, config.accounts_db_path)
         await _edit_accounts_menu(
             query, chat_id, config, "🗑 Усі Vinted-сесії стерто.\n\n" + accounts_menu_text(config)
         )
@@ -2654,6 +2710,8 @@ def build_application(config: Config) -> Application:
 
     accounts_db.init_db(config.accounts_db_path)
     sessions_db.init_db(config.accounts_db_path)
+    vinted_accounts_db.init_db(config.accounts_db_path)
+    vinted_accounts_db.purge_expired(db_path=config.accounts_db_path)
     ai_filter_prefs.init_db(config.ai_filter_prefs_db_path)
     import checkout_prefs
     import purchase_intents

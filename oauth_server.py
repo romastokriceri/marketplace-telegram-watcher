@@ -12,16 +12,19 @@ from telegram.error import TelegramError
 
 import accounts_db
 import sessions_db
+import vinted_accounts_db
+import vinted_login_flow
 from config import load_config
 from ebay_oauth import EbayOAuthError, exchange_code_for_token, verify_state
 from vinted_connect import DOMAIN_HOSTS, verify_token
-from vinted_session_capture import capture_with_credentials
 
 logger = logging.getLogger(__name__)
 
 config = load_config()
 accounts_db.init_db(config.accounts_db_path)
 sessions_db.init_db(config.accounts_db_path)
+vinted_accounts_db.init_db(config.accounts_db_path)
+vinted_accounts_db.purge_expired(db_path=config.accounts_db_path)
 
 app = FastAPI(title="Marketplace Watcher OAuth + Vinted Connect")
 
@@ -66,28 +69,26 @@ def _waiting_page(token: str) -> HTMLResponse:
     body = f"""
 <h1>Підключення Vinted…</h1>
 <p id="stage" class="stage pulse">Старт…</p>
-<p class="hint">Не закривайте вкладку. Зазвичай 30–90 секунд
-(cookies, країна, логін).</p>
+<p class="hint">Не закривайте вкладку. Вхід виконується на Mac оператора,
+зазвичай 30–90 секунд.</p>
 <script>
 (function() {{
   var token = {token_js};
   var stageEl = document.getElementById('stage');
-  function showDone(ok, msg) {{
+  function showDone(ok, title, msg, hint) {{
     stageEl.classList.remove('pulse');
     document.body.innerHTML = '';
     var h = document.createElement('h1');
     h.className = ok ? 'ok' : 'err';
-    h.textContent = ok ? '✅ Готово' : 'Не вдалось';
+    h.textContent = title || (ok ? '✅ Готово' : 'Не вдалось');
     var p = document.createElement('p');
     p.textContent = msg || '';
-    var hint = document.createElement('p');
-    hint.className = 'hint';
-    hint.textContent = ok
-      ? 'Закрийте вкладку і поверніться в Telegram.'
-      : 'Поверніться в Telegram і спробуйте нове посилання.';
+    var hp = document.createElement('p');
+    hp.className = 'hint';
+    hp.textContent = hint || '';
     document.body.appendChild(h);
     document.body.appendChild(p);
-    document.body.appendChild(hint);
+    document.body.appendChild(hp);
   }}
   async function tick() {{
     try {{
@@ -98,11 +99,11 @@ def _waiting_page(token: str) -> HTMLResponse:
       var job = (j && j.job) || {{}};
       if (job.stage) stageEl.textContent = job.stage;
       if (job.status === 'ok') {{
-        showDone(true, 'Vinted ' + (job.message || '') + ' збережено зашифровано.');
+        showDone(true, job.title, job.message, job.next_step);
         return;
       }}
       if (job.status === 'error') {{
-        showDone(false, job.message || 'Помилка Connect');
+        showDone(false, job.title, job.message || 'Помилка Connect', job.next_step);
         return;
       }}
     }} catch (e) {{
@@ -297,36 +298,19 @@ async def vinted_connect_page(
             f"<ul>{links}</ul>",
         )
 
-    proxy_ok = False
-    try:
-        from vinted_proxy_pool import resolve_browser_proxy
-
-        proxy_ok = bool(resolve_browser_proxy())
-    except Exception:
-        proxy_ok = False
-    if not proxy_ok:
-        return _page(
-            "Немає проксі",
-            "<h1 class='err'>Немає живого residential проксі</h1>"
-            "<p>Mac вимкнений — потрібен ручний residential-пул "
-            "(<code>/vinted_proxies</code> → ready ≥ 1).</p>"
-            "<p>Завантаж 2 нові IP через /vinted_proxies upload, потім нове Connect.</p>",
-            503,
-        )
-
     options = "\n".join(
         f'<option value="{html.escape(code)}">{html.escape(host)}</option>'
         for code, host in DOMAIN_HOSTS.items()
     )
     title = "Підключити Vinted"
     hint = (
-        "Увійдіть акаунтом, з якого будете <b>купувати</b> "
-        "(buyer-ак власниці / клієнта). Пароль на диск не зберігається — "
-        "лише зашифрована сесія браузера. "
-        "Немає акаунта? Зареєструйтесь на сайті Vinted у браузері, "
-        "потім поверніться сюди."
+        "Увійдіть акаунтом, з якого будете <b>купувати</b>. Вхід виконується в "
+        "браузері на Mac оператора, сесія лишається там. Пароль зберігається на "
+        "сервері зашифрованим лише до успішного входу (до 24 год) і потім "
+        "видаляється. Немає акаунта? Зареєструйтесь на сайті Vinted, потім "
+        "поверніться сюди."
     )
-    btn = "Увійти і зберегти сесію"
+    btn = "Увійти на Mac"
     body = f"""
 <h1>{html.escape(title)}</h1>
 <p class="hint">{hint}</p>
@@ -341,7 +325,7 @@ async def vinted_connect_page(
   <input name="password" type="password" autocomplete="current-password" required/>
   <button type="submit" id="go">{html.escape(btn)}</button>
 </form>
-<p class="hint">Якщо є 2FA/капча — напишіть оператору. Потрібен residential проксі (пул).</p>
+<p class="hint">Якщо Vinted попросить капчу чи код з пошти, оператор підтвердить вхід на Mac.</p>
 <script>
 document.getElementById('f').addEventListener('submit', function() {{
   var b = document.getElementById('go');
@@ -383,8 +367,21 @@ async def vinted_connect_login(
         return _waiting_page(token)
 
     domain_norm = domain.strip().lower()
+    host = DOMAIN_HOSTS.get(domain_norm)
     email_v = (email or "").strip()
-    password_v = password
+    password_v = password or ""
+    if host is None:
+        return _page(
+            "Помилка",
+            "<h1>Невідомий регіон</h1><p>Оберіть регіон зі списку й спробуйте ще раз.</p>",
+            400,
+        )
+    if not email_v or not password_v or len(email_v) > 254 or len(password_v) > 256:
+        return _page(
+            "Помилка",
+            "<h1>Перевірте email і пароль</h1><p>Обидва поля обов'язкові.</p>",
+            400,
+        )
 
     _connect_jobs[job_id] = {
         "status": "running",
@@ -393,80 +390,69 @@ async def vinted_connect_login(
         "message": "",
         "updated_at": time.time(),
     }
+    creds = {"email": email_v, "password": password_v}
+    email_v = password_v = ""
 
     async def _on_progress(msg: str) -> None:
         job = _connect_jobs.get(job_id)
-        if job is not None:
+        if job is not None and job.get("status") == "running":
             job["stage"] = msg
             job["updated_at"] = time.time()
 
     async def _runner() -> None:
-        nonlocal password_v
+        outcome = None
         try:
-            result = await capture_with_credentials(
-                domain=domain_norm,
-                email=email_v,
-                password=password_v,
-                mode="login",
-                on_progress=_on_progress,
-            )
-            password_v = ""
-            if not result.ok or not result.storage_state:
-                _connect_jobs[job_id] = {
-                    "status": "error",
-                    "chat_id": chat_id,
-                    "stage": "Помилка",
-                    "message": result.message,
-                    "updated_at": time.time(),
-                }
-                await _notify(
-                    chat_id, f"❌ Vinted Connect не вдалась: {result.message}"
-                )
-                return
-
-            await _on_progress("Збереження в Telegram…")
-            try:
-                saved_domain = sessions_db.import_storage_state_dict(
-                    chat_id,
-                    config.accounts_encryption_key,
-                    result.storage_state,
-                    db_path=config.accounts_db_path,
-                    preferred_domain=result.domain,
-                )
-            except (sessions_db.SessionImportError, ValueError) as exc:
-                _connect_jobs[job_id] = {
-                    "status": "error",
-                    "chat_id": chat_id,
-                    "stage": "Помилка",
-                    "message": str(exc),
-                    "updated_at": time.time(),
-                }
-                await _notify(chat_id, f"❌ Vinted: не збережено сесію: {exc}")
-                return
-
-            _connect_jobs[job_id] = {
-                "status": "ok",
-                "chat_id": chat_id,
-                "stage": "Готово",
-                "message": saved_domain,
-                "updated_at": time.time(),
-            }
-            await _notify(
+            outcome = await vinted_login_flow.run_login(
                 chat_id,
-                f"✅ Vinted ({saved_domain}) підключено через Connect. "
-                "Можете перевірити сесію в «Мої акаунти».",
+                host,
+                encryption_key=config.accounts_encryption_key,
+                db_path=config.accounts_db_path,
+                credentials=creds,
+                on_stage=_on_progress,
             )
-        except Exception as exc:
-            logger.exception("Vinted connect job failed")
-            password_v = ""
+        except Exception as exc:  # noqa: BLE001 - без тексту винятку: там може бути пароль
+            logger.error("Vinted connect job failed: %s", type(exc).__name__)
+        finally:
+            creds.clear()
+
+        if outcome is None:
             _connect_jobs[job_id] = {
                 "status": "error",
                 "chat_id": chat_id,
                 "stage": "Помилка",
-                "message": f"Внутрішня помилка: {exc}",
+                "code": "login_error",
+                "title": "Не вдалось",
+                "message": "Внутрішня помилка входу.",
+                "next_step": "Напишіть оператору.",
                 "updated_at": time.time(),
             }
-            await _notify(chat_id, f"❌ Vinted Connect: {exc}")
+            await _notify(chat_id, "❌ Vinted Connect: внутрішня помилка входу.")
+            return
+
+        _connect_jobs[job_id] = {
+            "status": "ok" if outcome.ok else "error",
+            "chat_id": chat_id,
+            "stage": "Готово" if outcome.ok else "Помилка",
+            "code": outcome.code,
+            "title": outcome.title,
+            "message": outcome.message,
+            "next_step": outcome.next_step,
+            "updated_at": time.time(),
+        }
+        if outcome.ok:
+            await _notify(
+                chat_id,
+                f"✅ Vinted ({host}) підключено. Можете перевірити сесію в «Мої акаунти».",
+            )
+        else:
+            await _notify(
+                chat_id, f"❌ Vinted Connect: {outcome.message}\n{outcome.next_step}"
+            )
+        if outcome.notify_operator and config.owner_chat_id and config.owner_chat_id != chat_id:
+            await _notify(
+                config.owner_chat_id,
+                f"⚠️ Vinted обмежив доступ: акаунт c{chat_id}, {host}. Пауза 3 год.",
+            )
 
     asyncio.create_task(_runner())
     return _waiting_page(token)

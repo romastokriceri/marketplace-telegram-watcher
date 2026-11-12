@@ -9,7 +9,7 @@ from fastapi import Form, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import test_account_db as tdb
-import test_account_run as trun
+import vinted_login_flow as vlf
 
 _jobs: dict[int, dict] = {}
 
@@ -117,11 +117,26 @@ def register(app, *, page, verify_token, config, domain_hosts: dict) -> None:
         _jobs[chat_id] = {"status": "running", "message": "", "at": time.time()}
 
         def work():
+            def on_stage(text: str) -> None:
+                job = _jobs.get(chat_id)
+                if job is not None and job.get("status") == "running":
+                    job["message"] = text[:200]
+
             try:
-                res = trun.run_login(creds)
-                _jobs[chat_id] = {"status": "ok" if res.get("ok") else "error",
-                                  "message": str(res.get("message", ""))[:200], "at": time.time()}
-            except Exception as e:
+                out = vlf.run_login_blocking(
+                    chat_id,
+                    creds["domain"],
+                    encryption_key=config.accounts_encryption_key,
+                    db_path=config.accounts_db_path,
+                    account_id="test1",
+                    credentials={"email": creds["email"], "password": creds["password"]},
+                    persist_credentials=False,
+                    on_stage=on_stage,
+                )
+                _jobs[chat_id] = {"status": "ok" if out.ok else "error",
+                                  "message": f"{out.message} {out.next_step}"[:300],
+                                  "at": time.time()}
+            except Exception as e:  # noqa: BLE001 - лише ім'я типу
                 _jobs[chat_id] = {"status": "error", "message": f"{type(e).__name__}", "at": time.time()}
 
         threading.Thread(target=work, daemon=True).start()
