@@ -46,3 +46,46 @@
 | --- | --- | --- |
 | `MAC_AGENT_DEBUG` | `0` | Діагностичні рядки кандидатів на помилку входу |
 | `MAC_AGENT_LOGIN_ERROR_SEL` | порожньо | Додатковий селектор помилки входу (CSS) |
+
+## Prepare: summary, cooldown і паузи (A4)
+
+`POST /v1/prepare` додає у відповідь `summary` (або `null`):
+`{total_cents, currency, shipping_cents, address_present, card_present, card_last4}`.
+`None` у полі означає «не прочитано», а не нуль. `address_present` і `card_present` визначаються за
+відсутністю маркерів порожнього стану (`empty-shipping-address-details`, `payment-card-add-button`);
+при `checkout_incomplete` вони показують, чого саме бракує. `total_cents`, `shipping_cents`, `card_last4`
+з'являться, коли відомі селектори (див. нижче), суми в центах (`int`).
+
+Коди prepare: до відомих додано `blocked`. Він повертається одразу, без відкриття Chrome, якщо діє
+cooldown (глобальний або цього акаунта), і так само, якщо під час кроків з'явилась сторінка
+«доступ тимчасово обмежено».
+
+### Cooldown-стан
+
+Файл `~/.vinted_agent_state.json`: `{"global_until": <unix>, "accounts": {"<account_id>": <unix>}}`.
+При блокуванні cooldown (3 години) ставиться для всього Mac і для акаунта, на якому його помічено.
+Старий файл `~/.vinted_agent_block_until` при старті агента переноситься, якщо cooldown ще діє.
+Видаляти `~/.vinted_agent_state.json` вручну не можна, поки блокування реальне.
+
+### Паузи між кроками
+
+0,5–2 с перед кліком Buy й після кроку «continue». `MAC_AGENT_STEP_PAUSE_MAX_MS=0` вимикає (на швидкість
+checkout впливає до ~4 с у сумі).
+
+### Зняття селекторів summary
+
+1. Додайте в акаунті `test1` адресу й картку (власник), запустіть агента з `MAC_AGENT_DEBUG=1`.
+2. Зробіть prepare лота. У логу рядки `[dbg:summary] testid=... amounts=[...] masked_card=...`:
+   тільки `data-testid`, тег і самі суми, без імен чи адрес.
+3. Оберіть листовий елемент (найменше `children`) для суми, доставки й картки. Швидка перевірка без
+   правки коду: `MAC_AGENT_SUMMARY_SEL_TOTAL`, `MAC_AGENT_SUMMARY_SEL_SHIPPING`,
+   `MAC_AGENT_SUMMARY_SEL_CARD` (один CSS-селектор кожна). Потім впишіть їх у `_SUMMARY_SEL`.
+
+Знято: _ще ні_.
+
+| Змінна | Типово | Призначення |
+| --- | --- | --- |
+| `MAC_AGENT_STEP_PAUSE_MAX_MS` | `2000` | Верхня межа паузи між кроками; `0` вимикає |
+| `MAC_AGENT_SUMMARY_SEL_TOTAL`, `_SHIPPING`, `_CARD` | порожньо | Селектор тексту з сумою, доставкою, карткою |
+
+Дампи кнопок (`[dbg:...]`) тепер друкуються лише при `MAC_AGENT_DEBUG=1` (раніше за замовчуванням були увімкнені).

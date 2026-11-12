@@ -207,6 +207,17 @@ class ProbeRequest(BaseModel):
     domain: str | None = Field(default=None, max_length=40)
 
 
+class CheckoutSummary(BaseModel):
+    """What /checkout shows. None means "not read", never a guess."""
+
+    total_cents: int | None = None
+    currency: str | None = None
+    shipping_cents: int | None = None
+    address_present: bool | None = None
+    card_present: bool | None = None
+    card_last4: str | None = None
+
+
 class PrepareResponse(BaseModel):
     ok: bool
     code: str
@@ -217,6 +228,7 @@ class PrepareResponse(BaseModel):
     trace_id: str = ""
     elapsed_ms: int = 0
     timings: list[dict[str, object]] = Field(default_factory=list)
+    summary: CheckoutSummary | None = None
 
 
 def _log_token_ages(cookies):
@@ -866,6 +878,9 @@ class MacVintedAgent:
                 status = getattr(response, "status", None)
                 with trace.stage("initial_screenshot"):
                     shot = await self._screenshot(page, request.request_id)
+                blocked = await self._blocked_response(trace, page, request, domain)
+                if blocked is not None:
+                    return blocked
                 if html_looks_like_hard_challenge(html) and status != 403:
                     for _i in range(12):
                         await page.wait_for_timeout(1_000)
@@ -938,6 +953,7 @@ class MacVintedAgent:
                         domain=domain,
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
+                await _step_pause(page)
                 with trace.stage("buy_click"):
                     checkout_page = await self._click_buy(
                         page, _timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000)
@@ -954,8 +970,13 @@ class MacVintedAgent:
                 page = checkout_page
                 await page.wait_for_timeout(1500)
                 await _dbg_buttons(page, 'after_buy')
+                blocked = await self._blocked_response(trace, page, request, domain)
+                if blocked is not None:
+                    return blocked
+                await _step_pause(page)
                 with trace.stage("checkout_continue"):
                     await self._click_non_payment_continue(page)
+                await _step_pause(page)
                 with trace.stage("checkout_challenge_check"):
                     html = await page.content()
                 if html_looks_like_hard_challenge(html):
@@ -976,6 +997,9 @@ class MacVintedAgent:
                     )
                 if not pay_selector:
                     await _dbg_buttons(page, 'no_pay_screen')
+                    blocked = await self._blocked_response(trace, page, request, domain)
+                    if blocked is not None:
+                        return blocked
                     return self._response(
                         trace,
                         ok=False,
@@ -985,6 +1009,7 @@ class MacVintedAgent:
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
                 await _dbg_buttons(page, 'pay_screen')
+                await _dbg_summary_candidates(page)
                 _missing = []
                 for _tid, _what in (
                     ("empty-shipping-address-details", "адреса доставки"),
@@ -1001,6 +1026,10 @@ class MacVintedAgent:
                         ok=False,
                         code="checkout_incomplete",
                         message="У акаунті не вистачає: " + ", ".join(_missing) + ". Pay не натиснуто.",
+                        summary=CheckoutSummary(
+                            address_present="адреса доставки" not in _missing,
+                            card_present="банківська картка" not in _missing,
+                        ),
                         domain=domain,
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
@@ -1016,10 +1045,12 @@ class MacVintedAgent:
                     ),
                 )
                 parked = True
+                summary = await _read_summary(page, address_present=True, card_present=True)
                 return self._response(
                     trace,
                     ok=True,
                     code="checkout_ready",
+                    summary=summary,
                     message="Checkout готовий у локальному Chrome на Mac. Перевірте доставку, суму й картку; Pay/3DS робить людина.",
                     checkout_id=checkout_id,
                     domain=domain,
@@ -1057,6 +1088,20 @@ class MacVintedAgent:
                         self._hold(key, ctx)  # human solves the challenge in this window
                     else:
                         await self._close_ctx(ctx)
+
+    async def _blocked_response(self, trace, page, request, domain) -> "PrepareResponse | None":
+        """Stop at once if Vinted shows its "temporarily restricted" page: start the cooldown, click nothing."""
+        if not await _careful_blocked(page):
+            return None
+        _mark_blocked(request.account_id)
+        print("[prepare] БЛОКУВАННЯ сайтом: зупиняюсь, cooldown", flush=True)
+        return self._response(
+            trace,
+            ok=False,
+            code="blocked",
+            message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин. Checkout не просували.",
+            domain=domain,
+        )
 
     async def cancel(self, checkout_id: str) -> bool:
         """Close the parked checkout with this id. False if unknown or its profile is busy."""
@@ -1099,8 +1144,147 @@ agent = MacVintedAgent()
 app = FastAPI(title="Marketplace Vinted Mac Agent", docs_url=None, redoc_url=None)
 
 
+# --- /checkout summary and step pauses (A4) -------------------------------------------------
+
+_CURRENCY_SYMBOLS = {"€": "EUR", "£": "GBP", "$": "USD", "zł": "PLN"}
+_CURRENCY_CODES = ("EUR", "GBP", "USD", "PLN", "CZK", "SEK", "RON", "HUF", "DKK", "CHF")
+_AMOUNT_RE = re.compile(r"\d[\d\s\u00a0\u202f.,]*\d|\d")
+_MASKED_LAST4_RE = re.compile(r"[•*·●xX…]{2,}\s*(\d{4})\b")
+
+
+def parse_money(text: str) -> tuple[int, str | None] | None:
+    """First amount in ``text`` as (cents, currency): "12,50 €" -> (1250, "EUR"). None if no number."""
+    from decimal import Decimal, InvalidOperation
+
+    match = _AMOUNT_RE.search(text or "")
+    if not match:
+        return None
+    raw = re.sub(r"[\s\u00a0\u202f]", "", match.group(0))
+    comma, dot = raw.rfind(","), raw.rfind(".")
+    if comma >= 0 and dot >= 0:
+        decimal_pos = max(comma, dot)
+    elif comma >= 0 or dot >= 0:
+        pos = max(comma, dot)
+        tail = len(raw) - pos - 1
+        decimal_pos = pos if (raw.count(raw[pos]) == 1 and tail in (1, 2)) else -1
+    else:
+        decimal_pos = -1
+    whole, frac = (raw[:decimal_pos], raw[decimal_pos + 1:]) if decimal_pos >= 0 else (raw, "")
+    whole = re.sub(r"[.,]", "", whole)
+    try:
+        value = Decimal(f"{whole or '0'}.{frac or '0'}")
+    except InvalidOperation:
+        return None
+    cents = int((value * 100).to_integral_value())
+    low = text.casefold()
+    currency = next((code for sym, code in _CURRENCY_SYMBOLS.items() if sym in low), None) or next(
+        (code for code in _CURRENCY_CODES if code.casefold() in low), None
+    )
+    return cents, currency
+
+
+def parse_card_last4(text: str) -> str | None:
+    """Last four digits of a masked card ("•••• 4242"); None for anything else."""
+    match = _MASKED_LAST4_RE.search(text or "")
+    return match.group(1) if match else None
+
+
+# TODO(A4): selectors of total / shipping / card text on /checkout are unknown until one
+# MAC_AGENT_DEBUG=1 prepare on test1 (with address and card) prints the candidates
+# ([dbg:summary] lines). While a list is empty its field stays None. For a quick try without
+# editing code: MAC_AGENT_SUMMARY_SEL_TOTAL / _SHIPPING / _CARD (one CSS selector each).
+_SUMMARY_SEL: dict[str, list[str]] = {"total": [], "shipping": [], "card": []}
+
+
+def _summary_selectors(field: str) -> list[str]:
+    extra = os.getenv(f"MAC_AGENT_SUMMARY_SEL_{field.upper()}", "").strip()
+    return list(_SUMMARY_SEL.get(field, [])) + ([extra] if extra else [])
+
+
+async def _read_text(page, selectors: list[str]) -> str | None:
+    for selector in selectors:
+        try:
+            loc = page.locator(selector).first
+            if await loc.is_visible(timeout=800):
+                text = await loc.inner_text(timeout=1_500)
+                if text:
+                    return text
+        except Exception:
+            continue
+    return None
+
+
+async def _read_summary(page, *, address_present: bool | None, card_present: bool | None) -> CheckoutSummary:
+    """Never raises: a field we cannot read stays None."""
+    summary = CheckoutSummary(address_present=address_present, card_present=card_present)
+    try:
+        total = parse_money(await _read_text(page, _summary_selectors("total")) or "")
+        if total:
+            summary.total_cents, summary.currency = total
+        shipping = parse_money(await _read_text(page, _summary_selectors("shipping")) or "")
+        if shipping:
+            summary.shipping_cents = shipping[0]
+            summary.currency = summary.currency or shipping[1]
+        summary.card_last4 = parse_card_last4(await _read_text(page, _summary_selectors("card")) or "")
+    except Exception:
+        pass
+    return summary
+
+
+def _step_pause_ms() -> int:
+    """Pause between prepare steps, 0.5-2 s. MAC_AGENT_STEP_PAUSE_MAX_MS=0 turns it off."""
+    hi = _env_int("MAC_AGENT_STEP_PAUSE_MAX_MS", 2_000, 0)
+    return 0 if hi <= 0 else random.randint(min(500, hi), hi)
+
+
+async def _step_pause(page) -> None:
+    pause = _step_pause_ms()
+    if pause:
+        await page.wait_for_timeout(pause)
+
+
+async def _dbg_summary_candidates(page) -> None:
+    """MAC_AGENT_DEBUG=1 only: testids that show a money amount or a masked card number.
+    Prints no names or addresses: only testid, tag and the amounts themselves."""
+    if not _debug_enabled():
+        return
+    try:
+        rows = await page.evaluate(
+            r"""() => {
+  const money = /(?:€|£|\$|zł)\s?\d[\d\s.,]*|\d[\d\s.,]*\s?(?:€|£|\$|zł|EUR|GBP|USD|PLN)/g;
+  const masked = /[•*·●xX…]{2,}\s*\d{4}/;
+  const out = [];
+  document.querySelectorAll('[data-testid]').forEach(e => {
+    if (out.length >= 60) return;
+    const text = (e.innerText || '').slice(0, 400);
+    const amounts = (text.match(money) || []).slice(0, 3).map(x => x.trim().slice(0, 20));
+    const card = masked.test(text);
+    if (!amounts.length && !card) return;
+    out.push({testid: e.getAttribute('data-testid') || '', tag: e.tagName.toLowerCase(),
+              children: e.children.length, amounts: amounts, masked_card: card});
+  });
+  return out;
+}"""
+        )
+    except Exception as exc:
+        print(f"[dbg:summary] failed: {type(exc).__name__}", flush=True)
+        return
+    try:
+        path = urlparse(page.url).path
+    except Exception:
+        path = "?"
+    rows = rows or []
+    print(f"[dbg:summary] candidates={len(rows)} path={path}", flush=True)
+    for row in rows:
+        print(
+            f"[dbg:summary] testid={row.get('testid')!r} tag={row.get('tag')} "
+            f"children={row.get('children')} amounts={row.get('amounts')} masked_card={row.get('masked_card')}",
+            flush=True,
+        )
+
+
 async def _dbg_buttons(page, tag: str) -> None:
-    if os.getenv("MAC_AGENT_DEBUG", "1").strip().lower() in ("0", "false", "no"):
+    if not _debug_enabled():
         return
     try:
         items = await page.evaluate(
@@ -1125,6 +1309,14 @@ async def prepare_checkout(
     x_mac_agent_secret: str | None = Header(default=None),
 ) -> PrepareResponse:
     _verify_secret(x_mac_agent_secret)
+    left = _block_cooldown_left(payload.account_id)
+    if left > 0:
+        return PrepareResponse(
+            ok=False,
+            code="blocked",
+            message=f"Cooldown після блокування: ще {int(left // 60)} хв. Chrome не відкривався.",
+            domain=domain_from_item_url(payload.item_url),
+        )
     return await agent.prepare(payload)
 
 
@@ -1472,7 +1664,7 @@ async def check_session(
         return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
     if not valid_account_id(payload.account_id):
         return SessionCheckResponse(ok=False, code="bad_account", message="Невірний account_id.")
-    left = _block_cooldown_left()
+    left = _block_cooldown_left(payload.account_id)
     if left > 0:
         return SessionCheckResponse(
             ok=False, code="blocked",
@@ -1507,7 +1699,7 @@ async def check_session(
             for attempt in (1, 2):
                 await _settle_page(page, domain)
                 if await _careful_blocked(page):
-                    _mark_blocked()
+                    _mark_blocked(payload.account_id)
                     return SessionCheckResponse(
                         ok=False, code="blocked",
                         message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин.",
@@ -1567,7 +1759,7 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
         return LoginResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
     if not valid_account_id(payload.account_id):
         return LoginResponse(ok=False, code="bad_account", message="Невірний account_id.")
-    _early = _block_cooldown_left()
+    _early = _block_cooldown_left(payload.account_id)
     if _early > 0:
         print(f"[login] cooldown після блокування: ще {int(_early // 60)} хв, Chrome не відкриваю", flush=True)
         return LoginResponse(
@@ -1600,7 +1792,7 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                 ok=False, code="profile_busy", profile=profile.name,
                 message="У цьому акаунті відкритий припаркований checkout. Завершіть або скасуйте його.",
             )
-        _left0 = _block_cooldown_left()
+        _left0 = _block_cooldown_left(payload.account_id)
         if _left0 > 0:
             return LoginResponse(
                 ok=False, code="blocked", profile=profile.name,
@@ -1695,7 +1887,7 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                     print("[login] вхід виконано", flush=True)
                     return _done(False)
                 if await _careful_blocked(page):
-                    _mark_blocked()
+                    _mark_blocked(payload.account_id)
                     print('[login] БЛОКУВАННЯ сайтом: зупиняюсь, cooldown 3 год', flush=True)
                     return LoginResponse(
                         ok=False, code='blocked', profile=profile.name,
@@ -1784,22 +1976,79 @@ async def _page_is_blocked(page) -> bool:
     return any(m in body for m in _BLOCK_MARKERS)
 
 
-_BLOCK_FILE = Path.home() / ".vinted_agent_block_until"
+# Cooldown after a Vinted block. One small JSON file:
+#   {"global_until": <unix>, "accounts": {"<account_id>": <unix>}}
+# A bare number (the old ~/.vinted_agent_block_until format) is read as global_until.
+_BLOCK_FILE = Path.home() / ".vinted_agent_state.json"
+_LEGACY_BLOCK_FILE = Path.home() / ".vinted_agent_block_until"
 _BLOCK_COOLDOWN_S = 3 * 3600
 
 
-def _mark_blocked() -> None:
+def _load_state() -> dict:
+    empty = {"global_until": 0.0, "accounts": {}}
     try:
-        _BLOCK_FILE.write_text(str(__import__("time").time() + _BLOCK_COOLDOWN_S))
+        raw = _BLOCK_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return empty
+    try:
+        return {"global_until": float(raw), "accounts": {}}
+    except ValueError:
+        pass
+    try:
+        import json as _json
+
+        data = _json.loads(raw)
+        accounts = data.get("accounts") or {}
+        return {
+            "global_until": float(data.get("global_until") or 0.0),
+            "accounts": {str(k): float(v) for k, v in accounts.items()},
+        }
+    except Exception:
+        return empty
+
+
+def _save_state(state: dict) -> None:
+    try:
+        import json as _json
+
+        tmp = _BLOCK_FILE.with_name(_BLOCK_FILE.name + ".tmp")
+        tmp.write_text(_json.dumps(state), encoding="utf-8")
+        os.replace(tmp, _BLOCK_FILE)
     except Exception:
         pass
 
 
-def _block_cooldown_left() -> float:
+def _mark_blocked(account_id: str | None = None) -> None:
+    """Start the cooldown: for the whole Mac and, when known, for that account."""
+    now = time.time()
+    until = now + _BLOCK_COOLDOWN_S
+    state = _load_state()
+    state["global_until"] = max(state["global_until"], until)
+    state["accounts"] = {k: v for k, v in state["accounts"].items() if v > now}
+    if account_id and valid_account_id(account_id):
+        state["accounts"][account_id] = until
+    _save_state(state)
+
+
+def _block_cooldown_left(account_id: str | None = None) -> float:
+    """Seconds left of the global cooldown or, if longer, of this account's. 0 when none."""
+    state = _load_state()
+    until = state["global_until"]
+    if account_id:
+        until = max(until, state["accounts"].get(account_id, 0.0))
+    return max(0.0, until - time.time())
+
+
+def _migrate_legacy_block() -> None:
+    """Carry an active cooldown from the old one-number file into the new state (called at startup)."""
     try:
-        return float(_BLOCK_FILE.read_text()) - __import__("time").time()
+        legacy = float(_LEGACY_BLOCK_FILE.read_text().strip())
     except Exception:
-        return 0.0
+        return
+    state = _load_state()
+    if legacy > max(time.time(), state["global_until"]):
+        state["global_until"] = legacy
+        _save_state(state)
 
 
 async def _careful_pause(page, lo: float = 1.2, hi: float = 2.8) -> None:
@@ -1964,6 +2213,8 @@ async def cancel_checkout(
 
 def main() -> None:
     import uvicorn
+
+    _migrate_legacy_block()
 
     # Localhost only. A server can reach it only through a deliberately
     # configured authenticated SSH reverse tunnel.
