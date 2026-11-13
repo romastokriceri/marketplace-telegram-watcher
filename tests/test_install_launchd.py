@@ -237,7 +237,7 @@ def test_stop_unloads_but_keeps_the_plist_and_start_loads_it_again(tmp_path):
     assert plist.exists() and calls(log) == [f"bootout gui/{uid()}/{LABEL}"]
     log.write_text("")
     assert run(repo, env, "start").returncode == 0
-    assert [c.split()[0] for c in calls(log)] == ["bootstrap", "enable", "kickstart"]
+    assert [c.split()[0] for c in calls(log)] == ["print", "bootstrap", "enable", "kickstart"]
 
 
 def test_start_without_an_installed_plist_is_refused(tmp_path):
@@ -285,3 +285,29 @@ def test_unknown_action_prints_usage_and_fails(tmp_path):
     assert r.returncode == 2 and "Usage" in r.stderr and calls(log) == []
     r = run(repo, env)
     assert r.returncode == 2
+
+
+def test_start_when_already_loaded_restarts_without_bootstrap(tmp_path):
+    repo, home, log, env = build(tmp_path, loaded=True)
+    run(repo, env, "install")
+    log.write_text("")
+    r = run(repo, env, "start")
+    assert r.returncode == 0 and "уже завантажений" in r.stdout
+    assert [c.split()[0] for c in calls(log)] == ["print", "enable", "kickstart"]
+
+
+def test_start_reports_a_failed_bootstrap_instead_of_hiding_it(tmp_path):
+    repo, home, log, env = build(tmp_path)
+    bindir = Path(env["PATH"].split(":")[0])
+    (bindir / "launchctl").write_text(
+        '#!/bin/sh\necho "$@" >> "$FAKE_LAUNCHCTL_LOG"\n'
+        '[ "$1" = "bootstrap" ] && { echo "Bootstrap failed: 5" >&2; exit 5; }\n'
+        '[ "$1" = "print" ] && exit 113\nexit 0\n'
+    )
+    plist = home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("<plist/>")
+    r = run(repo, env, "start")
+    assert r.returncode != 0 and "bootstrap не вдався" in r.stderr
+    got = [c.split()[0] for c in calls(log)]
+    assert "enable" not in got and "kickstart" not in got

@@ -178,9 +178,17 @@ do_stop() {
 
 do_start() {
   [[ "$DRY" == "1" || -f "$PLIST" ]] || { echo "Немає $PLIST: спершу install." >&2; exit 1; }
-  run launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || true
+  if [[ "$DRY" != "1" ]] && loaded; then
+    echo "Сервіс уже завантажений: перезапуск."
+  elif ! run launchctl bootstrap "$DOMAIN" "$PLIST"; then
+    echo "launchctl bootstrap не вдався: сервіс не завантажено (причина вище)." >&2
+    exit 1
+  fi
   run launchctl enable "${DOMAIN}/${LABEL}"
-  run launchctl kickstart -k "${DOMAIN}/${LABEL}"
+  if ! run launchctl kickstart -k "${DOMAIN}/${LABEL}"; then
+    echo "launchctl kickstart не вдався." >&2
+    exit 1
+  fi
 }
 
 do_status() {
