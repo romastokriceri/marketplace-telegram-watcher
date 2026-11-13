@@ -149,3 +149,32 @@ cookie й вибору країни, як у `session/check`). У логу ті�
 | `MAC_AGENT_KEEPALIVE_H` | `6` | Інтервал у годинах; `0` вимикає планувальник |
 | `MAC_AGENT_KEEPALIVE_FIRST_S` | `300` | Затримка першого прогону після старту |
 | `MAC_AGENT_KEEPALIVE_PAUSE_MIN_S`, `_MAX_S` | `30`, `90` | Пауза між профілями |
+
+## Автозапуск агента (A6)
+
+`scripts/install_launchd.sh install` ставить LaunchAgent `com.marketplace.mac-vinted-agent`: агент стартує при
+вході в систему, перезапускається після збою (`KeepAlive` лише при ненульовому виході), не дає Mac заснути
+від живлення мережі (`caffeinate -s`), працює у видимій сесії (потрібно для Chrome). Лог:
+`~/Library/Logs/mac_vinted_agent.log` (ротації немає: зупиніть агента й обнуліть файл, якщо він розрісся).
+
+Тунель має власний LaunchAgent `com.marketplace.mac-home-proxy`, його ставить і знімає
+`./scripts/mac_home_proxy.sh install-launchagent` / `uninstall-launchagent`. Інсталятор агента його не чіпає.
+Щоб сервер бачив агента, у `scripts/mac_proxy.env` мають бути задані `AGENT_LOCAL_PORT` і `AGENT_REMOTE_PORT`
+(типово обидва `43128`); інакше тунель пробросить лише проксі.
+
+Команди: `install`, `uninstall`, `stop` (вивантажити, plist лишається), `start`, `status`; `--dry-run` лише
+показує, що було б зроблено (нічого не пишеться й `launchctl` не викликається).
+
+**Оплата в автозапуску вимкнена завжди.** Plist не задає прапорів оплати, а `install` відмовляється, якщо
+`mac_proxy.env` вмикає `MAC_AGENT_ALLOW_PAY` або вимикає `MAC_AGENT_PAY_DRY`. Режим видно в логу (`[pay] ALLOW_PAY=0 DRY=1`)
+і в `status`. Перевірка робиться лише в момент `install`: якщо пізніше хтось додасть такий рядок в env-файл,
+агент підніме його при наступному старті, тому після будь-яких тестів прапори оплати в файлі не лишають.
+
+**Ручний запуск з прапорами.** Поки LaunchAgent працює, порт зайнятий. Спершу `scripts/install_launchd.sh stop`,
+потім звичайний запуск `MAC_AGENT_ALLOW_PAY=1 ./scripts/mac_vinted_agent.sh`, після тесту `start`.
+
+**Після перезавантаження Mac.** LaunchAgent стартує лише після входу користувача. Щоб усе піднялось без вашої
+участі, потрібен автоматичний вхід (Системні налаштування, Користувачі й групи); він недоступний при увімкненому
+FileVault, і це компроміс безпеки: на Mac лишаються відкриті сесії Vinted. Приймання: після перезавантаження
+`./scripts/install_launchd.sh status` показує «завантажено» й «/health: відповідає», а тунель
+`./scripts/mac_home_proxy.sh status` показує `Overall: UP`.
