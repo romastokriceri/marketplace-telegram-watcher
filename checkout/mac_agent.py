@@ -15,6 +15,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -231,6 +232,18 @@ class PrepareResponse(BaseModel):
     elapsed_ms: int = 0
     timings: list[dict[str, object]] = Field(default_factory=list)
     summary: CheckoutSummary | None = None
+
+
+class ProfileDeleteRequest(BaseModel):
+    account_id: str = Field(min_length=1, max_length=40)
+    domain: str = Field(min_length=4, max_length=40)
+
+
+class ProfileDeleteResponse(BaseModel):
+    ok: bool
+    code: str
+    message: str
+    deleted: bool = False
 
 
 class PayRequest(BaseModel):
@@ -1120,6 +1133,40 @@ class MacVintedAgent:
             message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин. Checkout не просували.",
             domain=domain,
         )
+
+    async def delete_profile(self, payload: "ProfileDeleteRequest") -> "ProfileDeleteResponse":
+        """Delete one Chrome profile directory. Refused while the profile is locked, open or parked."""
+
+        def reply(code: str, message: str, *, ok: bool = False, deleted: bool = False) -> ProfileDeleteResponse:
+            return ProfileDeleteResponse(ok=ok, code=code, message=message, deleted=deleted)
+
+        if normalize_domain(payload.domain) is None:
+            return reply("bad_domain", "Невірний домен Vinted.")
+        if not valid_account_id(payload.account_id):
+            return reply("bad_account", "Невірний account_id.")
+        key = profile_key(payload.account_id, payload.domain)
+        lease = await self.acquire_profile(payload.account_id, payload.domain)
+        if lease is None:
+            return reply("profile_busy", "Профіль зайнятий іншою операцією. Видалення не виконано.")
+        async with lease:
+            slot = self._slots.get(key)
+            if self.has_parked(key) or (slot is not None and self._slot_alive(slot)):
+                return reply(
+                    "profile_busy",
+                    "Профіль відкритий у Chrome або має припаркований checkout. Видалення не виконано.",
+                )
+            target = _profile_for(payload.account_id, payload.domain)
+            if not (target.exists() or target.is_symlink()):
+                return reply("ok", "Профілю немає: нічого видаляти.", ok=True)
+            try:
+                if target.is_symlink() or not target.is_dir():
+                    target.unlink()
+                else:
+                    shutil.rmtree(target)
+            except Exception as exc:
+                return reply("delete_error", f"Не вдалось видалити профіль ({type(exc).__name__}).")
+            print(f"[profile] deleted {profile_name(payload.account_id, payload.domain)}", flush=True)
+            return reply("ok", "Профіль видалено.", ok=True, deleted=True)
 
     async def pay(self, checkout_id: str, request: "PayRequest") -> "PayResponse":
         """Press Pay on the parked checkout: once, and only when every flag and check allows it."""
@@ -2584,6 +2631,15 @@ async def keepalive_start(x_mac_agent_secret: str | None = Header(default=None))
 async def keepalive_status(x_mac_agent_secret: str | None = Header(default=None)) -> dict:
     _verify_secret(x_mac_agent_secret)
     return {**_KEEPALIVE, "results": list(_KEEPALIVE["results"])}
+
+
+@app.post("/v1/profile/delete", response_model=ProfileDeleteResponse)
+async def profile_delete(
+    payload: ProfileDeleteRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> ProfileDeleteResponse:
+    _verify_secret(x_mac_agent_secret)
+    return await agent.delete_profile(payload)
 
 
 @app.post("/v1/cancel/{checkout_id}")
