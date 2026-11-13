@@ -1843,6 +1843,33 @@ async def login_status(
     return LoginStatusResponse(**get_stage(account_id))
 
 
+_LOGGED_OUT_RE = re.compile(r"Se connecter|Log in|Einloggen|Anmelden|Iniciar sesi|Accedi|Zaloguj", re.I)
+
+
+async def _dbg_logged_out_matches(page) -> None:
+    """MAC_AGENT_DEBUG=1 only: which elements made the page look logged out.
+    Prints tag, testid, link path without query and visibility. No page text is printed."""
+    if not _debug_enabled():
+        return
+    try:
+        candidates = page.locator("a, button").filter(has_text=_LOGGED_OUT_RE)
+        count = await candidates.count()
+        for i in range(min(count, 10)):
+            el = candidates.nth(i)
+            visible = await el.is_visible()
+            testid = (await el.get_attribute("data-testid")) or ""
+            href = (await el.get_attribute("href")) or ""
+            tag = await el.evaluate("e => e.tagName.toLowerCase()")
+            print(
+                f"[dbg:logged_out] #{i} tag={tag} testid={testid!r} "
+                f"href_path={urlparse(href).path!r} visible={visible}",
+                flush=True,
+            )
+        print(f"[dbg:logged_out] matches={count} url_path={urlparse(page.url).path}", flush=True)
+    except Exception as exc:
+        print(f"[dbg:logged_out] failed: {type(exc).__name__}", flush=True)
+
+
 async def _captcha_on_page(page) -> bool:
     """True if the page shows a hard anti-bot challenge. Never raises."""
     try:
@@ -2028,7 +2055,10 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                         message="Vinted показує перевірку (капча). Пройдіть її вручну на Mac.",
                     )
                 token_fresh = _fresh_access_token(await ctx.cookies())
-                if token_fresh and not await agent._looks_logged_out(page):
+                logged_out_now = await agent._looks_logged_out(page) if token_fresh else True
+                if logged_out_now:
+                    await _dbg_logged_out_matches(page)
+                if token_fresh and not logged_out_now:
                     return SessionCheckResponse(
                         ok=True, code="ok", logged_in=True, token_fresh=True, message="Сесія жива.",
                     )
