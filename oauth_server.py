@@ -325,6 +325,7 @@ async def vinted_connect_page(
   <input name="password" type="password" autocomplete="current-password" required/>
   <button type="submit" id="go">{html.escape(btn)}</button>
 </form>
+<p class="hint"><a href="/vinted/test-account?token={html.escape(token)}">Тестовий акаунт (збереження для запуску на Mac)</a></p>
 <p class="hint">Якщо Vinted попросить капчу чи код з пошти, оператор підтвердить вхід на Mac.</p>
 <script>
 document.getElementById('f').addEventListener('submit', function() {{
@@ -465,6 +466,10 @@ async def vinted_connect_status(token: str = Query(...)) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "invalid token"}, status_code=400)
     job = _connect_jobs.get(token[:24], {})
     return JSONResponse({"ok": True, "job": job})
+
+
+import test_account_ui as _tui
+_tui.register(app, page=_page, verify_token=verify_token, config=config, domain_hosts=DOMAIN_HOSTS)
 
 
 @app.get("/")
