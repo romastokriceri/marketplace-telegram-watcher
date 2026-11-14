@@ -2028,7 +2028,7 @@ def _challenge_wait_s() -> float:
     return _env_float("MAC_AGENT_CHALLENGE_WAIT_S", 300.0, 0.0)
 
 
-async def _wait_for_human_session(page, domain: str) -> str | None:
+async def _wait_for_human_session_inner(page, domain: str) -> str | None:
     """A person solves the Vinted check in the window this agent opened. This waits and never clicks.
     Returns "ok", "blocked", "login_required" (check gone, no account shown) or None on timeout."""
     wait_s = _challenge_wait_s()
@@ -2050,6 +2050,17 @@ async def _wait_for_human_session(page, domain: str) -> str | None:
         return "login_required"
     print("[session] час очікування минув", flush=True)
     return None
+
+
+async def _wait_for_human_session(page, domain: str) -> str | None:
+    """Same as the inner wait, but a window closed by the person returns "window_closed" instead of an error."""
+    try:
+        return await _wait_for_human_session_inner(page, domain)
+    except Exception as exc:
+        if "closed" in f"{type(exc).__name__} {exc}".lower():
+            print("[session] вікно закрили до відповіді агента", flush=True)
+            return "window_closed"
+        raise
 
 
 async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckResponse:
@@ -2110,6 +2121,12 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                         return SessionCheckResponse(
                             ok=False, code="blocked",
                             message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин.",
+                        )
+                    if outcome == "window_closed":
+                        return SessionCheckResponse(
+                            ok=False, code="window_closed", logged_in=False,
+                            message="Вікно закрили до відповіді агента. Якщо перевірку вже пройдено, "
+                                    "почекайте хвилину і зробіть один запит. Якщо ні, пройдіть її і не закривайте вікно.",
                         )
                     if outcome == "login_required":
                         return SessionCheckResponse(

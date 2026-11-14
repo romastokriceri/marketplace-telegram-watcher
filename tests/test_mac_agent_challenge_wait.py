@@ -137,3 +137,17 @@ def test_the_wait_is_configurable_and_default_is_five_minutes(monkeypatch):
     assert mac_agent._challenge_wait_s() == 300.0
     monkeypatch.setenv("MAC_AGENT_CHALLENGE_WAIT_S", "42")
     assert mac_agent._challenge_wait_s() == 42.0
+
+
+class TargetClosedError(Exception):
+    pass
+
+
+def test_window_closed_during_the_wait_is_reported_as_window_closed(monkeypatch):
+    async def closed(self, ms):
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    monkeypatch.setattr(FakePage, "wait_for_timeout", closed)
+    body, ctx = session(monkeypatch, captcha=seq([True]), marker=seq([True]))
+    assert body["code"] == "window_closed" and body["ok"] is False
+    assert "browser_error" != body["code"] and ctx.closed is True
