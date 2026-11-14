@@ -1843,6 +1843,27 @@ async def login_status(
     return LoginStatusResponse(**get_stage(account_id))
 
 
+_LOGGED_IN_MARKER = "[data-testid='user-menu-button']"
+_GUEST_MARKER = "[data-testid='header--login-button']"
+
+
+async def _marker_logged_in(page) -> bool:
+    """Logged in means the account menu is visible and the guest login button is not.
+    Guests get a refresh_token_web too, so cookies alone do not show a login (checked on vinted.fr, Nov 2026)."""
+    try:
+        if not await _careful_visible(page, _LOGGED_IN_MARKER):
+            return False
+        return not await _careful_visible(page, _GUEST_MARKER)
+    except Exception:
+        return False
+
+
+def _keepalive_targets() -> list[tuple[str, str]]:
+    """Only accounts named in MAC_AGENT_KEEPALIVE_ACCOUNTS (comma separated). Unset means keepalive does nothing."""
+    wanted = {x.strip() for x in os.getenv("MAC_AGENT_KEEPALIVE_ACCOUNTS", "").split(",") if x.strip()}
+    return [(a, d) for a, d in _list_profiles() if a in wanted]
+
+
 _LOGGED_OUT_RE = re.compile(r"Se connecter|Log in|Einloggen|Anmelden|Iniciar sesi|Accedi|Zaloguj", re.I)
 
 
@@ -2058,7 +2079,7 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                 logged_out_now = await agent._looks_logged_out(page) if token_fresh else True
                 if logged_out_now:
                     await _dbg_logged_out_matches(page)
-                if token_fresh and not logged_out_now:
+                if await _marker_logged_in(page):
                     return SessionCheckResponse(
                         ok=True, code="ok", logged_in=True, token_fresh=True, message="Сесія жива.",
                     )
@@ -2596,7 +2617,7 @@ def _keepalive_pause_s() -> float:
 async def _run_keepalive() -> list[dict]:
     results: list[dict] = []
     first = True
-    for account_id, domain in _list_profiles():
+    for account_id, domain in _keepalive_targets():
         if _block_cooldown_left() > 0:
             results.append({"profile": "*", "code": "blocked"})
             print("[keepalive] cooldown після блокування: зупиняюсь, Chrome не відкриваю", flush=True)
@@ -2640,7 +2661,7 @@ def _start_keepalive() -> bool:
 
 
 async def _keepalive_scheduler() -> None:
-    hours = _env_float("MAC_AGENT_KEEPALIVE_H", 6.0, 0.0)
+    hours = _env_float("MAC_AGENT_KEEPALIVE_H", 24.0, 0.0)
     if hours <= 0:
         return
     await asyncio.sleep(_env_float("MAC_AGENT_KEEPALIVE_FIRST_S", 300.0, 0.0))

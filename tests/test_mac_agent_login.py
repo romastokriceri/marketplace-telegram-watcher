@@ -373,6 +373,9 @@ def _install_session(monkeypatch, *, cookies, logged_out=False, page=None, on_op
     monkeypatch.setattr(mac_agent.agent, "_looks_logged_out", looks_out)
     monkeypatch.setattr(mac_agent, "_careful_blocked", not_blocked)
     monkeypatch.setattr(mac_agent, "_captcha_on_page", no_captcha)
+    async def marker(_page):
+        return not logged_out
+    monkeypatch.setattr(mac_agent, "_marker_logged_in", marker)
     return page, ctx, opened
 
 
@@ -389,6 +392,9 @@ def test_check_ok_for_a_logged_in_profile_without_any_click(monkeypatch):
 
 def test_check_login_required_on_an_empty_profile_tries_one_reload(monkeypatch):
     page, ctx, _ = _install_session(monkeypatch, cookies=[])
+    async def marker(p):
+        return False
+    monkeypatch.setattr(mac_agent, "_marker_logged_in", marker)
     r = run(call("POST", "/v1/session/check", BODY)).json()
     assert r["ok"] is False and r["code"] == "login_required"
     assert r["logged_in"] is False and r["token_fresh"] is False
@@ -403,6 +409,9 @@ def test_check_fresh_token_but_login_button_visible_is_login_required(monkeypatc
 
 def test_check_recovers_after_the_reload_refreshes_the_token(monkeypatch):
     page, ctx, _ = _install_session(monkeypatch, cookies=[])
+    async def marker(p):
+        return p.reloads >= 1
+    monkeypatch.setattr(mac_agent, "_marker_logged_in", marker)
     ctx.cookie_fn = lambda: FRESH if page.reloads >= 1 else []
     r = run(call("POST", "/v1/session/check", BODY)).json()
     assert r["ok"] and r["code"] == "ok" and page.reloads == 1
