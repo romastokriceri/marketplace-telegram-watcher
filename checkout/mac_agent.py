@@ -2024,6 +2024,25 @@ async def check_session(
     return await _check_session_impl(payload)
 
 
+async def _dbg_challenge_hits(page) -> None:
+    """MAC_AGENT_DEBUG=1 only: which words made the page look like a challenge. Prints names, never HTML."""
+    if not _debug_enabled():
+        return
+    try:
+        from vinted_antibot import _AUTH_OK_MARKERS, _HARD_CHALLENGE_NEEDLES
+
+        low = ((await page.content()) or "").lower()
+        hits = [needle for needle in _HARD_CHALLENGE_NEEDLES if needle in low]
+        auth = [marker for marker in _AUTH_OK_MARKERS if marker in low]
+        print(
+            f"[dbg:challenge] needles={hits} auth_markers={len(auth)} length={len(low)} "
+            f"path={urlparse(page.url).path}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[dbg:challenge] failed: {type(exc).__name__}", flush=True)
+
+
 def _challenge_wait_s() -> float:
     return _env_float("MAC_AGENT_CHALLENGE_WAIT_S", 300.0, 0.0)
 
@@ -2039,6 +2058,9 @@ async def _wait_for_human_session_inner(page, domain: str) -> str | None:
         if await _careful_blocked(page):
             print("[session] БЛОКУВАННЯ сайтом під час очікування", flush=True)
             return "blocked"
+        if await _marker_logged_in(page):
+            print("[session] вхід видно (маркер шапки)", flush=True)
+            return "ok"
         if await _captcha_on_page(page):
             continue
         for _ in range(10):  # the redirect after a solved check can take a few seconds
@@ -2109,7 +2131,12 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                         ok=False, code="blocked",
                         message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин.",
                     )
+                if await _marker_logged_in(page):
+                    return SessionCheckResponse(
+                        ok=True, code="ok", logged_in=True, token_fresh=True, message="Сесія жива.",
+                    )
                 if await _captcha_on_page(page):
+                    await _dbg_challenge_hits(page)
                     outcome = await _wait_for_human_session(page, domain)
                     if outcome == "ok":
                         return SessionCheckResponse(

@@ -122,7 +122,7 @@ def test_check_solved_but_no_account_is_login_required(monkeypatch):
 
 
 def test_block_page_during_the_wait_starts_the_cooldown(monkeypatch):
-    body, _ = session(monkeypatch, captcha=seq([True]), marker=seq([True]), blocked=seq([False, True]))
+    body, _ = session(monkeypatch, captcha=seq([True]), marker=seq([False]), blocked=seq([False, True]))
     assert body["code"] == "blocked" and body["ok"] is False
     assert mac_agent._block_cooldown_left("test1") > 0
 
@@ -148,6 +148,13 @@ def test_window_closed_during_the_wait_is_reported_as_window_closed(monkeypatch)
         raise TargetClosedError("Target page, context or browser has been closed")
 
     monkeypatch.setattr(FakePage, "wait_for_timeout", closed)
-    body, ctx = session(monkeypatch, captcha=seq([True]), marker=seq([True]))
+    body, ctx = session(monkeypatch, captcha=seq([True]), marker=seq([False]))
     assert body["code"] == "window_closed" and body["ok"] is False
     assert "browser_error" != body["code"] and ctx.closed is True
+
+
+def test_logged_in_account_is_ok_even_when_the_page_text_triggers_the_challenge_detector(monkeypatch):
+    """Regression: a normal logged-in page was reported as datadome_challenge after a 5-minute wait."""
+    body, ctx = session(monkeypatch, captcha=seq([True]), marker=seq([True]))
+    assert body["ok"] is True and body["code"] == "ok" and body["logged_in"] is True
+    assert ctx.closed is True

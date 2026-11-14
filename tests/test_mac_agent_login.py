@@ -435,6 +435,9 @@ def test_check_blocked_sets_cooldown_and_next_call_does_not_open_chrome(monkeypa
 def test_check_reports_datadome_challenge(monkeypatch):
     _, ctx, _ = _install_session(monkeypatch, cookies=FRESH)
     monkeypatch.setenv("MAC_AGENT_CHALLENGE_WAIT_S", "0")
+    async def guest(_page):
+        return False
+    monkeypatch.setattr(mac_agent, "_marker_logged_in", guest)
 
     async def captcha(p):
         return True
