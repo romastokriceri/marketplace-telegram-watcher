@@ -16,8 +16,6 @@ import os
 import random
 import re
 import shutil
-import sqlite3
-import tempfile
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -1845,47 +1843,6 @@ async def login_status(
     return LoginStatusResponse(**get_stage(account_id))
 
 
-_CHROME_EPOCH_OFFSET_S = 11644473600
-
-
-def _refresh_live(cookies) -> bool:
-    """True if the cookie list (Playwright dicts) has a persistent refresh_token_web that has not expired.
-    A session cookie (expires == -1) does not count: the refresh token must survive a restart."""
-    now = time.time()
-    for cookie in cookies or []:
-        if str(cookie.get("name", "")) != "refresh_token_web":
-            continue
-        try:
-            expires = float(cookie.get("expires") or -1)
-        except (TypeError, ValueError):
-            continue
-        if expires > now:
-            return True
-    return False
-
-
-def _profile_file_has_live_refresh(profile_dir: Path) -> bool:
-    """The same check for a profile on disk. Reads a copy of Cookies, so a running Chrome is not disturbed."""
-    cookie_db = profile_dir / "Default" / "Cookies"
-    if not cookie_db.is_file():
-        return False
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            copy = Path(tmp) / "Cookies"
-            shutil.copy2(cookie_db, copy)
-            con = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
-            try:
-                rows = con.execute(
-                    "select expires_utc from cookies where host_key like '%vinted%' and name = 'refresh_token_web'"
-                ).fetchall()
-            finally:
-                con.close()
-    except Exception:
-        return False
-    now = time.time()
-    return any(int(expires or 0) / 1_000_000 - _CHROME_EPOCH_OFFSET_S > now for (expires,) in rows)
-
-
 _LOGGED_OUT_RE = re.compile(r"Se connecter|Log in|Einloggen|Anmelden|Iniciar sesi|Accedi|Zaloguj", re.I)
 
 
@@ -2101,8 +2058,7 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                 logged_out_now = await agent._looks_logged_out(page) if token_fresh else True
                 if logged_out_now:
                     await _dbg_logged_out_matches(page)
-                live_refresh = _refresh_live(await ctx.cookies())
-                if (token_fresh and not logged_out_now) or live_refresh:
+                if token_fresh and not logged_out_now:
                     return SessionCheckResponse(
                         ok=True, code="ok", logged_in=True, token_fresh=True, message="Сесія жива.",
                     )
@@ -2649,9 +2605,6 @@ async def _run_keepalive() -> list[dict]:
         if _block_cooldown_left(account_id) > 0:
             results.append({"profile": name, "code": "blocked"})
             continue
-        if not _profile_file_has_live_refresh(_profile_for(account_id, domain)):
-            results.append({"profile": name, "code": "no_session"})
-            continue
         if not first:
             await asyncio.sleep(_keepalive_pause_s())
         first = False
@@ -2687,7 +2640,7 @@ def _start_keepalive() -> bool:
 
 
 async def _keepalive_scheduler() -> None:
-    hours = _env_float("MAC_AGENT_KEEPALIVE_H", 24.0, 0.0)
+    hours = _env_float("MAC_AGENT_KEEPALIVE_H", 6.0, 0.0)
     if hours <= 0:
         return
     await asyncio.sleep(_env_float("MAC_AGENT_KEEPALIVE_FIRST_S", 300.0, 0.0))

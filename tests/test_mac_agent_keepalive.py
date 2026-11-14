@@ -24,7 +24,6 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("MAC_AGENT_KEEPALIVE_PAUSE_MAX_S", "0")
     monkeypatch.delenv("MAC_AGENT_KEEPALIVE_H", raising=False)
     monkeypatch.delenv("MAC_AGENT_KEEPALIVE_FIRST_S", raising=False)
-    monkeypatch.setattr(mac_agent, "_profile_file_has_live_refresh", lambda p: True)
     monkeypatch.setattr(mac_agent, "_BLOCK_FILE", tmp_path / "state.json")
     monkeypatch.setattr(mac_agent, "agent", MacVintedAgent())
     monkeypatch.setattr(mac_agent, "_KEEPALIVE", {"running": False, "started_at": 0, "finished_at": 0, "results": []})
@@ -310,7 +309,7 @@ def test_default_schedule_is_every_six_hours_after_five_minutes(monkeypatch):
     monkeypatch.setattr(mac_agent, "_start_keepalive", lambda: True)
     with pytest.raises(asyncio.CancelledError):
         run(mac_agent._keepalive_scheduler())
-    assert sleeps == [300.0, 24 * 3600, 24 * 3600]
+    assert sleeps == [300.0, 6 * 3600, 6 * 3600]
 
 
 def test_shutdown_cancels_the_scheduler_and_a_running_keepalive(monkeypatch):
