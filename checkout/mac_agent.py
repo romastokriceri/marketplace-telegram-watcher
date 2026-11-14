@@ -2024,6 +2024,34 @@ async def check_session(
     return await _check_session_impl(payload)
 
 
+def _challenge_wait_s() -> float:
+    return _env_float("MAC_AGENT_CHALLENGE_WAIT_S", 300.0, 0.0)
+
+
+async def _wait_for_human_session(page, domain: str) -> str | None:
+    """A person solves the Vinted check in the window this agent opened. This waits and never clicks.
+    Returns "ok", "blocked", "login_required" (check gone, no account shown) or None on timeout."""
+    wait_s = _challenge_wait_s()
+    deadline = time.monotonic() + wait_s
+    print(f"[session] перевірка Vinted: чекаю людину у вікні до {int(wait_s)} с", flush=True)
+    while time.monotonic() < deadline:
+        await page.wait_for_timeout(3_000)
+        if await _careful_blocked(page):
+            print("[session] БЛОКУВАННЯ сайтом під час очікування", flush=True)
+            return "blocked"
+        if await _captcha_on_page(page):
+            continue
+        for _ in range(10):  # the redirect after a solved check can take a few seconds
+            if await _marker_logged_in(page):
+                print("[session] перевірку пройдено, вхід видно", flush=True)
+                return "ok"
+            await page.wait_for_timeout(2_000)
+        print("[session] перевірку пройдено, але вхід не видно", flush=True)
+        return "login_required"
+    print("[session] час очікування минув", flush=True)
+    return None
+
+
 async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckResponse:
     domain = normalize_domain(payload.domain)
     if domain is None:
@@ -2071,9 +2099,27 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                         message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин.",
                     )
                 if await _captcha_on_page(page):
+                    outcome = await _wait_for_human_session(page, domain)
+                    if outcome == "ok":
+                        return SessionCheckResponse(
+                            ok=True, code="ok", logged_in=True, token_fresh=True,
+                            message="Сесія жива (перевірку пройдено у вікні).",
+                        )
+                    if outcome == "blocked":
+                        _mark_blocked(payload.account_id)
+                        return SessionCheckResponse(
+                            ok=False, code="blocked",
+                            message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин.",
+                        )
+                    if outcome == "login_required":
+                        return SessionCheckResponse(
+                            ok=False, code="login_required", logged_in=False,
+                            message="Перевірку пройдено, але акаунт у вікні не видно: потрібен вхід.",
+                        )
                     return SessionCheckResponse(
                         ok=False, code="datadome_challenge",
-                        message="Vinted показує перевірку (капча). Пройдіть її вручну на Mac.",
+                        message=f"Перевірку не пройдено за {int(_challenge_wait_s() // 60)} хв. "
+                                "Не повторюйте запит одразу.",
                     )
                 token_fresh = _fresh_access_token(await ctx.cookies())
                 logged_out_now = await agent._looks_logged_out(page) if token_fresh else True
