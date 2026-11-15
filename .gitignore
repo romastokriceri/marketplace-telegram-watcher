@@ -56,3 +56,5 @@ response.jsonscripts/diagnostics/
 .DS_Store
 *.bak*
 patch_*.py
+
+_junk_quarantine/
