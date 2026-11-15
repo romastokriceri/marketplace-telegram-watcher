@@ -275,3 +275,28 @@ def test_forget_accounts_all_and_single(db):
     assert ui.forget_accounts(CHAT, db) == 1
     assert [a.account_id for a in va.list_accounts(CHAT, db)] == ["test1"]  # test1 не чіпаємо
     assert not va.has_credentials(CHAT, "vinted.de", db_path=db)
+
+
+def test_legacy_session_not_checked_in_mac_mode_but_explained(db, cfg, agent):
+    """Без legacy_check (режим Mac) стару blob-сесію не перевіряємо, а пояснюємо."""
+    sessions_db.record_consent(CHAT, "vinted", db)
+    sessions_db.save_blob(CHAT, "vinted", "de", {"cookies": []}, KEY, consented_at=1.0, db_path=db)
+    bot = FakeBot()
+    run(ui.check_and_report(bot, CHAT, config=cfg, legacy_check=None))
+    text = texts(bot)[0]
+    assert "de: стара сесія з файлу не використовується в режимі Mac" in text
+    assert "Connect" in text and "❌" not in text
+    assert agent.count("/v1/session/check") == 0  # і Mac не чіпаємо: Mac-акаунтів немає
+
+
+def test_mac_accounts_are_still_checked_when_legacy_is_disabled(db, cfg, agent):
+    va.ensure_account(CHAT, FR, db_path=db)
+    va.apply_agent_code("c111", FR, "ok", db_path=db)
+    sessions_db.record_consent(CHAT, "vinted", db)
+    sessions_db.save_blob(CHAT, "vinted", "de", {"cookies": []}, KEY, consented_at=1.0, db_path=db)
+    agent.set("POST", "/v1/session/check", 200, {"ok": True, "code": "ok", "logged_in": True})
+    bot = FakeBot()
+    run(ui.check_and_report(bot, CHAT, config=cfg, legacy_check=None))
+    text = texts(bot)[0]
+    assert "✅ fr: сесія активна" in text and "de: стара сесія" in text
+    assert agent.count("/v1/session/check") == 1

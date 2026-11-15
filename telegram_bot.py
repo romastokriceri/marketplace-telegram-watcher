@@ -1308,7 +1308,11 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 chat_id,
                 config=config,
                 reply_markup_factory=lambda cid: accounts_menu_keyboard(cid, config),
-                legacy_check=_legacy_check,
+                # У режимі Mac стару серверну перевірку не запускаємо: вона б ішла на Vinted
+                # з IP сервера зі старими cookies і ловила б антибот.
+                legacy_check=(
+                    None if vinted_actor.local_checkout_mode_enabled() else _legacy_check
+                ),
             ),
         )
         return

@@ -181,7 +181,8 @@ async def check_and_report(
     """Перевіряє всі Vinted-акаунти клієнта.
 
     Акаунти з рядком у vinted_accounts перевіряє Mac (session_check). Старі сесії з blob
-    (імпорт файлом), для яких такого рядка немає, перевіряє legacy_check.
+    (імпорт файлом), для яких такого рядка немає, перевіряє legacy_check; якщо його не
+    передано (режим Mac), лише повідомляє, що стара сесія не використовується.
     """
     db_path = config.accounts_db_path
     lines: list[str] = []
@@ -196,12 +197,18 @@ async def check_and_report(
             res = await flow.run_check(chat_id, acc.domain, db_path=db_path)
             icon = "✅" if res.ok else "❌"
             lines.append(f"{icon} {short}: {res.message}")
-        if legacy_check is not None:
-            for s in sessions_db.list_sessions(chat_id, sessions_db.PLATFORM_VINTED, db_path):
-                if s.status != sessions_db.STATUS_ACTIVE or s.domain in covered_short:
-                    continue
+        for s in sessions_db.list_sessions(chat_id, sessions_db.PLATFORM_VINTED, db_path):
+            if s.status != sessions_db.STATUS_ACTIVE or s.domain in covered_short:
+                continue
+            if legacy_check is not None:
                 ok, message = await legacy_check(chat_id, s.domain)
                 lines.append(f"{'✅' if ok else '❌'} {s.domain}: {message}")
+            else:
+                # У режимі Mac сервер не ходить на Vinted зі старими cookies (антибот, ризик для IP).
+                lines.append(
+                    f"ℹ️ {s.domain}: стара сесія з файлу не використовується в режимі Mac "
+                    "й не перевіряється. Підключіть акаунт через Connect."
+                )
     except Exception as exc:  # noqa: BLE001
         logger.error("Vinted check failed: %s", type(exc).__name__)
         lines.append("❌ Перевірка не вдалась: внутрішня помилка.")

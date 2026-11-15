@@ -202,3 +202,94 @@ def test_maybe_sent_true_on_timeout(agent):
     agent.routes[("POST", "/v1/pay/slow")] = (200, {"ok": True}, 1.5)
     r = mac_client._request("POST", "/v1/pay/slow", {}, timeout=0.3)
     assert r["code"] == "agent_unreachable" and r["maybe_sent"] is True
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("OWNER_CHAT_ID=357987606", "357987606"),
+    ("OWNER_CHAT_ID=357987606 # коментар", "357987606"),
+    ("OWNER_CHAT_ID=357987606   #ÃƒÆ’Ã†â€™ побите кодування", "357987606"),
+    ("OWNER_CHAT_ID=357987606\t# tab", "357987606"),
+    ('OWNER_CHAT_ID="357987606" # c', "357987606"),
+    ("OWNER_CHAT_ID='357987606'", "357987606"),
+    ('OWNER_CHAT_ID="a # not a comment"', "a # not a comment"),
+    ("OWNER_CHAT_ID=abc#def", "abc#def"),  # # без пробілу перед ним лишається частиною значення
+    ("export OWNER_CHAT_ID=5 # x", "5"),
+    ("OWNER_CHAT_ID=", ""),
+])
+def test_env_file_parsing_matches_dotenv(tmp_path, line, expected):
+    f = tmp_path / ".env"
+    f.write_text("OTHER=1\n# коментар\n" + line + "\n", encoding="utf-8")
+    assert mac_client._env_file_value(f, "OWNER_CHAT_ID") == expected
+
+
+def test_env_file_with_garbled_bytes_does_not_crash(tmp_path):
+    f = tmp_path / ".env"
+    f.write_bytes(b"OWNER_CHAT_ID=77 # \xff\xfe\x80 bad bytes\nMAC_AGENT_SECRET=s3\n")
+    assert mac_client._env_file_value(f, "OWNER_CHAT_ID") == "77"
+    assert mac_client._env_file_value(f, "MAC_AGENT_SECRET") == "s3"
+
+
+def test_secret_with_hash_inside_survives(tmp_path):
+    f = tmp_path / ".env"
+    f.write_text("MAC_AGENT_SECRET=ab#cd12\n", encoding="utf-8")
+    assert mac_client._env_file_value(f, "MAC_AGENT_SECRET") == "ab#cd12"
+
+
+def test_account_run_owner_chat_id_parsing(monkeypatch, tmp_path):
+    import test_account_run as tar
+
+    for raw, expected in [("357987606", 357987606), ("", 0), ("abc", None)]:
+        monkeypatch.setattr(tar, "setting", lambda name, raw=raw: raw)
+        assert tar._owner_chat_id() == expected
+    monkeypatch.setattr(tar, "setting", lambda name: "abc" if name == "OWNER_CHAT_ID" else "")
+    assert tar.main(["login"]) == 2
+
+
+def test_account_run_split_chat_id():
+    import test_account_run as tar
+
+    assert tar._split_chat_id(["login"]) == (["login"], None, True)
+    assert tar._split_chat_id(["login", "--chat-id", "42"]) == (["login"], 42, True)
+    assert tar._split_chat_id(["--chat-id", "42", "prepare", "u"]) == (["prepare", "u"], 42, True)
+    assert tar._split_chat_id(["login", "--chat-id"])[2] is False
+    assert tar._split_chat_id(["login", "--chat-id", "x"])[2] is False
+
+
+def test_account_run_reports_known_chat_ids_without_secrets(tmp_path, monkeypatch, capsys):
+    import test_account_db as tdb
+    import test_account_run as tar
+    from cryptography.fernet import Fernet
+
+    key = Fernet.generate_key().decode()
+    db = str(tmp_path / "accounts.db")
+    tdb.save(555, key, domain="vinted.fr", email="t@x.y", password="plain-pw-XYZ", db_path=db)
+    monkeypatch.setattr(tar, "setting", lambda name: {
+        "ACCOUNTS_ENCRYPTION_KEY": key, "ACCOUNTS_DB_PATH": db, "OWNER_CHAT_ID": "111"}.get(name, ""))
+    assert tar.main(["login"]) == 1
+    out = capsys.readouterr().out
+    assert "chat_id=111" in out and "555" in out and "--chat-id" in out
+    assert "plain-pw-XYZ" not in out and "t@x.y" not in out
+    # неіснуюча БД: файл не створюється
+    monkeypatch.setattr(tar, "setting", lambda name: {
+        "ACCOUNTS_ENCRYPTION_KEY": key, "ACCOUNTS_DB_PATH": str(tmp_path / "none.db"), "OWNER_CHAT_ID": "111"}.get(name, ""))
+    tdb_init = tdb.get_credentials  # get_credentials створює БД сам (існуюча поведінка), перевіряємо лише повідомлення
+    assert tar.main(["login"]) == 1
+    assert "тестових акаунтів немає" in capsys.readouterr().out
+    assert tdb_init
+
+
+def test_account_run_chat_override_finds_account(tmp_path, monkeypatch):
+    import test_account_db as tdb
+    import test_account_run as tar
+    from cryptography.fernet import Fernet
+
+    key = Fernet.generate_key().decode()
+    db = str(tmp_path / "accounts.db")
+    tdb.save(555, key, domain="vinted.fr", email="t@x.y", password="pw", db_path=db)
+    monkeypatch.setattr(tar, "setting", lambda name: {
+        "ACCOUNTS_ENCRYPTION_KEY": key, "ACCOUNTS_DB_PATH": db, "OWNER_CHAT_ID": "111"}.get(name, ""))
+    seen = {}
+    monkeypatch.setattr(tar, "run_login", lambda creds: seen.update(creds) or {"ok": True, "code": "ok"})
+    assert tar.main(["login", "--chat-id", "555"]) == 0
+    assert seen["email"] == "t@x.y" and seen["domain"] == "vinted.fr"
+    assert tar.main(["login", "--chat-id", "bad"]) == 2

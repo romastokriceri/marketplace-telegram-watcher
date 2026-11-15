@@ -29,15 +29,28 @@ _DOMAIN_RE = re.compile(r"vinted\.[a-z.]{2,10}")
 # ---- налаштування (env, потім .env, потім scripts/mac_proxy.env) ---------------------
 
 
+def _parse_env_value(raw: str) -> str:
+    """Значення рядка .env як у python-dotenv: лапки, коментар після пробілу й `#`."""
+    raw = raw.strip()
+    if raw[:1] in ("'", '"'):
+        quote = raw[0]
+        end = raw.find(quote, 1)
+        return raw[1:end] if end != -1 else raw[1:]
+    match = re.search(r"\s#", raw)
+    if match:
+        raw = raw[: match.start()]
+    return raw.strip()
+
+
 def _env_file_value(path: Path, name: str) -> str:
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
             if k.strip().removeprefix("export ").strip() == name:
-                return v.strip().strip('"').strip("'")
+                return _parse_env_value(v)
     except OSError:
         pass
     return ""
