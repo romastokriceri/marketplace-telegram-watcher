@@ -28,11 +28,15 @@ NAMED = [
     "vinted_login_experiment.py", "ai_filter_old.py",
     "ebay_parser.ours.py", "ebay_parser.theirs.py",
     "remove_test_mode.py",
+    "M", "audit_grep.txt", "oauth_outline.txt", "tb_outline.txt", "ka_diag.txt",
+    "response_body.html", "vinted_home.html",
+    "vinted_cookies.txt",   # СЕКРЕТ: cookies сесії. Не комітити; після карантину видалити вручну
 ]
 # Шаблони за іменем файлу
-PATTERNS = ["*.bak", "*.bak[0-9]*", "*.bak_*", "*.py.before", "*.orig", "*.rej"]
+PATTERNS = ["*.bak", "*.bak[0-9]*", "*.bak_*", "*.py.before", "*.orig", "*.rej",
+            "*.ours.py", "*.theirs.py", "vinted_ebay_autopost_podman*.zip"]
 ENV_PATTERNS = [".env.bak*", "*.env.bak*"]
-JUNK_DIRS = ["_from_mac"]
+JUNK_DIRS = ["_from_mac", "_dist"]
 
 
 def walk():
@@ -69,7 +73,7 @@ def collect(env_backups):
             user = is_imported(p.stem, p)
             (skipped if user else found).append((p, user))
     pats = PATTERNS + (ENV_PATTERNS if env_backups else [])
-    seen = {p for p, _ in found}
+    seen = {p for p, _ in found} | {p for p, _ in skipped}
     for p in walk():
         if p.is_file() and p not in seen:
             low = p.name.lower()
