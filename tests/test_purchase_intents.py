@@ -44,6 +44,6 @@ def test_persistent_pay_keyboard_requires_second_confirmation():
         persistent_browser=True,
     )
     buttons = [button for row in markup.inline_keyboard for button in row]
-    assert buttons[0].text == "🌐 Відкрити Vinted"
-    assert buttons[1].callback_data == "buy:pay:42"
-    assert buttons[2].callback_data == "buy:no:42"
+    # У persistent-режимі URL-кнопки немає навмисно (див. _pay_keyboard): лише підтвердження і скасування
+    assert [b.callback_data for b in buttons] == ["buy:pay:42", "buy:no:42"]
+    assert all(b.url is None for b in buttons)

@@ -1600,12 +1600,6 @@ def _checkout_prefs_keyboard(
         ],
         [
             InlineKeyboardButton(
-                "🔄 Оновити з Vinted",
-                callback_data=f"account:checkout:sync:{d}",
-            )
-        ],
-        [
-            InlineKeyboardButton(
                 "🗑 Очистити поля",
                 callback_data=f"account:checkout:clear:{d}",
             )

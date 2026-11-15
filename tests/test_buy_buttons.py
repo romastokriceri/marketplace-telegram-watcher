@@ -195,3 +195,12 @@ def test_caption_includes_listed_ago():
     caption = build_caption(item)
     assert "Виставлено:" in caption
     assert "хв тому" in caption
+
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _no_gixen_mode(monkeypatch):
+    """Тести кнопок не залежать від GIXEN_MODE зі справжнього .env."""
+    monkeypatch.delenv("GIXEN_MODE", raising=False)
