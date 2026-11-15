@@ -325,7 +325,6 @@ async def vinted_connect_page(
   <input name="password" type="password" autocomplete="current-password" required/>
   <button type="submit" id="go">{html.escape(btn)}</button>
 </form>
-<p class="hint"><a href="/vinted/test-account?token={html.escape(token)}">Тестовий акаунт (збереження для запуску на Mac)</a></p>
 <p class="hint">Якщо Vinted попросить капчу чи код з пошти, оператор підтвердить вхід на Mac.</p>
 <script>
 document.getElementById('f').addEventListener('submit', function() {{

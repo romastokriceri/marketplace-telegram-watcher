@@ -1,6 +1,6 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, ANY
 from types import SimpleNamespace
 
 import pytest
@@ -487,6 +487,8 @@ async def test_scheduler_dedupe_flow(monkeypatch, tmp_path):
         "333",
         tag="omega",
         message_thread_id=None,
+        purchase_intents_db_path=ANY,
+        enable_buy_button=ANY,
     )
     scheduler.dedupe.mark_posted.assert_awaited_once_with(new_item)
 
@@ -537,6 +539,8 @@ async def test_scheduler_groups_identical_watches_but_posts_to_each_owner(monkey
         "333",
         tag="omega",
         message_thread_id=None,
+        purchase_intents_db_path=ANY,
+        enable_buy_button=ANY,
     )
     post_item_mock.assert_any_await(
         item,
@@ -544,6 +548,8 @@ async def test_scheduler_groups_identical_watches_but_posts_to_each_owner(monkey
         "444",
         tag="omega",
         message_thread_id=None,
+        purchase_intents_db_path=ANY,
+        enable_buy_button=ANY,
     )
     scheduler.dedupe.mark_posted.assert_awaited_once_with(item)
 
@@ -602,6 +608,8 @@ async def test_scheduler_posts_to_registered_group_topic(monkeypatch, tmp_path):
         "-100123",
         tag="omega",
         message_thread_id=456,
+        purchase_intents_db_path=ANY,
+        enable_buy_button=ANY,
     )
     scheduler.dedupe.mark_posted.assert_awaited_once_with(item)
 
