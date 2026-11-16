@@ -544,6 +544,9 @@ def _install_login(monkeypatch, *, cookies_start, form_error=False, reveal=True)
     monkeypatch.setattr(mac_agent, "_human_fill", fake_fill)
     monkeypatch.setattr(vinted_session_capture, "_click_first", fake_click)
     monkeypatch.setattr(mac_agent, "_LOGIN_ERROR_MIN_DELAY_S", 0.0)
+    async def marker(_page):
+        return state["submitted"] and not form_error
+    monkeypatch.setattr(mac_agent, "_marker_logged_in", marker)
     return page, ctx, history
 
 
@@ -576,6 +579,9 @@ def test_login_already_logged_in_skips_typing(monkeypatch):
         return False
 
     monkeypatch.setattr(mac_agent.agent, "_looks_logged_out", logged_in_ui)
+    async def marker_on(_page):
+        return True
+    monkeypatch.setattr(mac_agent, "_marker_logged_in", marker_on)
     r = run(call("POST", "/v1/login", LOGIN)).json()
     assert r["ok"] and r["already_logged_in"]
     assert [s for s, _ in history] == ["opening", "gates", "verifying", "done"]
