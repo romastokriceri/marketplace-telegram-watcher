@@ -472,6 +472,84 @@ async def vinted_connect_login(
     return _waiting_page(token)
 
 
+import html as _html
+import mac_test
+
+
+@app.get("/vinted/mac-connect", response_class=HTMLResponse)
+async def mac_connect_page(token: str = Query(...)) -> HTMLResponse:
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None or chat_id not in mac_test.owner_ids():
+        return _page("Помилка", "<h1>Посилання протухло</h1><p>Згенеруйте нове в Telegram.</p>", 400)
+    t = _html.escape(token, quote=True)
+    return _page(
+        "Тест-акаунт Vinted (Mac)",
+        "<h1>Тест-акаунт Vinted (Mac)</h1>"
+        '<form method="post" action="/vinted/mac-connect/login">'
+        f'<input type="hidden" name="token" value="{t}">'
+        '<p><input name="label" placeholder="Назва (латиниця/цифри), напр. test2" required></p>'
+        '<p><input name="domain" value="vinted.fr" required></p>'
+        '<p><input name="email" type="email" placeholder="Email" required></p>'
+        '<p><input name="password" type="password" placeholder="Пароль" required></p>'
+        '<p><button type="submit">Увійти на Mac</button></p></form>',
+    )
+
+
+@app.post("/vinted/mac-connect/login", response_class=HTMLResponse)
+async def mac_connect_login(
+    token: str = Form(...),
+    label: str = Form(...),
+    domain: str = Form("vinted.fr"),
+    email: str = Form(...),
+    password: str = Form(...),
+) -> HTMLResponse:
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None or chat_id not in mac_test.owner_ids():
+        return _page("Помилка", "<h1>Посилання протухло</h1>", 400)
+    domain_norm = domain.strip().lower()
+    if not mac_test.valid_domain(domain_norm):
+        return _page("Помилка", "<h1>Домен має вигляд vinted.fr</h1>", 400)
+
+    job_id = token[:24]
+    existing = _connect_jobs.get(job_id)
+    if existing and existing.get("status") == "running":
+        return _waiting_page(token)
+
+    account_id = mac_test.make_account_id(chat_id, label)
+    email_v = email.strip()
+    _connect_jobs[job_id] = {
+        "status": "running", "chat_id": chat_id, "stage": "Вхід на Mac…",
+        "message": "", "updated_at": time.time(),
+    }
+
+    async def _runner(pw: str) -> None:
+        try:
+            res = await mac_test.mac_login(account_id, domain_norm, email_v, pw)
+            if res.get("ok"):
+                mac_test.save_account(config.accounts_db_path, chat_id, account_id, domain_norm, label.strip())
+                _connect_jobs[job_id] = {
+                    "status": "ok", "chat_id": chat_id, "stage": "Готово",
+                    "message": account_id, "updated_at": time.time(),
+                }
+                await _notify(chat_id, f"✅ Тест-акаунт {label.strip()} ({domain_norm}) залогінено на Mac.")
+            else:
+                msg = str(res.get("message", ""))[:200]
+                _connect_jobs[job_id] = {
+                    "status": "error", "chat_id": chat_id, "stage": "Помилка",
+                    "message": msg, "updated_at": time.time(),
+                }
+                await _notify(chat_id, f"❌ Mac login: {res.get('code')}: {msg}")
+        except Exception as exc:
+            logger.exception("mac connect failed")
+            _connect_jobs[job_id] = {
+                "status": "error", "chat_id": chat_id, "stage": "Помилка",
+                "message": f"Внутрішня помилка: {type(exc).__name__}", "updated_at": time.time(),
+            }
+
+    asyncio.create_task(_runner(password))
+    return _waiting_page(token)
+
+
 @app.get("/vinted/connect/status")
 async def vinted_connect_status(token: str = Query(...)) -> JSONResponse:
     chat_id = verify_token(token, config.oauth_state_secret)
