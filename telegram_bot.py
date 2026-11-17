@@ -1,4 +1,5 @@
 import asyncio
+import mac_test
 import html
 import json
 import logging
@@ -522,6 +523,8 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
             auth_url = build_authorize_url(chat_id, config)
             rows.append([InlineKeyboardButton("➕ Підключити eBay", url=auth_url)])
 
+    if chat_id in mac_test.owner_ids():
+        rows.append([mac_test.menu_button()])
     vinted = sessions_db.list_sessions(
         chat_id, sessions_db.PLATFORM_VINTED, config.accounts_db_path
     )
@@ -2699,6 +2702,14 @@ def build_application(config: Config) -> Application:
     application.add_handler(CallbackQueryHandler(ai_filter_menu_callback, pattern=r"^aifmenu:"))
     application.add_handler(CallbackQueryHandler(ai_filter_tag_callback, pattern=r"^aifiltertag:"))
     application.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^admin:"))
+    def _mac_connect_url(chat_id: int) -> str:
+        from vinted_connect import build_connect_url
+
+        return build_connect_url(chat_id, config).replace(
+            "/vinted/connect?", "/vinted/mac-connect?"
+        )
+
+    mac_test.register(application, config.accounts_db_path, connect_url_builder=_mac_connect_url)
     application.add_handler(CallbackQueryHandler(account_callback, pattern=r"^account:"))
     application.add_handler(CallbackQueryHandler(watch_action_callback, pattern=r"^watch:"))
 
