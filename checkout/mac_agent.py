@@ -195,6 +195,9 @@ class PrepareRequest(BaseModel):
     item_url: str = Field(min_length=20, max_length=1_500)
     account_id: str = Field(min_length=1, max_length=40)
     domain: str | None = Field(default=None, max_length=40)  # напр. "vinted.fr"
+    # "home" = choose "Ship to home" on /checkout. Empty = leave what Vinted preselected
+    # (or use MAC_AGENT_DELIVERY from the agent environment).
+    delivery: str | None = Field(default=None, max_length=16)
     # Ignored unless MAC_AGENT_ALLOW_STORAGE_STATE=1: sessions live in the Mac profiles.
     storage_state: dict | None = None
 
@@ -1010,7 +1013,28 @@ class MacVintedAgent:
                 await _step_pause(page)
                 with trace.stage("checkout_challenge_check"):
                     html = await page.content()
-                if html_looks_like_hard_challenge(html):
+                    challenge_now = html_looks_like_hard_challenge(html)
+                    if challenge_now:
+                        await _dbg_challenge_hits(page)
+                        # The text detector has no marker that exempts /checkout, so it can fire on a normal
+                        # page. Positive evidence wins: the Pay screen is visible and no challenge iframe is.
+                        # Otherwise give the page a few seconds to clear by itself. Nothing is clicked or solved.
+                        for _i in range(12):
+                            if await _checkout_page_is_real(page):
+                                print("[challenge] checkout: Pay screen visible, no challenge frame: normal page", flush=True)
+                                challenge_now = False
+                                break
+                            await page.wait_for_timeout(1_000)
+                            try:
+                                html = await page.content()
+                            except Exception:
+                                continue
+                            challenge_now = html_looks_like_hard_challenge(html)
+                            if not challenge_now:
+                                print(f"[challenge] checkout: cleared after {_i + 1}s", flush=True)
+                                break
+                if challenge_now:
+                    await _dbg_challenge_hits(page)
                     keep_open = True
                     return self._response(
                         trace,
@@ -1064,6 +1088,24 @@ class MacVintedAgent:
                         domain=domain,
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
+                delivery_wish = (request.delivery or os.getenv("MAC_AGENT_DELIVERY", "")).strip().lower()
+                if delivery_wish == "home":
+                    with trace.stage("delivery_home"):
+                        home_ok, home_note = await _select_home_delivery(page)
+                    print(f"[delivery] home: {home_note}", flush=True)
+                    if not home_ok:
+                        keep_open = True  # leave the window open so the owner can look at it
+                        return self._response(
+                            trace,
+                            ok=False,
+                            code="delivery_not_set",
+                            message=f"Не вдалося підтвердити доставку додому ({home_note}). "
+                                    "Вікно Chrome лишилось відкритим. Pay не натиснуто.",
+                            domain=domain,
+                            screenshot_saved=await self._screenshot(page, request.request_id),
+                        )
+                elif delivery_wish:
+                    print(f"[delivery] значення {delivery_wish!r} не підтримується: лишаю вибір Vinted", flush=True)
                 # The server supplies a non-secret purchase-intent ID. Keeping
                 # it lets a later Telegram "Cancel" close the exact parked
                 # page without introducing another state store or sending any
@@ -2188,6 +2230,103 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
             await agent._close_ctx(ctx)
 
 
+class WhoAmIResponse(BaseModel):
+    ok: bool
+    code: str
+    message: str = ""
+    user_id: int | None = None
+    login: str | None = None
+
+
+@app.post("/v1/whoami", response_model=WhoAmIResponse)
+async def whoami(
+    payload: SessionCheckRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> WhoAmIResponse:
+    """Which Vinted account is logged in in this profile? Opens the home page like session/check and
+    asks the site's own users/current endpoint. Returns the public user id and nickname only:
+    never the email, cookies or tokens. No clicks."""
+    _verify_secret(x_mac_agent_secret)
+    domain = normalize_domain(payload.domain)
+    if domain is None:
+        return WhoAmIResponse(ok=False, code="bad_domain", message="Невірний домен Vinted.")
+    if not valid_account_id(payload.account_id):
+        return WhoAmIResponse(ok=False, code="bad_account", message="Невірний account_id.")
+    left = _block_cooldown_left(payload.account_id)
+    if left > 0:
+        return WhoAmIResponse(
+            ok=False, code="blocked",
+            message=f"Cooldown після блокування: ще {int(left // 60)} хв. Chrome не відкривався.",
+        )
+    lease = await agent.acquire_profile(payload.account_id, domain)
+    if lease is None:
+        return WhoAmIResponse(
+            ok=False, code="profile_busy", message="Mac зайнятий іншою операцією. Повторіть за хвилину.",
+        )
+    key = profile_key(payload.account_id, domain)
+    async with lease:
+        if agent.has_parked(key):
+            return WhoAmIResponse(
+                ok=False, code="profile_busy", message="У цьому акаунті відкритий припаркований checkout.",
+            )
+        ctx = None
+        try:
+            try:
+                ctx = await agent._profile_context(key, payload.account_id, domain)
+            except Exception as exc:
+                return WhoAmIResponse(
+                    ok=False, code="profile_busy",
+                    message=f"Не вдалось відкрити профіль (вже відкритий?): {type(exc).__name__}",
+                )
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await page.goto(f"https://www.{domain}/", wait_until="domcontentloaded", timeout=30_000)
+            await _settle_page(page, domain)
+            if await _careful_blocked(page):
+                _mark_blocked(payload.account_id)
+                return WhoAmIResponse(
+                    ok=False, code="blocked",
+                    message="Vinted тимчасово обмежив доступ. Не повторюйте спроби кілька годин.",
+                )
+            if await _captcha_on_page(page):
+                return WhoAmIResponse(
+                    ok=False, code="datadome_challenge",
+                    message="Vinted показав anti-bot перевірку. Не повторюйте запит одразу.",
+                )
+            if not await _marker_logged_in(page):
+                return WhoAmIResponse(
+                    ok=False, code="login_required",
+                    message="У профілі немає залогіненого акаунта: потрібен вхід.",
+                )
+            data = await page.evaluate(
+                """async () => {
+  try {
+    const r = await fetch('/api/v2/users/current', {credentials: 'include'});
+    if (!r.ok) return {status: r.status};
+    const j = await r.json();
+    const u = j.user || {};
+    return {status: 200, id: u.id || null, login: u.login || null};
+  } catch (e) {
+    return {status: 0};
+  }
+}"""
+            )
+            data = data if isinstance(data, dict) else {}
+            user_id = data.get("id") if isinstance(data.get("id"), int) else None
+            login = data.get("login") if isinstance(data.get("login"), str) else None
+            if data.get("status") == 200 and (user_id or login):
+                return WhoAmIResponse(ok=True, code="ok", message="Акаунт в профілі.", user_id=user_id, login=login)
+            return WhoAmIResponse(
+                ok=False, code="unknown",
+                message=f"Акаунт залогінений, але нік прочитати не вдалося (status {data.get('status')}).",
+            )
+        except Exception as exc:
+            return WhoAmIResponse(
+                ok=False, code="browser_error", message=f"Помилка перевірки: {type(exc).__name__}",
+            )
+        finally:
+            await agent._close_ctx(ctx)
+
+
 @app.post("/v1/login", response_model=LoginResponse)
 async def login_account(
     payload: LoginRequest,
@@ -2399,6 +2538,97 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                     await ctx.close()
                 except Exception:
                     pass
+
+
+_CHALLENGE_FRAME_SEL = (
+    "iframe[src*='captcha-delivery.com']",
+    "iframe[src*='geo.captcha-delivery.com']",
+    "iframe[src*='challenge-platform']",
+    "iframe[title*='DataDome' i]",
+)
+
+
+async def _checkout_page_is_real(page) -> bool:
+    """True when /checkout really rendered: a Pay-screen element is visible and no challenge iframe is.
+    This looks at elements on the page, not at the HTML text the text detector reads."""
+    try:
+        pay_visible = False
+        for sel in PAY_SCREEN_SELECTORS:
+            if await _careful_visible(page, sel):
+                pay_visible = True
+                break
+        if not pay_visible:
+            return False
+        for sel in _CHALLENGE_FRAME_SEL:
+            if await _careful_visible(page, sel):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+_HOME_DELIVERY_RE = re.compile(
+    r"^\s*(ship to home|home delivery|livraison à domicile|nach hause liefern|lieferung nach hause"
+    r"|envío a domicilio|spedizione a domicilio|wysyłka do domu)",
+    re.I,
+)
+
+# 'yes' / 'no' / 'unknown': is the radio that belongs to this card checked? It only trusts an
+# ancestor that holds exactly one radio, so it never reads the neighbouring card's radio.
+_CARD_STATE_JS = """el => {
+  let n = el;
+  for (let i = 0; i < 8 && n; i++, n = n.parentElement) {
+    const own = (n.matches && n.matches("input[type=radio],[role=radio]")) ? [n] : [];
+    const all = own.length ? own : Array.from(n.querySelectorAll ? n.querySelectorAll("input[type=radio],[role=radio]") : []);
+    if (all.length > 1) return "unknown";
+    if (all.length === 1) {
+      const r = all[0];
+      if (r.tagName === "INPUT") return r.checked ? "yes" : "no";
+      const a = r.getAttribute("aria-checked");
+      if (a === "true") return "yes";
+      if (a === "false") return "no";
+      return "unknown";
+    }
+    const c = n.getAttribute ? (n.getAttribute("aria-checked") || n.getAttribute("aria-selected")) : null;
+    if (c === "true") return "yes";
+    if (c === "false") return "no";
+  }
+  return "unknown";
+}"""
+
+
+async def _select_home_delivery(page) -> tuple[bool, str]:
+    """Choose "Ship to home" on /checkout. Never clicks Pay. Fails closed: (False, reason) unless
+    the choice is confirmed, either by the card's radio state or by the shipping/total amount changing."""
+    try:
+        cards = page.get_by_text(_HOME_DELIVERY_RE)
+        visible = []
+        for i in range(min(await cards.count(), 6)):
+            if await cards.nth(i).is_visible():
+                visible.append(cards.nth(i))
+        if len(visible) != 1:
+            return False, f"знайдено {len(visible)} елементів замість одного"
+        card = visible[0]
+        if await card.evaluate(_CARD_STATE_JS) == "yes":
+            return True, "вже вибрано"
+        before = await _read_summary(page, address_present=None, card_present=None)
+        await page.wait_for_timeout(_human_pause_ms())
+        await card.click(timeout=3_000)
+        await page.wait_for_timeout(1_500)
+        state = await card.evaluate(_CARD_STATE_JS)
+        if state == "yes":
+            return True, "вибрано"
+        if state == "unknown":
+            after = await _read_summary(page, address_present=None, card_present=None)
+            if after.total_cents is not None and (after.shipping_cents, after.total_cents) != (
+                before.shipping_cents,
+                before.total_cents,
+            ):
+                return True, "вибрано, сума змінилась"
+            return False, "вибір не підтверджено"
+        return False, "клік не змінив вибір"
+    except Exception as exc:
+        return False, type(exc).__name__
 
 
 async def _human_fill(page, selectors, value, *, timeout: int = 8000) -> bool:
