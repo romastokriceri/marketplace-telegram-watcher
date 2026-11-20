@@ -66,8 +66,11 @@ def _waiting_page(token: str) -> HTMLResponse:
     import json
 
     token_js = json.dumps(token)
+    _host = html.escape(str((_connect_jobs.get(token[:24]) or {}).get("host") or ""))
+    host_line = f'<p class="hint">Регіон: <b>{_host}</b></p>' if _host else ""
     body = f"""
 <h1>Підключення Vinted…</h1>
+{host_line}
 <p id="stage" class="stage pulse">Старт…</p>
 <p class="hint">Не закривайте вкладку. Вхід виконується на Mac оператора,
 зазвичай 30–90 секунд.</p>
@@ -396,6 +399,7 @@ async def vinted_connect_login(
         "chat_id": chat_id,
         "stage": "Старт…",
         "message": "",
+        "host": host,
         "updated_at": time.time(),
     }
     creds = {"email": email_v, "password": password_v}

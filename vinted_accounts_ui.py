@@ -66,7 +66,7 @@ def account_rows(
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"🔁 Повторити вхід на Mac ({short})",
+                        f"🔁 Повторити вхід на Mac ({acc.domain})",
                         callback_data=f"account:vinted:retry:{short}",
                     )
                 ]
