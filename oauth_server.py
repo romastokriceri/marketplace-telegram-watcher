@@ -265,6 +265,7 @@ async def _maybe_notify_declined(state: str | None, error: str) -> None:
 async def vinted_connect_page(
     token: str | None = Query(default=None),
     mode: str = Query(default="login"),
+    domain: str = Query(default=""),
 ) -> HTMLResponse:
     if not token:
         return _page("Помилка", "<h1>Немає токена</h1><p>Відкрийте посилання з Telegram.</p>", 400)
@@ -298,9 +299,16 @@ async def vinted_connect_page(
             f"<ul>{links}</ul>",
         )
 
-    options = "\n".join(
-        f'<option value="{html.escape(code)}">{html.escape(host)}</option>'
-        for code, host in DOMAIN_HOSTS.items()
+    _pre = (domain or "").strip().lower()
+    options = (
+        '<option value="" disabled' + ("" if _pre in DOMAIN_HOSTS else " selected")
+        + '>— оберіть регіон —</option>\n'
+        + "\n".join(
+            f'<option value="{html.escape(code)}"'
+            + (" selected" if code == _pre else "")
+            + f'>{html.escape(host)}</option>'
+            for code, host in DOMAIN_HOSTS.items()
+        )
     )
     title = "Підключити Vinted"
     hint = (
@@ -318,7 +326,7 @@ async def vinted_connect_page(
   <input type="hidden" name="token" value="{html.escape(token)}"/>
   <input type="hidden" name="mode" value="login"/>
   <label>Регіон Vinted</label>
-  <select name="domain">{options}</select>
+  <select name="domain" required>{options}</select>
   <label>Email</label>
   <input name="email" type="email" autocomplete="username" required/>
   <label>Пароль</label>

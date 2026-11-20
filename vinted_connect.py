@@ -80,7 +80,7 @@ def verify_token(token: str, secret: str) -> int | None:
 
 
 def build_connect_url(
-    chat_id: int, config: Config, *, mode: str = "login"
+    chat_id: int, config: Config, *, mode: str = "login", domain: str = ""
 ) -> str:
     problem = connect_config_problem(config)
     if problem:
@@ -90,5 +90,9 @@ def build_connect_url(
     mode_norm = (mode or "login").strip().lower()
     if mode_norm not in {"login", "register"}:
         mode_norm = "login"
-    q = urllib.parse.urlencode({"token": token, "mode": mode_norm})
+    params = {"token": token, "mode": mode_norm}
+    dom = (domain or "").strip().lower()
+    if dom in DOMAIN_HOSTS:
+        params["domain"] = dom
+    q = urllib.parse.urlencode(params)
     return f"{base}/vinted/connect?{q}"
