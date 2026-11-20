@@ -405,6 +405,15 @@ async def _run_vinted_prep(
     # simply opens the listing. Show the failure details without a listing CTA.
     fail += "\n\nПридбання не підготовлено. Перехід на сторінку оголошення не виконано."
     fail += _timing_summary(result)
+    await _notify_operators(
+        context.bot,
+        config,
+        f"🚨 Збій підготовки покупки #{intent.id}\n"
+        f"Код: <code>{html.escape(str(result.code or '?'))}</code>\n"
+        f"Причина: {html.escape(str(result_message)[:200])}\n"
+        f"Лот: {html.escape(intent.title or str(intent.item_id))}\n"
+        f"Чат клієнта: {intent.requester_chat_id}",
+    )
     rows: list[list[InlineKeyboardButton]] = []
     short_domain = vinted_actor._domain_from_item_url(intent.url)
     # Кнопка повтору входу працює лише в особистому чаті покупця (account_callback
@@ -781,6 +790,33 @@ async def _handle_local_pay(query, context, config: Config, intent) -> None:
     )
 
 
+_PAY_OK_CODES = frozenset({"order_confirmed", "already_paid", "would_click"})
+
+
+async def _notify_operators(bot, config: Config, text: str) -> None:
+    """Повідомлення адмінам про збій покупки. Без паролів, cookies і посилань."""
+    try:
+        import access
+
+        try:
+            from telegram_bot import ADMIN_ROLES
+        except Exception:  # noqa: BLE001
+            ADMIN_ROLES = ("owner", "owner_client")
+        admins = {
+            u.chat_id
+            for u in access.list_users(config.access_db_path)
+            if u.active and u.role in ADMIN_ROLES
+        }
+    except Exception:  # noqa: BLE001
+        logger.exception("could not list operators for purchase alert")
+        return
+    for admin_chat_id in sorted(admins):
+        try:
+            await bot.send_message(chat_id=admin_chat_id, text=text, parse_mode="HTML")
+        except Exception:  # noqa: BLE001
+            logger.exception("could not notify operator %s about purchase failure", admin_chat_id)
+
+
 async def _run_vinted_pay(
     bot, config: Config, intent, *, chat_id: int, message_id: int
 ) -> None:
@@ -808,6 +844,15 @@ async def _run_vinted_pay(
             intent.id, info.status, info.code, config.purchase_intents_db_path
         )
     logger.info("Vinted pay #%s: code=%s status=%s", intent.id, info.code, info.status)
+    if info.code not in _PAY_OK_CODES:
+        await _notify_operators(
+            bot,
+            config,
+            f"🚨 Збій оплати #{intent.id}\n"
+            f"Код: <code>{html.escape(info.code)}</code> · статус: {html.escape(info.status)}\n"
+            f"Лот: {html.escape(intent.title or str(intent.item_id))}\n"
+            f"Чат клієнта: {intent.requester_chat_id}",
+        )
     text = f"{html.escape(info.message)}\n\n#{intent.id} · {html.escape(intent.title or intent.item_id)}"
     markup = None
     if info.show_cancel:
