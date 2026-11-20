@@ -157,6 +157,10 @@ PAY_TABLE: dict[str, tuple[str, str, bool, bool]] = {
         f"Checkout уже не готовий (закрито або застарів). Оплату не виконано. {_NOT_CHARGED}",
         "awaiting_confirm", True, False,
     ),
+    "would_click": (
+        f"🧪 Пробний режим Mac (PAY_DRY=1): усі перевірки пройдено, Pay не натиснуто. {_NOT_CHARGED}",
+        "confirmed", True, True,
+    ),
     "pay_disabled": (
         f"Оплата вимкнена на Mac. {_NOT_CHARGED}", "confirmed", True, True,
     ),

@@ -24,3 +24,11 @@ def _isolate_real_env(monkeypatch, tmp_path):
     except ImportError:
         pass
     yield
+
+
+import pytest as _pytest_paycap
+
+
+@_pytest_paycap.fixture(autouse=True)
+def _pay_cap_off_by_default(monkeypatch):
+    monkeypatch.setenv("VINTED_PAY_MAX_CENTS", "0")

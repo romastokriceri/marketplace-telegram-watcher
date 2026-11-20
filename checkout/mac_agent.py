@@ -2274,9 +2274,7 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                 await _settle_page(page, domain)
 
             async def logged_in() -> bool:
-                if not _fresh_access_token(await ctx.cookies()):
-                    return False
-                return not await agent._looks_logged_out(page)
+                return await _marker_logged_in(page)
 
             def _done(already: bool) -> LoginResponse:
                 return LoginResponse(

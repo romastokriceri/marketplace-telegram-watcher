@@ -749,6 +749,17 @@ async def _handle_local_pay(query, context, config: Config, intent) -> None:
             "Суму checkout не підтверджено. Натисніть «Придбати» ще раз.", show_alert=True
         )
         return
+    try:
+        _pay_cap = int(os.getenv("VINTED_PAY_MAX_CENTS", "2000") or "2000")
+    except ValueError:
+        _pay_cap = 2000
+    if _pay_cap > 0 and int(intent.expected_total_cents) > _pay_cap:
+        await query.answer(
+            f"Сума {int(intent.expected_total_cents) / 100:.2f} {intent.expected_currency} "
+            f"більша за ліміт {_pay_cap / 100:.2f}. Оплатіть самі в Chrome на Mac.",
+            show_alert=True,
+        )
+        return
     if not purchase_intents.claim_pay(intent.id, config.purchase_intents_db_path):
         await query.answer("Оплату вже запускали.", show_alert=True)
         return
