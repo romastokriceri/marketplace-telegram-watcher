@@ -20,7 +20,7 @@ CHAT = 111
 ITEM = "https://www.vinted.fr/items/123-example"
 CONTRACT_PREPARE_CODES = [
     "checkout_ready", "login_required", "checkout_incomplete", "item_unavailable",
-    "buy_not_found", "datadome_challenge", "blocked", "profile_busy",
+    "buy_not_found", "datadome_challenge", "blocked", "profile_busy", "delivery_not_set",
     "pay_screen_not_found", "browser_error",
 ]
 SERVER_CODES = ["account_missing", "blocked_cooldown", "agent_unreachable", "agent_auth",
@@ -68,6 +68,7 @@ def test_recoverable_and_relogin_flags():
     assert codes.describe_prepare("datadome_challenge").human_retry
     for c in ("item_unavailable", "buy_not_found", "pay_screen_not_found", "browser_error"):
         assert not codes.describe_prepare(c).recoverable
+    assert codes.describe_prepare("delivery_not_set").recoverable
     assert codes.describe_prepare("blocked").recoverable  # повтор пізніше, не зараз
 
 
@@ -114,7 +115,7 @@ def test_status_changing_codes_update_account(db, agent, code, status):
     assert va.get_account("c111", "vinted.fr", db).status == status
 
 
-@pytest.mark.parametrize("code", ["item_unavailable", "buy_not_found", "checkout_incomplete",
+@pytest.mark.parametrize("code", ["item_unavailable", "buy_not_found", "checkout_incomplete", "delivery_not_set",
                                    "pay_screen_not_found", "browser_error", "profile_busy"])
 def test_other_codes_keep_logged_in(db, agent, code):
     agent.set("POST", "/v1/prepare", 200, {"ok": False, "code": code})

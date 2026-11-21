@@ -155,6 +155,63 @@ def test_prepare_response_summary_defaults_to_null_and_roundtrips():
     assert full.model_dump()["summary"]["total_cents"] == 1470
 
 
+def test_prepare_request_accepts_explicit_home_delivery():
+    request = PrepareRequest(
+        request_id="request-123", item_url=URL, account_id="test1", delivery="home"
+    )
+    assert request.delivery == "home"
+
+
+def test_home_delivery_clicks_option_container_and_requires_checked_state(monkeypatch):
+    class Hidden:
+        @property
+        def first(self):
+            return self
+
+        async def is_visible(self, timeout=0):
+            return False
+
+    class Card:
+        selected = False
+
+        @property
+        def first(self):
+            return self
+
+        def locator(self, _selector):
+            return Hidden()
+
+        async def is_visible(self, timeout=0):
+            return True
+
+        async def inner_text(self, timeout=0):
+            return "Ship to home 17,49 €"
+
+        async def evaluate(self, _script):
+            return "yes" if self.selected else "no"
+
+        async def click(self, timeout=0):
+            self.selected = True
+
+    class Page:
+        def __init__(self):
+            self.card = Card()
+
+        def locator(self, selector):
+            return self.card if selector == "[data-testid='pickup-option-home']" else Hidden()
+
+        async def wait_for_timeout(self, _milliseconds):
+            return None
+
+    async def summary(_page, **_kwargs):
+        return CheckoutSummary(shipping_cents=455, total_cents=840, currency="EUR")
+
+    monkeypatch.setattr(mac_agent, "_read_summary", summary)
+    monkeypatch.setattr(mac_agent, "_human_pause_ms", lambda: 0)
+    ok, note, seen = run(mac_agent._select_home_delivery(Page()))
+    assert ok and "radio" in note and seen.shipping_cents == 455
+
+
 # ---------------------------------------------------------------- cooldown-стан
 
 

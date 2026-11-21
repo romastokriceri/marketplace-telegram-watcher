@@ -195,6 +195,10 @@ class PrepareRequest(BaseModel):
     item_url: str = Field(min_length=20, max_length=1_500)
     account_id: str = Field(min_length=1, max_length=40)
     domain: str | None = Field(default=None, max_length=40)  # напр. "vinted.fr"
+    # Empty leaves Vinted's current choice intact. ``home`` requires a
+    # positively verified home-delivery selection; it never falls back to a
+    # nearby pickup point.
+    delivery: str | None = Field(default=None, max_length=16)
     # Ignored unless MAC_AGENT_ALLOW_STORAGE_STATE=1: sessions live in the Mac profiles.
     storage_state: dict | None = None
 
@@ -554,6 +558,24 @@ class MacVintedAgent:
                 return selector
             except Exception:
                 continue
+        return None
+
+    async def _wait_for_pay_screen(self, page, timeout_ms: int) -> str | None:
+        """Wait for checkout hydration without splitting the timeout per selector.
+
+        Vinted can render the order-summary button just after the route changes.
+        Giving every selector only a fraction of a 10 s budget produced a false
+        ``pay_screen_not_found`` even though the later debug dump saw the button.
+        """
+        deadline = time.monotonic() + max(1_000, timeout_ms) / 1_000
+        while time.monotonic() < deadline:
+            for selector in PAY_SCREEN_SELECTORS:
+                try:
+                    if await page.locator(selector).first.is_visible(timeout=350):
+                        return selector
+                except Exception:
+                    continue
+            await page.wait_for_timeout(300)
         return None
 
     COUNTRY_NAMES = {
@@ -1021,10 +1043,9 @@ class MacVintedAgent:
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
                 with trace.stage("pay_screen_wait"):
-                    pay_selector = await self._first_visible(
+                    pay_selector = await self._wait_for_pay_screen(
                         page,
-                        PAY_SCREEN_SELECTORS,
-                        _timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000),
+                        _timeout_ms("MAC_AGENT_PAY_SCREEN_TIMEOUT_MS", 30_000),
                     )
                 if not pay_selector:
                     await _dbg_buttons(page, 'no_pay_screen')
@@ -1063,6 +1084,30 @@ class MacVintedAgent:
                         ),
                         domain=domain,
                         screenshot_saved=await self._screenshot(page, request.request_id),
+                    )
+                delivery_wish = (request.delivery or os.getenv("MAC_AGENT_DELIVERY", "")).strip().lower()
+                if delivery_wish == "home":
+                    with trace.stage("delivery_home"):
+                        home_ok, home_note, observed = await _select_home_delivery(page)
+                    print(f"[delivery] home: {home_note}", flush=True)
+                    if not home_ok:
+                        keep_open = True
+                        return self._response(
+                            trace,
+                            ok=False,
+                            code="delivery_not_set",
+                            message=(
+                                "Не вдалося підтвердити доставку додому "
+                                f"({home_note}). Вікно Chrome лишилось відкритим. Pay не натиснуто."
+                            ),
+                            summary=observed,
+                            domain=domain,
+                            screenshot_saved=await self._screenshot(page, request.request_id),
+                        )
+                elif delivery_wish:
+                    print(
+                        f"[delivery] unsupported value {delivery_wish!r}; leaving Vinted selection unchanged",
+                        flush=True,
                     )
                 # The server supplies a non-secret purchase-intent ID. Keeping
                 # it lets a later Telegram "Cancel" close the exact parked
@@ -1531,6 +1576,128 @@ async def _read_summary(page, *, address_present: bool | None, card_present: boo
     except Exception:
         pass
     return summary
+
+
+_HOME_DELIVERY_TEXT_RE = re.compile(
+    r"ship to home|home delivery|livraison à domicile|nach hause|lieferung nach hause"
+    r"|env[ií]o a domicilio|spedizione a domicilio|wysy[łl]ka do domu",
+    re.I,
+)
+
+
+async def _radio_state(locator) -> str:
+    """Return yes/no/unknown for a delivery card without reading a neighbour."""
+    try:
+        return await locator.evaluate(
+            """el => {
+                const direct = el.matches('input[type=radio],[role=radio]') ? el :
+                  el.querySelector('input[type=radio],[role=radio]');
+                if (!direct) return 'unknown';
+                if (direct.tagName === 'INPUT') return direct.checked ? 'yes' : 'no';
+                const value = direct.getAttribute('aria-checked');
+                return value === 'true' ? 'yes' : value === 'false' ? 'no' : 'unknown';
+            }"""
+        )
+    except Exception:
+        return "unknown"
+
+
+async def _home_delivery_card(page):
+    """Return the actual home-option card, preferring Vinted's stable test id.
+
+    ``get_by_text`` returns a nested label on some Vinted builds; clicking that
+    label is a no-op.  The card or its radio is the semantic control.
+    """
+    for selector in (
+        "[data-testid='pickup-option-home']",
+        "[data-testid*='delivery-option-home']",
+        "[data-testid*='shipping-option-home']",
+    ):
+        try:
+            card = page.locator(selector).first
+            if await card.is_visible(timeout=800):
+                return card
+        except Exception:
+            continue
+    try:
+        labels = page.get_by_text(_HOME_DELIVERY_TEXT_RE)
+        for index in range(min(await labels.count(), 6)):
+            label = labels.nth(index)
+            if not await label.is_visible(timeout=400):
+                continue
+            # First ask its nearest real delivery-option container.  If the
+            # markup has no such test id, the label remains a conservative
+            # last fallback and verification below still fails closed.
+            card = label.locator(
+                "xpath=ancestor-or-self::*[@data-testid='pickup-option-home' "
+                "or contains(@data-testid, 'delivery-option-home') "
+                "or contains(@data-testid, 'shipping-option-home')][1]"
+            )
+            if await card.count() and await card.is_visible(timeout=400):
+                return card
+            return label
+    except Exception:
+        pass
+    return None
+
+
+async def _click_home_delivery_card(page, card) -> None:
+    """Try the real control first, then the card. Never force-click or touch Pay."""
+    controls = (
+        "input[type='radio']",
+        "[role='radio']",
+        "label",
+    )
+    for selector in controls:
+        try:
+            control = card.locator(selector).first
+            if await control.is_visible(timeout=400):
+                await control.click(timeout=3_000)
+                return
+        except Exception:
+            continue
+    await card.click(timeout=3_000)
+
+
+async def _select_home_delivery(page) -> tuple[bool, str, CheckoutSummary]:
+    """Set home delivery and prove the change before Pay can become available.
+
+    Positive proof is either the option's own checked radio or a checkout
+    shipping/total value matching the price printed by the home card.  The
+    latter handles Vinted versions that use visually styled, hidden radios.
+    """
+    before = await _read_summary(page, address_present=None, card_present=None)
+    card = await _home_delivery_card(page)
+    if card is None:
+        return False, "опцію Home delivery не знайдено", before
+    try:
+        text = await card.inner_text(timeout=1_500)
+    except Exception:
+        text = ""
+    expected = parse_money(text or "")
+    state = await _radio_state(card)
+    if state == "yes":
+        return True, "вже вибрано", before
+    try:
+        await page.wait_for_timeout(_human_pause_ms())
+        await _click_home_delivery_card(page, card)
+    except Exception as exc:
+        return False, f"не вдалося натиснути опцію ({type(exc).__name__})", before
+
+    # The UI can update asynchronously after an XHR; do not race the total.
+    deadline = time.monotonic() + _timeout_ms("MAC_AGENT_DELIVERY_WAIT_MS", 10_000) / 1_000
+    last = before
+    while time.monotonic() < deadline:
+        state = await _radio_state(card)
+        last = await _read_summary(page, address_present=None, card_present=None)
+        if state == "yes":
+            return True, "вибрано (radio підтверджено)", last
+        if expected and last.shipping_cents == expected[0]:
+            return True, "вибрано (вартість доставки підтверджено)", last
+        await page.wait_for_timeout(350)
+    if expected and last.shipping_cents is not None:
+        return False, f"клік не змінив вибір (очікували доставку {expected[0] / 100:.2f}, бачимо {last.shipping_cents / 100:.2f})", last
+    return False, "клік не змінив вибір", last
 
 
 def _step_pause_ms() -> int:

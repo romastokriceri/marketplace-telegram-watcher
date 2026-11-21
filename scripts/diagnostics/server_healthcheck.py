@@ -71,6 +71,9 @@ def check_env() -> dict:
         "VINTED_HTTP_PROXY",
         "VINTED_CONNECT_PROXY",
         "VINTED_CONNECT_USE_PROXY",
+        "CHECKOUT_MODE",
+        "MAC_CHECKOUT_URL",
+        "MAC_AGENT_SECRET",
         "EBAY_CLIENT_ID",
         "EBAY_CLIENT_SECRET",
         "EBAY_ENVIRONMENT",
@@ -215,6 +218,40 @@ def check_proxy(proxy_url: str) -> None:
         _info("Тунель є, але Mac/gost не форвардить або Datadome на домашньому IP теж.")
 
 
+def check_mac_agent(env: dict[str, str]) -> None:
+    """Checks the server side of the Mac checkout tunnel without opening Vinted.
+
+    ``/health`` is deliberately side-effect free: no browser, no session and
+    no request to Vinted.  This separates a missing agent/tunnel from a real
+    checkout or Datadome error before a user presses Buy.
+    """
+    print("\n=== Mac checkout agent ===")
+    mode = env.get("CHECKOUT_MODE", "").strip().lower()
+    if mode != "local_playwright":
+        _ok(f"CHECKOUT_MODE={mode or '(default)'} — Mac checkout mode вимкнений")
+        return
+    try:
+        import mac_client
+
+        result = mac_client.health()
+    except Exception as exc:  # defensive: a healthcheck must not abort here
+        _fail(f"Mac-agent healthcheck — {type(exc).__name__}")
+        return
+    if result.get("ok"):
+        _ok("Mac-agent /health відповідає через серверний tunnel")
+        return
+    code = str(result.get("code") or "agent_error")
+    _fail(f"Mac-agent: {code} — {result.get('message') or 'без деталей'}")
+    if code == "agent_unreachable":
+        _info("На Mac: ./scripts/install_launchd.sh status")
+        _info("На Mac: ./scripts/mac_home_proxy.sh status")
+        _info("Якщо агент не UP: ./scripts/install_launchd.sh start")
+    elif code == "agent_auth":
+        _info("MAC_AGENT_SECRET на сервері та в scripts/mac_proxy.env мають збігатися.")
+    elif code == "agent_unconfigured":
+        _info("На сервері потрібні MAC_CHECKOUT_URL=http://127.0.0.1:43128 і MAC_AGENT_SECRET.")
+
+
 async def check_ebay() -> None:
     print("\n=== eBay API (httpx) ===")
     client_id = (os.getenv("EBAY_CLIENT_ID") or "").strip()
@@ -324,6 +361,7 @@ async def _amain() -> int:
     check_oauth_local(port)
     check_oauth_public(env.get("OAUTH_CALLBACK_BASE_URL") or "")
     check_proxy(env.get("VINTED_HTTP_PROXY") or "")
+    check_mac_agent(env)
     await check_ebay()
     check_vinted_domains()
     await check_watches()

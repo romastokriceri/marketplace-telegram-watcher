@@ -201,6 +201,52 @@ def _timing_summary(result: vinted_actor.PrepareCheckoutResult) -> str:
     return f"\n\n⏱ Checkout: {total:.1f} с · найдовше: {slowest[0]} ({slowest[1] / 1_000:.1f} с)"
 
 
+def _observed_checkout_summary(result: vinted_actor.PrepareCheckoutResult) -> str:
+    """Safe partial checkout facts to show even if preparation stopped.
+
+    A delivery/card safety guard may intentionally stop before ``checkout_ready``.
+    The amount already rendered by Vinted is still useful to the buyer, but it
+    must be clearly labelled as observed rather than approved for payment.
+    """
+    summary = result.summary or {}
+    currency = str(summary.get("currency") or "")
+    lines: list[str] = []
+    total = summary.get("total_cents")
+    if isinstance(total, int) and total >= 0 and currency:
+        text = f"Побачена сума в checkout: <b>{html.escape(_money(total, currency))}</b>"
+        shipping = summary.get("shipping_cents")
+        if isinstance(shipping, int) and shipping >= 0:
+            text += f" (доставка {html.escape(_money(shipping, currency))})"
+        lines.append(text)
+    if summary.get("address_present") is False:
+        lines.append("⚠️ Адресу доставки не підтверджено")
+    if summary.get("card_present") is False:
+        lines.append("⚠️ Картку не підтверджено")
+    return ("\n\n" + "\n".join(lines)) if lines else ""
+
+
+def _operator_buyer_chat_label(
+    config: Config,
+    intent: purchase_intents.PurchaseIntent,
+    resolved_buyer_chat_id: int | None = None,
+) -> str:
+    """Safe, useful chat identifier for operator alerts.
+
+    Old intents created before the current callback flow can have no requester.
+    The checkout itself, however, has already resolved the buyer account.  Never
+    emit a confusing ``None`` in an alert when one of those identifiers exists.
+    """
+    for value in (
+        resolved_buyer_chat_id,
+        intent.requester_chat_id,
+        config.owner_client_chat_id,
+        config.owner_chat_id,
+    ):
+        if value is not None:
+            return str(value)
+    return "невідомий"
+
+
 def _prefs_status_block(
     config: Config, buyer_chat_id: int, intent: purchase_intents.PurchaseIntent
 ) -> str:
@@ -404,6 +450,7 @@ async def _run_vinted_prep(
     # A failed checkout must never look like a successful Buy action that
     # simply opens the listing. Show the failure details without a listing CTA.
     fail += "\n\nПридбання не підготовлено. Перехід на сторінку оголошення не виконано."
+    fail += _observed_checkout_summary(result)
     fail += _timing_summary(result)
     await _notify_operators(
         context.bot,
@@ -412,7 +459,7 @@ async def _run_vinted_prep(
         f"Код: <code>{html.escape(str(result.code or '?'))}</code>\n"
         f"Причина: {html.escape(str(result_message)[:200])}\n"
         f"Лот: {html.escape(intent.title or str(intent.item_id))}\n"
-        f"Чат клієнта: {intent.requester_chat_id}",
+        f"Чат покупця: {_operator_buyer_chat_label(config, intent, chat_id)}",
     )
     rows: list[list[InlineKeyboardButton]] = []
     short_domain = vinted_actor._domain_from_item_url(intent.url)
@@ -851,7 +898,7 @@ async def _run_vinted_pay(
             f"🚨 Збій оплати #{intent.id}\n"
             f"Код: <code>{html.escape(info.code)}</code> · статус: {html.escape(info.status)}\n"
             f"Лот: {html.escape(intent.title or str(intent.item_id))}\n"
-            f"Чат клієнта: {intent.requester_chat_id}",
+            f"Чат покупця: {_operator_buyer_chat_label(config, intent)}",
         )
     text = f"{html.escape(info.message)}\n\n#{intent.id} · {html.escape(intent.title or intent.item_id)}"
     markup = None

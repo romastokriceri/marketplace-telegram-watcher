@@ -171,6 +171,34 @@ def test_mac_down_is_recoverable(env):
     assert status == purchase_intents.STATUS_AWAITING_CONFIRM and "Mac недоступний" in kw["text"]
 
 
+def test_delivery_guard_keeps_intent_alive_and_shows_observed_total(env):
+    cfg, agent, _ctx, _bot, _iid = env
+    agent.set("POST", "/v1/prepare", 200, {
+        "ok": False, "code": "delivery_not_set",
+        "summary": {"total_cents": 2150, "shipping_cents": 350, "currency": "EUR"},
+    })
+    status, kw = run_prep(env)
+    assert status == purchase_intents.STATUS_AWAITING_CONFIRM
+    assert "Побачена сума в checkout: <b>21.50 EUR</b>" in kw["text"]
+    assert "Доставка" in kw["text"] or "достав" in kw["text"]
+
+
+def test_operator_buyer_chat_label_uses_resolved_buyer_for_old_intent(env):
+    cfg, _agent, _ctx, _bot, iid = env
+    intent = purchase_intents.get_intent(iid, cfg.purchase_intents_db_path)
+    assert intent.requester_chat_id == BUYER
+    assert purchase_handlers._operator_buyer_chat_label(cfg, intent, 777) == "777"
+
+    # A legacy intent without requester still has a meaningful owner fallback.
+    purchase_intents.create_offered(
+        platform="vinted", item_id="old", title="Old", price=1, currency="EUR",
+        url=ITEM, posted_chat_id=GROUP, db_path=cfg.purchase_intents_db_path,
+    )
+    old = purchase_intents.get_intent(iid + 1, cfg.purchase_intents_db_path)
+    assert old is not None and old.requester_chat_id is None
+    assert purchase_handlers._operator_buyer_chat_label(cfg, old) == str(BUYER)
+
+
 def test_account_not_connected(env):
     cfg, agent, ctx, bot, iid = env
     va.delete_account(BUYER, "vinted.fr", db_path=cfg.accounts_db_path)

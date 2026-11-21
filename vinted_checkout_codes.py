@@ -18,6 +18,7 @@ RECOVERABLE_CODES = frozenset(
         "blocked",
         "blocked_cooldown",
         "checkout_incomplete",
+        "delivery_not_set",
         "datadome_challenge",
     }
 )
@@ -33,6 +34,7 @@ PREPARE_MESSAGES: dict[str, str] = {
     "login_required": "Сесія Vinted на Mac застаріла. Повторіть вхід в акаунт.",
     "account_missing": "Акаунт Vinted для цього регіону не підключено.",
     "checkout_incomplete": "У Vinted-акаунті бракує адреси або картки.",
+    "delivery_not_set": "Не вдалося підтвердити обраний спосіб доставки. Щоб не відправити не туди, оплату зупинено.",
     "item_unavailable": "Лот уже недоступний (проданий або прихований).",
     "buy_not_found": "На сторінці лота не знайдено кнопку «Купити».",
     "datadome_challenge": "Vinted показав перевірку на робота. Її має пройти людина у Chrome на Mac.",
@@ -41,7 +43,7 @@ PREPARE_MESSAGES: dict[str, str] = {
     "profile_busy": "Mac зайнятий іншою операцією з цим акаунтом.",
     "pay_screen_not_found": "Не знайдено екран оплати у checkout.",
     "browser_error": "Помилка браузера на Mac.",
-    "agent_unreachable": "Mac недоступний. Перевірте, що він увімкнений і тунель працює.",
+    "agent_unreachable": "Mac-agent недоступний: або агент не запущений, або SSH-тунель до нього розірваний.",
     "agent_auth": "Mac відхилив секретний ключ сервера (MAC_AGENT_SECRET).",
     "agent_unconfigured": "Не налаштовано зв'язок із Mac (MAC_CHECKOUT_URL / MAC_AGENT_SECRET).",
     "agent_error": "Mac повернув некоректну відповідь.",
@@ -53,11 +55,12 @@ NEXT_STEPS: dict[str, str] = {
     "account_missing": "Мої акаунти → Підключити Vinted (Connect), потім знову «Придбати».",
     "checkout_incomplete": "Додайте адресу й картку на сайті Vinted у профілі Chrome на Mac, "
     "потім знову «Придбати».",
+    "delivery_not_set": "У відкритому Chrome вручну виберіть потрібну доставку або збережіть її в акаунті Vinted. Не підтверджуйте Pay, якщо Vinted показує інший пункт; після цього натисніть «Придбати» ще раз.",
     "datadome_challenge": "Після проходження перевірки натисніть «Перевірити після ручної перевірки».",
     "blocked": "Спробуйте пізніше. Повторні спроби лише погіршать ситуацію.",
     "blocked_cooldown": "Спробуйте пізніше.",
     "profile_busy": "Повторіть через хвилину.",
-    "agent_unreachable": "Коли Mac буде онлайн, натисніть «Придбати» ще раз.",
+    "agent_unreachable": "На Mac перевірте `scripts/install_launchd.sh status` і `scripts/mac_home_proxy.sh status`; коли обидва UP — натисніть «Придбати» ще раз.",
 }
 
 
