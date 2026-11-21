@@ -54,7 +54,7 @@ def env(tmp_path, monkeypatch):
         accounts_encryption_key=KEY, accounts_db_path=accounts,
         purchase_intents_db_path=intents, checkout_prefs_db_path=str(tmp_path / "prefs.db"),
         checkout_metrics_db_path=str(tmp_path / "metrics.db"), owner_chat_id=BUYER,
-        owner_client_chat_id=None)
+        owner_client_chat_id=None, access_db_path=str(tmp_path / "access.db"))
     agent = FakeAgent().start()
     monkeypatch.setenv("MAC_CHECKOUT_URL", agent.url)
     monkeypatch.setenv("MAC_AGENT_SECRET", SECRET)

@@ -43,7 +43,7 @@ PREPARE_MESSAGES: dict[str, str] = {
     "profile_busy": "Mac зайнятий іншою операцією з цим акаунтом.",
     "pay_screen_not_found": "Не знайдено екран оплати у checkout.",
     "browser_error": "Помилка браузера на Mac.",
-    "agent_unreachable": "Mac-agent недоступний: або агент не запущений, або SSH-тунель до нього розірваний.",
+    "agent_unreachable": "Mac недоступний: agent не запущений або SSH-тунель до нього розірваний.",
     "agent_auth": "Mac відхилив секретний ключ сервера (MAC_AGENT_SECRET).",
     "agent_unconfigured": "Не налаштовано зв'язок із Mac (MAC_CHECKOUT_URL / MAC_AGENT_SECRET).",
     "agent_error": "Mac повернув некоректну відповідь.",
