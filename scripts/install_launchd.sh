@@ -3,7 +3,7 @@
 # keeps the Mac awake on AC power (caffeinate -s). The SSH tunnel has its own LaunchAgent:
 #   ./scripts/mac_home_proxy.sh install-launchagent
 #
-# Usage:  scripts/install_launchd.sh [install|uninstall|start|stop|status] [--dry-run]
+# Usage:  scripts/install_launchd.sh [install|uninstall|start|stop|status] [--dry-run] [--allow-live-pay]
 #   install    write the plist, load it, wait for /health, show the Pay mode
 #   uninstall  unload and remove the plist
 #   stop       unload (the plist stays): use this before running the agent by hand with flags
@@ -11,8 +11,8 @@
 #   status     loaded or not, /health, Pay mode from the log
 #   --dry-run  print what would happen; nothing is written and launchctl is never called
 #
-# Pay is never enabled here: install refuses if the env file turns MAC_AGENT_ALLOW_PAY on
-# or MAC_AGENT_PAY_DRY off, and the plist sets neither.
+# Live Pay requires both an explicit env setting and --allow-live-pay on the
+# install/start command. The server still needs Telegram owner confirmation.
 
 set -euo pipefail
 
@@ -28,8 +28,10 @@ DOMAIN="gui/$(id -u)"
 
 ACTION="${1:-}"
 DRY=0
+ALLOW_LIVE_PAY=0
 for arg in "$@"; do
   [[ "$arg" == "--dry-run" ]] && DRY=1
+  [[ "$arg" == "--allow-live-pay" ]] && ALLOW_LIVE_PAY=1
 done
 
 usage() {
@@ -69,14 +71,12 @@ check_env() {
   local allow dry
   allow="$(env_value MAC_AGENT_ALLOW_PAY | tr '[:upper:]' '[:lower:]')"
   dry="$(env_value MAC_AGENT_PAY_DRY | tr '[:upper:]' '[:lower:]')"
-  if [[ "$allow" == "1" || "$allow" == "true" || "$allow" == "yes" ]]; then
-    echo "ВІДМОВА: $ENV_FILE вмикає MAC_AGENT_ALLOW_PAY. Автозапуск з увімкненою оплатою не встановлюється." >&2
-    echo "Приберіть цей рядок (прапори оплати задають лише вручну, на час тесту)." >&2
-    exit 1
-  fi
-  if [[ "$dry" == "0" || "$dry" == "false" || "$dry" == "no" ]]; then
-    echo "ВІДМОВА: $ENV_FILE вимикає MAC_AGENT_PAY_DRY. Автозапуск з реальним кліком Pay не встановлюється." >&2
-    echo "Приберіть цей рядок (прапори оплати задають лише вручну, на час тесту)." >&2
+  local live=0
+  [[ "$allow" == "1" || "$allow" == "true" || "$allow" == "yes" ]] && live=1
+  [[ "$dry" == "0" || "$dry" == "false" || "$dry" == "no" ]] && live=1
+  if [[ "$live" == "1" && "$ALLOW_LIVE_PAY" != "1" ]]; then
+    echo "ВІДМОВА: $ENV_FILE вмикає live Pay. Для свідомого запуску додайте --allow-live-pay." >&2
+    echo "Telegram-підтвердження та перевірка суми все одно обов'язкові." >&2
     exit 1
   fi
 }
@@ -177,6 +177,7 @@ do_stop() {
 }
 
 do_start() {
+  check_env
   [[ "$DRY" == "1" || -f "$PLIST" ]] || { echo "Немає $PLIST: спершу install." >&2; exit 1; }
   if [[ "$DRY" != "1" ]] && loaded; then
     echo "Сервіс уже завантажений: перезапуск."

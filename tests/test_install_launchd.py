@@ -136,11 +136,21 @@ def test_paths_with_spaces_and_ampersands_are_escaped_correctly(tmp_path):
      "MAC_AGENT_ALLOW_PAY=YES", "  MAC_AGENT_ALLOW_PAY=1  # тест", "MAC_AGENT_PAY_DRY=0", "export MAC_AGENT_PAY_DRY='false'",
      "MAC_AGENT_PAY_DRY=No"],
 )
-def test_install_refuses_when_the_env_file_turns_payment_on(tmp_path, line):
+def test_install_refuses_live_payment_without_explicit_command_flag(tmp_path, line):
     repo, home, log, env = build(tmp_path, env_lines=("MAC_AGENT_SECRET=" + SECRET, line))
     for args in (("install",), ("install", "--dry-run")):
         r = run(repo, env, *args)
         assert r.returncode != 0 and "ВІДМОВА" in r.stderr
+    assert calls(log) == [] and not (home / "Library").exists()
+
+
+def test_install_allows_live_payment_only_with_explicit_command_flag(tmp_path):
+    repo, home, log, env = build(
+        tmp_path,
+        env_lines=("MAC_AGENT_SECRET=" + SECRET, "MAC_AGENT_ALLOW_PAY=1", "MAC_AGENT_PAY_DRY=0"),
+    )
+    r = run(repo, env, "install", "--allow-live-pay", "--dry-run")
+    assert r.returncode == 0, r.stderr
     assert calls(log) == [] and not (home / "Library").exists()
 
 

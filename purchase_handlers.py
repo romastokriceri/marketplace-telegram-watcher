@@ -53,6 +53,7 @@ def _pay_keyboard(
     persistent_browser: bool,
     local_browser: bool = False,
     can_pay: bool = False,
+    payment_label: str = "✅ Підтвердити оплату",
 ) -> InlineKeyboardMarkup:
     # A Vinted checkout can stay in an item-page modal inside the persistent
     # browser. Its URL is then still the listing URL, so exposing any URL
@@ -75,7 +76,7 @@ def _pay_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    "✅ Підтвердити оплату",
+                    payment_label,
                     callback_data=f"buy:pay:{intent_id}",
                 )
             ]
@@ -100,17 +101,45 @@ def _money(cents: int, currency: str) -> str:
     return f"{cents / 100:.2f} {currency}".strip()
 
 
+def _pay_cap_cents() -> int:
+    """0 means no server-side cap; Telegram owner confirmation is still required."""
+    try:
+        return max(0, int(os.getenv("VINTED_PAY_MAX_CENTS", "2000") or "2000"))
+    except ValueError:
+        return 2000
+
+
+def _pay_block_reason(
+    result: vinted_actor.PrepareCheckoutResult, total_cents: int | None, currency: str
+) -> str:
+    if total_cents is None or not currency:
+        return "Mac не повернув суму: фінальну оплату не показуємо."
+    if not _pay_enabled():
+        return "Фінальна оплата вимкнена на сервері (VINTED_PAY_ON_CONFIRM=0)."
+    if not result.pay_armed:
+        return "Mac-agent у безпечному режимі: потрібні ALLOW_PAY=1 і PAY_DRY=0."
+    cap = _pay_cap_cents()
+    if cap and total_cents > cap:
+        return (
+            f"Сума {_money(total_cents, currency)} більша за серверний ліміт "
+            f"{_money(cap, currency)}."
+        )
+    return ""
+
+
 def _local_ready_text(
     intent: purchase_intents.PurchaseIntent,
     result: vinted_actor.PrepareCheckoutResult,
     *,
     can_pay: bool,
+    pay_block_reason: str = "",
 ) -> str:
     summary = result.summary or {}
     currency = summary.get("currency") or intent.currency
     lines = [
         f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}",
         f"{intent.price:g} {html.escape(intent.currency)}",
+        f"Регіон: Vinted {html.escape((result.domain or '').upper() or '—')}",
         "",
     ]
     if "total_cents" in summary:
@@ -121,19 +150,19 @@ def _local_ready_text(
     if summary.get("card_present") is True:
         last4 = summary.get("card_last4")
         lines.append(f"Картка: …{last4}" if last4 else "Картка: є")
+    if summary.get("address_present") is True:
+        lines.append("Доставка: адреса підтверджена у checkout Vinted")
     if summary.get("address_present") is False:
         lines.append("⚠️ Адреси доставки в акаунті немає")
     lines.append("")
     lines.append(html.escape(result.message))
     lines.append(html.escape(_timing_summary(result)).strip())
-    if can_pay and _pay_enabled():
+    if can_pay:
         lines.append(
-            "\nПеревірте суму й натисніть «Підтвердити оплату». Оплата виконається один раз."
+            "\nПеревірте суму, доставку й картку. «Оплатити» один раз натисне Pay у цій самій сесії Mac."
         )
-    elif can_pay:
-        lines.append(
-            "\nАвтооплату вимкнено (VINTED_PAY_ON_CONFIRM=0): оплатіть самі в Chrome на Mac."
-        )
+    elif pay_block_reason:
+        lines.append(f"\n⚠️ {pay_block_reason}")
     else:
         lines.append(
             "\nMac не повернув суму: перевірте checkout у Chrome на Mac й оплатіть там."
@@ -368,8 +397,11 @@ async def _run_vinted_prep(
                 intent.id, result.checkout_id, total, currency or "",
                 config.purchase_intents_db_path,
             )
-            can_pay = total is not None and bool(currency)
-            text = _local_ready_text(intent, result, can_pay=can_pay)
+            pay_block_reason = _pay_block_reason(result, total, currency or "")
+            can_pay = total is not None and bool(currency) and not pay_block_reason
+            text = _local_ready_text(
+                intent, result, can_pay=can_pay, pay_block_reason=pay_block_reason
+            )
         else:
             text = (
                 f"✅ Checkout готовий · {html.escape(intent.title or intent.item_id)}\n"
@@ -386,6 +418,9 @@ async def _run_vinted_prep(
             persistent_browser=result.persistent_browser,
             local_browser=result.local_browser,
             can_pay=can_pay,
+            payment_label=(
+                f"💳 Оплатити {_money(int(total), str(currency))}" if can_pay else "✅ Підтвердити оплату"
+            ),
         )
         if status_message_id:
             try:
@@ -805,10 +840,7 @@ async def _handle_local_pay(query, context, config: Config, intent) -> None:
             "Суму checkout не підтверджено. Натисніть «Придбати» ще раз.", show_alert=True
         )
         return
-    try:
-        _pay_cap = int(os.getenv("VINTED_PAY_MAX_CENTS", "2000") or "2000")
-    except ValueError:
-        _pay_cap = 2000
+    _pay_cap = _pay_cap_cents()
     if _pay_cap > 0 and int(intent.expected_total_cents) > _pay_cap:
         await query.answer(
             f"Сума {int(intent.expected_total_cents) / 100:.2f} {intent.expected_currency} "

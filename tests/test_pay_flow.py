@@ -28,7 +28,8 @@ ITEM = "https://www.vinted.fr/items/123-example"
 CO = "co-9"
 READY = {"ok": True, "code": "checkout_ready", "checkout_id": CO, "message": "Ready.",
          "summary": {"total_cents": 2150, "currency": "EUR", "shipping_cents": 350,
-                     "address_present": True, "card_present": True, "card_last4": "4417"}}
+                     "address_present": True, "card_present": True, "card_last4": "4417"},
+         "pay_armed": True}
 PAY_CODES = ["order_confirmed", "pay_clicked_unverified", "amount_mismatch", "not_ready",
              "already_paid", "three_ds_required", "pay_error", "pay_disabled"]
 
@@ -129,6 +130,7 @@ def test_ready_saves_checkout_and_shows_total_and_pay_button(env):
         pi.STATUS_CONFIRMED, CO, 2150, "EUR")
     text = last_text(env)
     assert "21.50 EUR" in text and "доставка 3.50 EUR" in text and "…4417" in text
+    assert "Регіон: Vinted FR" in text and "адреса підтверджена" in text
     assert last_buttons(env) == [f"buy:pay:{env.iid}", f"buy:no:{env.iid}"]
 
 
@@ -142,7 +144,14 @@ def test_ready_without_total_has_no_pay_button(env):
 def test_ready_with_flag_off_says_pay_manually(env, monkeypatch):
     monkeypatch.setenv("VINTED_PAY_ON_CONFIRM", "0")
     run(_prep(env))
-    assert "Автооплату вимкнено" in last_text(env)
+    assert "VINTED_PAY_ON_CONFIRM=0" in last_text(env)
+
+
+def test_unarmed_mac_hides_pay_button_and_explains_why(env):
+    env.agent.set("POST", "/v1/prepare", 200, {**READY, "pay_armed": False})
+    run(_prep(env))
+    assert last_buttons(env) == [f"buy:no:{env.iid}"]
+    assert "безпечному режимі" in last_text(env)
 
 
 def test_agent_checkout_id_need_not_equal_intent_id(env):

@@ -185,6 +185,7 @@ class PrepareCheckoutResult:
     elapsed_ms: int = 0
     timings: tuple[dict[str, object], ...] = ()
     summary: dict | None = None
+    pay_armed: bool = False
 
 
 @dataclass(frozen=True)
@@ -645,6 +646,7 @@ async def _prepare_checkout_on_mac(
     timings += ({"name": "server_to_mac_roundtrip", "duration_ms": roundtrip_ms, "outcome": "ok"},)
     elapsed_ms = max(elapsed_ms, roundtrip_ms)
     summary = checkout_codes.clean_summary(payload.get("summary"))
+    pay_armed = payload.get("pay_armed") is True
     logger.info("Mac agent prepare: ok=%s code=%s trace=%s elapsed_ms=%s", ok, code, trace_id, elapsed_ms)
 
     if not ok:
@@ -672,6 +674,7 @@ async def _prepare_checkout_on_mac(
         elapsed_ms=elapsed_ms,
         timings=timings,
         summary=summary,
+        pay_armed=pay_armed,
     )
 
 

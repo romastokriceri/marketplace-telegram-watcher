@@ -240,6 +240,88 @@ Telegram. Це не фонове відкриття браузера від зв
 розв’язується ботом: Chrome лишається відкритим, людина проходить перевірку
 в ньому, а потім вручну тисне Telegram-кнопку повторної перевірки.
 
+#### Перший запуск Mac checkout-agent
+
+У `scripts/mac_proxy.env` на Mac мають бути однакові із серверним `.env`
+`MAC_AGENT_SECRET` та порти нижче. Це окремо від `VINTED_HTTP_PROXY`: тунель
+проксі може працювати, коли агент checkout ще не запущений.
+
+```bash
+# scripts/mac_proxy.env (на Mac; не комітити)
+REMOTE=Administrator@139.28.36.57
+MAC_AGENT_SECRET=вставити_той_самий_секрет_що_на_сервері
+MAC_AGENT_PORT=43128
+AGENT_LOCAL_PORT=43128
+AGENT_REMOTE_PORT=43128
+CAFFEINATE=1
+```
+
+З кореня репозиторію на **розблокованому Mac у вашій user-сесії**:
+
+```bash
+chmod +x scripts/mac_home_proxy.sh scripts/mac_vinted_agent.sh scripts/install_launchd.sh
+./scripts/mac_home_proxy.sh install-launchagent
+./scripts/install_launchd.sh install
+./scripts/mac_home_proxy.sh status
+./scripts/install_launchd.sh status
+```
+
+`sudo` і Full Disk Access для цього не потрібні: це два user LaunchAgent-и.
+Обидва статуси мають показати tunnel/`/health` як UP. Після перезапуску Mac
+вони стартують після входу в цей macOS-акаунт. Агент з автозапуску безпечний:
+він відкриває Chrome лише після кнопки «Придбати», а фінальний Pay/3DS не
+вмикається цими командами.
+
+З Windows-сервера перевірити обидві сторони без відкриття Vinted чи браузера:
+
+```powershell
+.\venv\Scripts\python.exe scripts\diagnostics\server_healthcheck.py
+```
+
+#### Final Pay після Telegram-підтвердження
+
+Після `Придбати` бот створює checkout у тому самому профілі Chrome на Mac і
+показує: регіон Vinted, суму разом, вартість доставки, наявність адреси та
+останні чотири цифри картки. `💳 Оплатити …` з'являється **лише** коли:
+
+1. Mac прочитав суму й припаркував саме цей checkout;
+2. сервер має `VINTED_PAY_ON_CONFIRM=1`;
+3. Mac-agent запущений з `MAC_AGENT_ALLOW_PAY=1` і `MAC_AGENT_PAY_DRY=0`;
+4. сума не перевищує `VINTED_PAY_MAX_CENTS` (або ліміт дорівнює `0`).
+
+Кнопка `💳 Оплатити …` надсилає один запит до вже відкритої сесії, ще раз
+звіряє суму на сторінці та натискає Pay один раз. Поки кнопку не натиснули,
+`❌ Скасувати checkout` закриває припарковане вікно й нічого не списує. Після
+відправлення Pay скасування через бот навмисно блокується: результат може
+бути невідомим, тому перевіряйте Vinted, а не повторюйте оплату.
+
+На **сервері** в `.env`:
+
+```env
+VINTED_PAY_ON_CONFIRM=1
+VINTED_PAY_MAX_CENTS=0
+```
+
+На **Mac** у `scripts/mac_proxy.env`:
+
+```env
+MAC_AGENT_ALLOW_PAY=1
+MAC_AGENT_PAY_DRY=0
+```
+
+Потім встановити/перезапустити агент тільки явною командою:
+
+```bash
+./scripts/install_launchd.sh install --allow-live-pay
+# якщо LaunchAgent вже є:
+./scripts/install_launchd.sh start --allow-live-pay
+./scripts/install_launchd.sh status
+```
+
+Не існує технічно чесних «100%»: Vinted може продати лот іншому, змінити суму,
+показати challenge або банк може вимагати 3DS. У цих випадках агент не робить
+другого кліку; Chrome лишається відкритим для 3DS, а бот повідомляє результат.
+
 Кожна спроба checkout вимірює `browser_context`, `item_navigation`,
 `consent_gate`, `buy_click`, `checkout_continue`, `pay_screen_wait` та
 server-to-Mac roundtrip. Агрегати без URL, cookies, карток, адрес і вмісту
@@ -315,9 +397,29 @@ server-to-Mac roundtrip. Агрегати без URL, cookies, карток, а�
 
 ## eBay Auction Sniping
 
-Функціонал вимкнений: `ebay_sniper.py` не запускається, команди та кнопки
-ставки/автопокупки не реєструються. Історичні модулі та БД залишені лише для
-сумісності старих даних.
+Підтриманий провайдер — **BidSlammer через його документований API**. Це не
+eBay Offer API і не browser/reverse-engineering: сам BidSlammer виконує
+останню ставку зі своєї інфраструктури.
+
+1. Зареєструйся та прив'яжи eBay **безпосередньо** в BidSlammer.
+2. Для API потрібен їхній Power Pack; скопіюй ключ із `Preferences → API`.
+3. У серверному `.env` встанови:
+
+```env
+EBAY_SNIPER_PROVIDER=bidslammer_api
+BIDSLAMMER_API_KEY=<secret>
+EBAY_SNIPER_MAX_BID_LIMIT=100
+SNIPE_DEFAULT_FIRE_OFFSET_MS=7000
+```
+
+Після рестарту під eBay AUCTION з'явиться `🎯 Снайпити`. Бот попросить max
+bid і окремо попросить підтвердити його. Лише після `✅ Так` викликається
+`addBid`; `/snipes` показує активні записи, а `Скасувати` викликає
+`deleteBid`. Зміна ліміту — це delete + add, тому бот чітко повідомляє, якщо
+стару ставку видалено, але нову сервіс не прийняв.
+
+Не внось пароль eBay, пароль BidSlammer або API key у Telegram. Ключ зберігай
+лише в локальному `.env` сервера.
 
 ## Vinted: парсер і self-healing
 

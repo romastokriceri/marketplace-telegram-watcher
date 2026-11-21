@@ -236,6 +236,9 @@ class PrepareResponse(BaseModel):
     elapsed_ms: int = 0
     timings: list[dict[str, object]] = Field(default_factory=list)
     summary: CheckoutSummary | None = None
+    # Only a capability bit: no card, checkout or session data leaves the Mac.
+    # The server still requires a separate owner confirmation before /v1/pay.
+    pay_armed: bool = False
 
 
 class ProfileDeleteRequest(BaseModel):
@@ -741,6 +744,7 @@ class MacVintedAgent:
         **kwargs,
     ) -> PrepareResponse:
         trace.persist(_timings_path(), result_code=code)
+        kwargs.setdefault("pay_armed", _pay_allowed() and not _pay_dry())
         return PrepareResponse(
             ok=ok,
             code=code,
@@ -1275,10 +1279,10 @@ class MacVintedAgent:
                         return reply("not_ready", f"У checkout немає {what}. Pay не натиснуто.")
                 except Exception:
                     pass
-            button = page.locator(_PAY_BUTTON_SEL).first
+            button = await _find_pay_button(page)
+            if button is None:
+                return reply("not_ready", "Кнопки Pay на сторінці немає. Pay не натиснуто.")
             try:
-                if not await button.is_visible(timeout=1_500):
-                    return reply("not_ready", "Кнопки Pay на сторінці немає. Pay не натиснуто.")
                 if not await button.is_enabled(timeout=1_500):
                     return reply("not_ready", "Кнопка Pay неактивна. Pay не натиснуто.")
             except Exception:
@@ -1397,6 +1401,26 @@ app = FastAPI(title="Marketplace Vinted Mac Agent", docs_url=None, redoc_url=Non
 # --- Pay (A5) --------------------------------------------------------------------------------
 
 _PAY_BUTTON_SEL = "[data-testid='single-checkout-order-summary-purchase-button']"
+# Vinted variants expose the final actionable button under different test ids.
+# Fallbacks are buttons only, never checkout containers; each still has the
+# enabled and amount checks below before it can be clicked.
+_PAY_BUTTON_SELECTORS = (
+    _PAY_BUTTON_SEL,
+    "button[data-testid='checkout-submit']",
+    "button[data-testid='pay-button']",
+    "button[data-testid='checkout-pay-button']",
+)
+
+
+async def _find_pay_button(page):
+    for selector in _PAY_BUTTON_SELECTORS:
+        try:
+            button = page.locator(selector).first
+            if await button.is_visible(timeout=1_500):
+                return button
+        except Exception:
+            continue
+    return None
 
 
 def _pay_allowed() -> bool:

@@ -185,6 +185,17 @@ def test_real_click_happens_once_on_the_exact_button_and_ends_unverified(monkeyp
     assert again.code == "already_paid" and page.clicks == [PAY_BTN]
 
 
+def test_real_click_uses_supported_pay_button_fallback(monkeypatch):
+    real_click(monkeypatch)
+    fallback = "button[data-testid='checkout-pay-button']"
+    page = PayPage()
+    page.els[PAY_BTN] = FakeEl(visible=False)
+    page.els[fallback] = FakeEl()
+    park(page)
+    result = pay()
+    assert result.code == "pay_clicked_unverified" and page.clicks == [fallback]
+
+
 def test_two_simultaneous_calls_click_only_once(monkeypatch):
     real_click(monkeypatch)
     page = PayPage()
