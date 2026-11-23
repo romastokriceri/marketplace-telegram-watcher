@@ -184,20 +184,36 @@ async def probe_ebay_api() -> ProbeResult:
 
 async def probe_vinted_http(domains: list[str] | None = None) -> list[ProbeResult]:
     """HTTP-проба homepage для кожного домену (de/fr/uk/…)."""
-    proxy = (os.getenv("VINTED_HTTP_PROXY") or "").strip() or None
+    proxy: str | None = None
+    proxy_unavailable_detail = ""
     try:
         import vinted_proxy_pool as vpp
 
-        st = vpp.get_pool().status()
-        if not proxy and st.get("preferred_alive") and st.get("preferred"):
-            # preferred уже redacted у status — беремо з env
-            proxy = (os.getenv("VINTED_HTTP_PROXY") or "").strip() or None
-        if not proxy:
-            cur = vpp.get_pool().current()
-            if cur:
-                proxy = cur
-    except Exception:
-        pass
+        pool = vpp.get_pool()
+        st = pool.status()
+        # VINTED_HTTP_PROXY is usually a Mac *backup*. Do not blindly use a
+        # dead 127.0.0.1 tunnel when a separate residential pool exists.
+        if st.get("mac_role") == "preferred" and st.get("preferred_alive"):
+            candidate = vpp.preferred_proxy_url()
+            if candidate and vpp.probe_proxy(candidate, timeout=3.0):
+                proxy = candidate
+        if proxy is None:
+            # Health checks must not revive/cycle a cooled IP. Select only a
+            # presently usable pool proxy, otherwise report that honestly.
+            proxy = pool._find_live_pool_proxy(unverified_fallback=False)
+        if proxy is None and st.get("preferred_alive"):
+            candidate = vpp.preferred_proxy_url()
+            if candidate and vpp.probe_proxy(candidate, timeout=3.0):
+                proxy = candidate
+        if proxy is None:
+            proxy_unavailable_detail = (
+                "немає живого Vinted proxy "
+                f"(pool ready={st.get('ready')}/{st.get('total')}; "
+                f"Mac {st.get('mac_role') or 'backup'}="
+                f"{'up' if st.get('preferred_alive') else 'down'})"
+            )
+    except Exception as exc:
+        proxy_unavailable_detail = f"proxy-pool unavailable: {type(exc).__name__}"
 
     hosts = {
         "de": "www.vinted.de",
@@ -214,6 +230,17 @@ async def probe_vinted_http(domains: list[str] | None = None) -> list[ProbeResul
     def _one(code: str) -> ProbeResult:
         host = hosts.get(code, f"www.vinted.{code}")
         url = f"https://{host}/"
+
+        if proxy is None:
+            # A direct DC probe is not representative of the parser and may
+            # trigger Datadome. Never send this diagnostic through a dead Mac
+            # backup tunnel either.
+            return ProbeResult(
+                f"Vinted.{code}",
+                False,
+                proxy_unavailable_detail or "немає proxy для безпечної проби",
+                "Спершу /vinted_proxies test; якщо ready=0 — онови residential IP",
+            )
 
         def _do() -> tuple[bool, str]:
             handlers = []
