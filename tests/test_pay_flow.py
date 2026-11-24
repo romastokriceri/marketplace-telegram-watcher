@@ -77,6 +77,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("MAC_AGENT_SECRET", SECRET)
     monkeypatch.setenv("CHECKOUT_MODE", "local_playwright")
     monkeypatch.setenv("VINTED_PAY_ON_CONFIRM", "1")
+    # Never let a developer's real buyer binding leak into this isolated
+    # fake-agent scenario: it would make the retry inspect a different
+    # account and return no_account before it reaches /v1/session/check.
+    monkeypatch.delenv("VINTED_BUYER_CHAT_ID", raising=False)
     monkeypatch.setattr(vinted_actor, "PROFILE_BUSY_RETRY_DELAY_S", 0.0)
     bot = FakeBot()
     ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"config": cfg}), bot=bot)

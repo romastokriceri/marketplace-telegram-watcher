@@ -184,7 +184,7 @@ def test_gate_not_logged_in_requires_login(db, agent, status):
     va.set_status("c111", "vinted.fr", status, db_path=db)
     res = prep(db)
     assert res.code == "account_login_required" and agent.count("/v1/prepare") == 0
-    assert "Chrome" not in res.message
+    assert "не запускались" in res.message
 
 
 def test_gate_blocked_cooldown_makes_no_call(db, agent):
