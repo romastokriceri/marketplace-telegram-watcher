@@ -1054,7 +1054,20 @@ class MacVintedAgent:
                 await _step_pause(page)
                 with trace.stage("checkout_challenge_check"):
                     html = await page.content()
+                # DataDome's iframe/script can remain in checkout HTML after a
+                # successful challenge.  A visible Vinted Pay control on the
+                # real /checkout page is stronger evidence than that broad
+                # HTML marker.  We still stop for a challenge when no usable
+                # checkout is visible, and Pay performs its own checks later.
+                pay_selector = None
                 if html_looks_like_hard_challenge(html):
+                    pay_selector = await self._wait_for_pay_screen(page, 2_000)
+                    if pay_selector:
+                        print(
+                            "[challenge] hard marker present but visible checkout Pay; continuing safely",
+                            flush=True,
+                        )
+                if html_looks_like_hard_challenge(html) and not pay_selector:
                     keep_open = True
                     return self._response(
                         trace,
@@ -1065,9 +1078,8 @@ class MacVintedAgent:
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
                 with trace.stage("pay_screen_wait"):
-                    pay_selector = await self._wait_for_pay_screen(
-                        page,
-                        _timeout_ms("MAC_AGENT_PAY_SCREEN_TIMEOUT_MS", 30_000),
+                    pay_selector = pay_selector or await self._wait_for_pay_screen(
+                        page, _timeout_ms("MAC_AGENT_PAY_SCREEN_TIMEOUT_MS", 30_000)
                     )
                 if not pay_selector:
                     await _dbg_buttons(page, 'no_pay_screen')
