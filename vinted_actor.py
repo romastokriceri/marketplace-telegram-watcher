@@ -548,7 +548,9 @@ def _mac_gate(account_id: str, host: str, db_path: str) -> str | None:
     if acc.blocked_until and acc.blocked_until > time.time():
         return "blocked_cooldown"
     if acc.status != vinted_accounts_db.LOGGED_IN:
-        return "login_required"
+        # This is a server-side gate.  No request reached the Mac, therefore
+        # no Chrome window was opened and the reply must not claim otherwise.
+        return "account_login_required"
     return None
 
 

@@ -502,7 +502,7 @@ async def _run_vinted_prep(
     # перевіряє доступ за chat_id чату, де натиснули); у групі лишається текст.
     if (
         info is not None
-        and result.code == "login_required"
+        and result.code in {"login_required", "account_login_required"}
         and short_domain
         and status_chat_id == chat_id
     ):

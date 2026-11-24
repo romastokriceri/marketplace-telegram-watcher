@@ -12,6 +12,7 @@ from dataclasses import dataclass
 RECOVERABLE_CODES = frozenset(
     {
         "login_required",
+        "account_login_required",
         "account_missing",
         "profile_busy",
         "agent_unreachable",
@@ -23,7 +24,7 @@ RECOVERABLE_CODES = frozenset(
     }
 )
 # Потрібен новий вхід в акаунт (показати кнопку «Повторити вхід на Mac»).
-RELOGIN_CODES = frozenset({"login_required", "account_missing"})
+RELOGIN_CODES = frozenset({"login_required", "account_login_required", "account_missing"})
 # Людина має пройти перевірку на Mac (існуюча кнопка «Перевірити після ручної перевірки»).
 HUMAN_RETRY_CODES = frozenset({"datadome_challenge"})
 # Коди, що змінюють статус акаунта у vinted_accounts (профіль-залежні відповіді).
@@ -32,6 +33,7 @@ STATUS_CHANGING_CODES = frozenset({"login_required", "blocked", "datadome_challe
 PREPARE_MESSAGES: dict[str, str] = {
     "checkout_ready": "Checkout відкрито на Mac.",
     "login_required": "Сесія Vinted на Mac застаріла. Chrome лишено відкритим у профілі акаунта для ручного входу.",
+    "account_login_required": "Сервер уже знає, що Vinted-сесія потребує входу; Mac і Chrome цього разу не запускались.",
     "account_missing": "Акаунт Vinted для цього регіону не підключено.",
     "checkout_incomplete": "У Vinted-акаунті бракує адреси або картки.",
     "delivery_not_set": "Не вдалося підтвердити обраний спосіб доставки. Щоб не відправити не туди, оплату зупинено.",
@@ -52,6 +54,7 @@ PREPARE_MESSAGES: dict[str, str] = {
 
 NEXT_STEPS: dict[str, str] = {
     "login_required": "Якщо маєте доступ до Mac: увійдіть у вже відкрите вікно Chrome, далі «Мої акаунти» → «Перевірити». Якщо це неможливо — «🔁 Повторити вхід на Mac» / Connect, потім знову «Придбати».",
+    "account_login_required": "Відкрийте «Мої акаунти» → «🔎 Перевірити Vinted-сесії»: це відкриє профіль Chrome на Mac без Buy/Pay. Якщо сесія втрачена, увійдіть у це вікно, потім натисніть перевірку ще раз. Лише якщо немає доступу до входу — Connect.",
     "account_missing": "Мої акаунти → Підключити Vinted (Connect), потім знову «Придбати».",
     "checkout_incomplete": "Додайте адресу й картку на сайті Vinted у профілі Chrome на Mac, "
     "потім знову «Придбати».",

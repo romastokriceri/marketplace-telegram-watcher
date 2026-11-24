@@ -23,7 +23,7 @@ CONTRACT_PREPARE_CODES = [
     "buy_not_found", "datadome_challenge", "blocked", "profile_busy", "delivery_not_set",
     "pay_screen_not_found", "browser_error",
 ]
-SERVER_CODES = ["account_missing", "blocked_cooldown", "agent_unreachable", "agent_auth",
+SERVER_CODES = ["account_missing", "account_login_required", "blocked_cooldown", "agent_unreachable", "agent_auth",
                 "agent_unconfigured", "agent_error", "bad_request"]
 
 
@@ -64,6 +64,8 @@ def test_every_code_has_a_message(code):
 def test_recoverable_and_relogin_flags():
     assert codes.describe_prepare("login_required").relogin
     assert codes.describe_prepare("login_required").recoverable
+    assert codes.describe_prepare("account_login_required").relogin
+    assert codes.describe_prepare("account_login_required").recoverable
     assert not codes.describe_prepare("account_missing").recoverable is False
     assert codes.describe_prepare("datadome_challenge").human_retry
     for c in ("item_unavailable", "buy_not_found", "pay_screen_not_found", "browser_error"):
@@ -181,7 +183,8 @@ def test_gate_account_missing_makes_no_call(db, agent):
 def test_gate_not_logged_in_requires_login(db, agent, status):
     va.set_status("c111", "vinted.fr", status, db_path=db)
     res = prep(db)
-    assert res.code == "login_required" and agent.count("/v1/prepare") == 0
+    assert res.code == "account_login_required" and agent.count("/v1/prepare") == 0
+    assert "Chrome" not in res.message
 
 
 def test_gate_blocked_cooldown_makes_no_call(db, agent):
