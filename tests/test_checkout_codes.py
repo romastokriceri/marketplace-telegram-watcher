@@ -89,9 +89,10 @@ def test_unknown_code_falls_back_to_agent_message():
 
 def test_clean_summary_filters_types():
     raw = {"total_cents": 1999, "currency": "eur", "shipping_cents": True, "address_present": True,
-           "card_present": 1, "card_last4": "4417", "evil": "x"}
+           "card_present": 1, "card_last4": "4417", "delivery_label": " Ship to home ", "evil": "x"}
     assert codes.clean_summary(raw) == {"total_cents": 1999, "currency": "EUR",
-                                        "address_present": True, "card_last4": "4417"}
+                                        "address_present": True, "card_last4": "4417",
+                                        "delivery_label": "Ship to home"}
     assert codes.clean_summary({"card_last4": "44171"}) is None
     assert codes.clean_summary("x") is None and codes.clean_summary(None) is None
 
@@ -182,9 +183,18 @@ def test_gate_account_missing_makes_no_call(db, agent):
 @pytest.mark.parametrize("status", [va.AWAITING_LOGIN, va.NEEDS_HUMAN, va.ERROR, va.LOGGING_IN])
 def test_gate_not_logged_in_requires_login(db, agent, status):
     va.set_status("c111", "vinted.fr", status, db_path=db)
+    agent.set("POST", "/v1/session/check", 200, {"ok": True, "code": "ok", "logged_in": False})
     res = prep(db)
-    assert res.code == "account_login_required" and agent.count("/v1/prepare") == 0
-    assert "не запускались" in res.message
+    assert res.code == "login_required" and agent.count("/v1/prepare") == 0
+    assert agent.count("/v1/session/check") == 1
+
+
+def test_stale_server_status_is_recovered_from_live_mac_session(db, agent):
+    va.set_status("c111", "vinted.fr", va.NEEDS_HUMAN, db_path=db)
+    agent.set("POST", "/v1/session/check", 200, {"ok": True, "code": "ok", "logged_in": True})
+    agent.set("POST", "/v1/prepare", 200, {"ok": True, "code": "checkout_ready", "checkout_id": "co-1"})
+    res = prep(db)
+    assert res.ok and agent.count("/v1/session/check") == 1 and agent.count("/v1/prepare") == 1
 
 
 def test_gate_blocked_cooldown_makes_no_call(db, agent):

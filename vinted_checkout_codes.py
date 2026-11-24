@@ -33,7 +33,7 @@ STATUS_CHANGING_CODES = frozenset({"login_required", "blocked", "datadome_challe
 PREPARE_MESSAGES: dict[str, str] = {
     "checkout_ready": "Checkout відкрито на Mac.",
     "login_required": "Сесія Vinted на Mac застаріла. Chrome лишено відкритим у профілі акаунта для ручного входу.",
-    "account_login_required": "Сервер уже знає, що Vinted-сесія потребує входу; Mac і Chrome цього разу не запускались.",
+    "account_login_required": "Не вдалося підтвердити Vinted-сесію на Mac. Checkout не відкривався і Pay не натиснуто.",
     "account_missing": "Акаунт Vinted для цього регіону не підключено.",
     "checkout_incomplete": "У Vinted-акаунті бракує адреси або картки.",
     "delivery_not_set": "Не вдалося підтвердити обраний спосіб доставки. Щоб не відправити не туди, оплату зупинено.",
@@ -54,7 +54,7 @@ PREPARE_MESSAGES: dict[str, str] = {
 
 NEXT_STEPS: dict[str, str] = {
     "login_required": "Якщо маєте доступ до Mac: увійдіть у вже відкрите вікно Chrome, далі «Мої акаунти» → «Перевірити». Якщо це неможливо — «🔁 Повторити вхід на Mac» / Connect, потім знову «Придбати».",
-    "account_login_required": "Відкрийте «Мої акаунти» → «🔎 Перевірити Vinted-сесії»: це відкриє профіль Chrome на Mac без Buy/Pay. Якщо сесія втрачена, увійдіть у це вікно, потім натисніть перевірку ще раз. Лише якщо немає доступу до входу — Connect.",
+    "account_login_required": "Бот уже спробував безпечну перевірку профілю Mac. Якщо Vinted справді завершив сесію, потрібен лише одноразовий вхід або капча у Chrome на Mac; після цього знову натисніть «Придбати».",
     "account_missing": "Мої акаунти → Підключити Vinted (Connect), потім знову «Придбати».",
     "checkout_incomplete": "Додайте адресу й картку на сайті Vinted у профілі Chrome на Mac, "
     "потім знову «Придбати».",
@@ -121,6 +121,13 @@ def clean_summary(raw: object) -> dict | None:
     last4 = raw.get("card_last4")
     if isinstance(last4, str) and len(last4) == 4 and last4.isdigit():
         out["card_last4"] = last4
+    delivery_label = raw.get("delivery_label")
+    if isinstance(delivery_label, str):
+        delivery_label = " ".join(delivery_label.split())
+        if delivery_label:
+            # A checkout label, not a recipient address. It is shown in the
+            # same Telegram chat as the purchase confirmation.
+            out["delivery_label"] = delivery_label[:160]
     return out or None
 
 

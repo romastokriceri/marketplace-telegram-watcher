@@ -591,6 +591,40 @@ def _record_account_code(account_id: str, host: str, code: str, db_path: str | N
         logger.warning("Could not record Vinted account status: %s", type(exc).__name__)
 
 
+async def _reconcile_mac_session(
+    account_id: str, host: str, db_path: str
+) -> str:
+    """Ask the attached Mac whether a server-side stale status is still true.
+
+    The server deliberately remembers a failed login/challenge so it does not
+    repeatedly press Buy.  That status can outlive a successful human action in
+    the persistent Mac Chrome profile, though.  A Buy request is a useful,
+    explicit moment to reconcile it: this call only opens the profile home page
+    and never reaches a listing, Buy, delivery, or Pay.
+    """
+    payload = await asyncio.to_thread(mac_client.session_check, account_id, host)
+    code = str(payload.get("code") or "agent_error")
+    if payload.get("ok") is True and payload.get("logged_in") is True:
+        code = "ok"
+    elif payload.get("ok") is True and payload.get("logged_in") is False:
+        code = "login_required"
+
+    if code in {"ok", "login_required", "blocked", "datadome_challenge"}:
+        try:
+            vinted_accounts_db.apply_agent_code(
+                account_id,
+                host,
+                code,
+                detail=checkout_codes.PREPARE_MESSAGES.get(code, ""),
+                source=vinted_accounts_db.SOURCE_CHECK,
+                db_path=db_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - do not guess that a session is live
+            logger.warning("Could not reconcile Mac Vinted session: %s", type(exc).__name__)
+            return "agent_error"
+    return code
+
+
 async def _prepare_checkout_on_mac(
     *,
     item_url: str,
@@ -618,6 +652,15 @@ async def _prepare_checkout_on_mac(
         account_id = vinted_accounts_db.client_account_id(chat_id)
     if db_path:
         gate = _mac_gate(account_id, host, db_path)
+        if gate == "account_login_required":
+            # Do not make the buyer manually run a separate "check session"
+            # just because the server remembers an old result.  A live Mac
+            # session immediately unlocks this very checkout; a genuinely
+            # expired session returns a precise login/challenge error below.
+            session_code = await _reconcile_mac_session(account_id, host, db_path)
+            if session_code != "ok":
+                return _mac_failure(domain, session_code, trace_id=checkout_id)
+            gate = _mac_gate(account_id, host, db_path)
         if gate:
             return _mac_failure(domain, gate, trace_id=checkout_id)
 

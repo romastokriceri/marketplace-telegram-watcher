@@ -156,6 +156,8 @@ def _local_ready_text(
         lines.append("Доставка: адреса підтверджена у checkout Vinted")
     if summary.get("address_present") is False:
         lines.append("⚠️ Адреси доставки в акаунті немає")
+    if summary.get("delivery_label"):
+        lines.append(f"Спосіб доставки: {html.escape(str(summary['delivery_label']))}")
     lines.append("")
     lines.append(html.escape(result.message))
     lines.append(html.escape(_timing_summary(result)).strip())

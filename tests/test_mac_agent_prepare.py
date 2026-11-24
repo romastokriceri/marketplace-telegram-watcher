@@ -29,7 +29,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("MAC_VINTED_SHOTS_DIR", str(tmp_path / "shots"))
     monkeypatch.delenv("MAC_AGENT_DEBUG", raising=False)
     monkeypatch.delenv("MAC_AGENT_STEP_PAUSE_MAX_MS", raising=False)
-    for name in ("TOTAL", "SHIPPING", "CARD"):
+    for name in ("TOTAL", "SHIPPING", "CARD", "DELIVERY"):
         monkeypatch.delenv(f"MAC_AGENT_SUMMARY_SEL_{name}", raising=False)
     monkeypatch.setattr(mac_agent, "_BLOCK_FILE", tmp_path / "state.json")
     monkeypatch.setattr(mac_agent, "_LEGACY_BLOCK_FILE", tmp_path / "legacy_block")
@@ -113,7 +113,7 @@ class SummaryPage:
 
 
 def test_summary_without_selectors_keeps_only_the_known_flags(monkeypatch):
-    monkeypatch.setattr(mac_agent, "_SUMMARY_SEL", {"total": [], "shipping": [], "card": []})
+    monkeypatch.setattr(mac_agent, "_SUMMARY_SEL", {"total": [], "shipping": [], "card": [], "delivery": []})
     page = SummaryPage({})
     s = run(mac_agent._read_summary(page, address_present=True, card_present=True))
     assert s == CheckoutSummary(address_present=True, card_present=True)
@@ -124,9 +124,10 @@ def test_summary_reads_total_shipping_and_card_from_configured_selectors(monkeyp
     monkeypatch.setenv("MAC_AGENT_SUMMARY_SEL_TOTAL", "#total")
     monkeypatch.setenv("MAC_AGENT_SUMMARY_SEL_SHIPPING", "#ship")
     monkeypatch.setenv("MAC_AGENT_SUMMARY_SEL_CARD", "#card")
-    page = SummaryPage({"#total": "Total 14,70 €", "#ship": "3,20 €", "#card": "Visa •••• 4242"})
+    monkeypatch.setenv("MAC_AGENT_SUMMARY_SEL_DELIVERY", "#delivery")
+    page = SummaryPage({"#total": "Total 14,70 €", "#ship": "3,20 €", "#card": "Visa •••• 4242", "#delivery": "Ship to home"})
     s = run(mac_agent._read_summary(page, address_present=True, card_present=True))
-    assert (s.total_cents, s.currency, s.shipping_cents, s.card_last4) == (1470, "EUR", 320, "4242")
+    assert (s.total_cents, s.currency, s.shipping_cents, s.card_last4, s.delivery_label) == (1470, "EUR", 320, "4242", "Ship to home")
 
 
 def test_summary_with_unparsable_text_stays_none(monkeypatch):

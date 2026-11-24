@@ -223,6 +223,9 @@ class CheckoutSummary(BaseModel):
     address_present: bool | None = None
     card_present: bool | None = None
     card_last4: str | None = None
+    # The selected delivery option only (e.g. home / pickup point). Never an
+    # address or recipient name: checkout results can be posted in a channel.
+    delivery_label: str | None = None
 
 
 class PrepareResponse(BaseModel):
@@ -1594,6 +1597,12 @@ _SUMMARY_SEL: dict[str, list[str]] = {
     "total": ["[data-testid='single-checkout-order-summary-total-to-pay-price']"],
     "shipping": ["[data-testid='checkout-order-summary-v2-price-shipping-price']"],
     "card": ["[data-testid='payment-details']"],
+    "delivery": [
+        "[data-testid='pickup-option-point'][aria-checked='true']",
+        "[data-testid='pickup-option-home'][aria-checked='true']",
+        "[data-testid='pickup-option-point']:has(input[type='radio']:checked)",
+        "[data-testid='pickup-option-home']:has(input[type='radio']:checked)",
+    ],
 }
 
 
@@ -1627,6 +1636,9 @@ async def _read_summary(page, *, address_present: bool | None, card_present: boo
             summary.shipping_cents = shipping[0]
             summary.currency = summary.currency or shipping[1]
         summary.card_last4 = parse_card_last4(await _read_text(page, _summary_selectors("card")) or "", card_text=True)
+        delivery = await _read_text(page, _summary_selectors("delivery"))
+        if delivery:
+            summary.delivery_label = " ".join(delivery.split())[:160]
     except Exception:
         pass
     return summary

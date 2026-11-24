@@ -138,6 +138,19 @@ def test_ready_saves_checkout_and_shows_total_and_pay_button(env):
     assert last_buttons(env) == [f"buy:pay:{env.iid}", f"buy:no:{env.iid}"]
 
 
+def test_ready_shows_selected_delivery_without_exposing_address(env):
+    env.agent.set(
+        "POST",
+        "/v1/prepare",
+        200,
+        {**READY, "summary": {**READY["summary"], "delivery_label": "Ship to pick-up point"}},
+    )
+    run(_prep(env))
+    text = last_text(env)
+    assert "Спосіб доставки: Ship to pick-up point" in text
+    assert "адреса підтверджена" in text
+
+
 def test_ready_without_total_has_no_pay_button(env):
     env.agent.set("POST", "/v1/prepare", 200, {**READY, "summary": {"card_present": True}})
     run(_prep(env))
