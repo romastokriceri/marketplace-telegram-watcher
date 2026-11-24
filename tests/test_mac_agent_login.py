@@ -398,7 +398,10 @@ def test_check_login_required_on_an_empty_profile_tries_one_reload(monkeypatch):
     r = run(call("POST", "/v1/session/check", BODY)).json()
     assert r["ok"] is False and r["code"] == "login_required"
     assert r["logged_in"] is False and r["token_fresh"] is False
-    assert page.reloads == 1 and ctx.closed
+    # A stale profile is deliberately left open for a human to repair in the
+    # same persistent Chrome profile; a later check will close/reconcile it.
+    assert page.reloads == 1 and not ctx.closed
+    assert mac_agent.agent._slots[profile_key("test1", "vinted.fr")].kind == "held"
 
 
 def test_check_fresh_token_but_login_button_visible_is_login_required(monkeypatch):

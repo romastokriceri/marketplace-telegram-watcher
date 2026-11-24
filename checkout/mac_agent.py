@@ -2321,6 +2321,7 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                 message="У цьому акаунті відкритий припаркований checkout.",
             )
         ctx = None
+        keep_open = False
         token_fresh = False
         try:
             try:
@@ -2365,9 +2366,13 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                                     "почекайте хвилину і зробіть один запит. Якщо ні, пройдіть її і не закривайте вікно.",
                         )
                     if outcome == "login_required":
+                        keep_open = True
                         return SessionCheckResponse(
                             ok=False, code="login_required", logged_in=False,
-                            message="Перевірку пройдено, але акаунт у вікні не видно: потрібен вхід.",
+                            message=(
+                                "Перевірку пройдено, але акаунт у вікні не видно. "
+                                "Chrome лишено відкритим для ручного входу в цей профіль."
+                            ),
                         )
                     return SessionCheckResponse(
                         ok=False, code="datadome_challenge",
@@ -2385,16 +2390,25 @@ async def _check_session_impl(payload: SessionCheckRequest) -> SessionCheckRespo
                 if attempt == 1:
                     await _careful_pause(page, 0.8, 1.6)
                     await page.reload(wait_until="domcontentloaded")
+            keep_open = True
             return SessionCheckResponse(
                 ok=False, code="login_required", logged_in=False, token_fresh=token_fresh,
-                message="Сесія застаріла або порожня: потрібен новий вхід.",
+                message=(
+                    "Сесія застаріла або порожня. Chrome лишено відкритим "
+                    "для ручного входу в цей профіль."
+                ),
             )
         except Exception as exc:
             return SessionCheckResponse(
                 ok=False, code="browser_error", message=f"Помилка перевірки: {type(exc).__name__}",
             )
         finally:
-            await agent._close_ctx(ctx)
+            if keep_open and ctx is not None:
+                # The next session check reuses this exact profile, so a human
+                # can repair the login without a new Connect round-trip.
+                agent._hold(key, ctx)
+            else:
+                await agent._close_ctx(ctx)
 
 
 @app.post("/v1/login", response_model=LoginResponse)
