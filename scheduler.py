@@ -20,6 +20,8 @@ except ImportError:  # pragma: no cover
 import access
 import ai_filter_prefs
 import group_topics
+import item_filters
+import seller_filters
 import stats
 import night_mode
 from ai_filter import AiFilter
@@ -319,10 +321,50 @@ class Scheduler:
 
         return should_skip_seller(item.platform, getattr(item, "seller_meta", None))
 
-    def _should_skip_seller(self, item: Item) -> bool:
-        from seller_filters import should_skip_seller
+    # ── Три незалежні фільтри: ЧАС -> РЕЙТИНГ -> AI (див. item_filters.py) ──
 
-        return should_skip_seller(item.platform, getattr(item, "seller_meta", None))
+    def _rating_verdict(self, item: Item) -> item_filters.FilterVerdict:
+        verdict = item_filters.check_rating(item)
+        if item_filters.rating_filter_enabled() and item.platform in (
+            "vinted",
+            "kleinanzeigen",
+        ):
+            logger.info(
+                "Rating check %s %s: %s -> %s",
+                item.platform,
+                item.item_id,
+                seller_filters.describe_seller(getattr(item, "seller_meta", None)),
+                f"SKIP ({verdict.reason})" if verdict.skip else "pass",
+            )
+        return verdict
+
+    def _should_skip_seller(self, item: Item) -> bool:
+        return self._rating_verdict(item).skip
+
+    def _time_verdict(
+        self,
+        item: Item,
+        *,
+        require_ts: bool,
+        now_ts: float | None = None,
+    ) -> item_filters.FilterVerdict:
+        max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
+        verdict = item_filters.check_time(
+            item,
+            max_age_s=max_age_s,
+            # now беремо свіжим на кожен лот: enrich/AI тривають секунди,
+            # і now_ts з початку циклу занижував вік.
+            now_ts=time.time() if now_ts is None else now_ts,
+            require_ts=require_ts,
+        )
+        if verdict.skip:
+            logger.info(
+                "Skip %s %s: time filter (%s)",
+                item.platform,
+                item.item_id,
+                verdict.detail,
+            )
+        return verdict
 
     def _sort_items_for_delivery(self, platform: str, items: list) -> list:
         """Keep Vinted's freshest/catalog order, with known ratings first.
@@ -461,15 +503,10 @@ class Scheduler:
                     return
 
             max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
-            now_ts = time.time()
             # Vinted: якщо є published_at — ріжемо по віку. Без ts після enrich
             # за замовчуванням fail-closed (VINTED_MAX_AGE_REQUIRE_TS=1), інакше
             # після cooldown у чат летять лоти без «Виставлено: N хв» уже застарілі.
-            require_ts = False
-            if group.platform == "vinted" and max_age_s > 0:
-                require_ts = os.getenv(
-                    "VINTED_MAX_AGE_REQUIRE_TS", "1"
-                ).strip().lower() in {"1", "true", "yes", "on"}
+            require_ts = item_filters.age_requires_ts(group.platform, max_age_s)
 
             for item in self._sort_items_for_delivery(group.platform, items):
                 atomic_claim = False
@@ -501,15 +538,16 @@ class Scheduler:
                                 item.item_id,
                             )
 
-                    # HTML-only (VINTED_API_CATALOG=0): details API теж 404 →
-                    # без ts fail-closed вбиває всі «нові» лоти. Новий у dedupe
-                    # + newest catalog → вважаємо свіжим (first-seen).
+                    # HTML-only (VINTED_API_CATALOG=0): details API теж 404.
+                    # Дефолт VINTED_HTML_ASSUME_FRESH=0: невідомий вік НЕ вважаємо
+                    # свіжим (так у чат потрапляли лоти «Ajouté il y a 24 minutes»).
+                    # =1 повертає стару поведінку (first-seen = свіжий).
                     if (
                         group.platform == "vinted"
                         and getattr(item, "published_at_ts", None) is None
                         and os.getenv("VINTED_API_CATALOG", "1").strip().lower()
                         in {"0", "false", "no", "off"}
-                        and os.getenv("VINTED_HTML_ASSUME_FRESH", "1")
+                        and os.getenv("VINTED_HTML_ASSUME_FRESH", "0")
                         .strip()
                         .lower()
                         in {"1", "true", "yes", "on"}
@@ -521,29 +559,38 @@ class Scheduler:
                             item.item_id,
                         )
 
-                    # 2) max-age AFTER enrich
-                    if self._should_skip_stale(item, now_ts=now_ts, require_ts=require_ts):
+                    # 2) ФІЛЬТР ЧАСУ (після enrich)
+                    time_verdict = self._time_verdict(item, require_ts=require_ts)
+                    if time_verdict.skip:
                         await self.dedupe.mark_posted(item)
                         await stats.record_item_filtered_async(
-                            item.platform, "age", self.config.stats_db_path
+                            item.platform, time_verdict.reason, self.config.stats_db_path
                         )
                         continue
 
                     await stats.record_item_found_async(
                         item.platform, self.config.stats_db_path
                     )
-                    if self._should_skip_seller(item):
+
+                    # 3) ФІЛЬТР РЕЙТИНГУ (відгуки / рейтинг / вік акаунта)
+                    rating_verdict = self._rating_verdict(item)
+                    if rating_verdict.skip:
                         logger.info(
-                            "Skip %s %s: seller filter %s",
+                            "Skip %s %s: rating filter %s (%s)",
                             item.platform,
                             item.item_id,
-                            getattr(item, "seller_meta", None),
+                            rating_verdict.reason,
+                            rating_verdict.detail,
                         )
                         await stats.record_item_filtered_async(
-                            item.platform, "seller", self.config.stats_db_path
+                            item.platform,
+                            rating_verdict.reason,
+                            self.config.stats_db_path,
                         )
                         await self.dedupe.mark_posted(item)
                         continue
+
+                    # 4) AI-ФІЛЬТР — усередині _post_to_group_owners
                     posted, relevant = await self._post_to_group_owners(item, group)
                     if posted or not relevant:
                         # Відфільтровані теж mark_posted — інакше кожен цикл
@@ -643,15 +690,12 @@ class Scheduler:
 
         # AI 429/504 може тримати лот хвилинами — повторна перевірка віку
         # ПЕРЕД відправкою в TG (інакше «свіжий» стає годинним у чаті).
-        require_ts = False
         max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
-        if item.platform == "vinted" and max_age_s > 0:
-            require_ts = os.getenv(
-                "VINTED_MAX_AGE_REQUIRE_TS", "1"
-            ).strip().lower() in {"1", "true", "yes", "on"}
-        if self._should_skip_stale(item, now_ts=time.time(), require_ts=require_ts):
+        require_ts = item_filters.age_requires_ts(item.platform, max_age_s)
+        recheck = self._time_verdict(item, require_ts=require_ts)
+        if recheck.skip:
             await stats.record_item_filtered_async(
-                item.platform, "age", self.config.stats_db_path
+                item.platform, recheck.reason, self.config.stats_db_path
             )
             return False, False
 
@@ -683,30 +727,7 @@ class Scheduler:
         require_ts: bool,
     ) -> bool:
         """True = не постити (застарілий або немає ts при fail-closed)."""
-        max_age_s = max(0, int(self.config.item_max_age_minutes)) * 60
-        if max_age_s <= 0:
-            return False
-        pub = getattr(item, "published_at_ts", None)
-        if pub is not None:
-            age = now_ts - float(pub)
-            if age > max_age_s:
-                logger.info(
-                    "Skip stale %s %s: age %.0fs > max %ss",
-                    item.platform,
-                    item.item_id,
-                    age,
-                    max_age_s,
-                )
-                return True
-            return False
-        if require_ts:
-            logger.info(
-                "Skip %s %s: no published_at_ts after enrich (fail-closed max-age)",
-                item.platform,
-                item.item_id,
-            )
-            return True
-        return False
+        return self._time_verdict(item, require_ts=require_ts, now_ts=now_ts).skip
 
     def _post_destination(
         self, watch: Watch, platform: str, relevant: bool, item: Item | None = None

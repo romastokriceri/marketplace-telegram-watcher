@@ -63,6 +63,32 @@ def is_api_shaped_raw(raw: dict) -> bool:
     return False
 
 
+_SECONDS_UNITS = frozenset(
+    {"s", "sec", "secs", "second", "seconds", "sek", "sekunde", "sekunden",
+     "seconde", "secondes", "segundo", "segundos", "secondo", "secondi"}
+)
+_WEEK_UNITS = frozenset(
+    {"w", "week", "weeks", "woche", "wochen", "semaine", "semaines",
+     "semana", "semanas", "settimana", "settimane"}
+)
+_MONTH_UNITS = frozenset(
+    {"month", "months", "monat", "monate", "monaten", "mois", "mes", "meses",
+     "mese", "mesi"}
+)
+_JUST_NOW_RE = re.compile(
+    r"(?:à|a)\s+l['’]instant|just\s+now|gerade\s+eben|ahora\s+mismo|poco\s+fa|"
+    r"przed\s+chwilą|quelques\s+secondes|few\s+seconds|(?:einigen|wenigen)\s+sekunden",
+    re.I,
+)
+_SINGULAR_RE = re.compile(
+    r"\b(?:un|une|a|an|one|ein|eine|einer|einem|uno|una)\s+"
+    r"(?=(?:seconde|second|sekunde|minute|minuto|minuti|heure|hour|stunde|hora|ora|"
+    r"jour|day|tag|d[ií]a|giorno|semaine|week|woche|semana|settimana|mois|month|"
+    r"monat|meses|mes|mese)\b)",
+    re.I,
+)
+
+
 def parse_relative_listed_age(text: str, *, now: float | None = None) -> float | None:
     """«vor 3 Min» / «Uploaded 2 min ago» / «il y a 2 h» → unix ts публікації."""
     if not text:
@@ -81,27 +107,32 @@ def parse_relative_listed_age(text: str, *, now: float | None = None) -> float |
         "dodano",
         "wystawiono",
         "ajouté",
+        "added",
     ):
         if low_full.startswith(prefix):
             raw = raw[len(prefix) :].lstrip(" :·|-")
             break
     patterns = (
         # DE: vor 3 Min / vor 2 Std / vor 1 Tag
-        (r"vor\s+(\d+)\s*(minuten?|mins?|min\.?|stunden?|std\.?|tage?n?)\b", "de"),
+        (r"vor\s+(\d+)\s*(minuten?|mins?|min\.?|stunden?|std\.?|tage?n?|sekunden?|sek\.?|wochen?|monate?n?)\b", "de"),
         # FR: il y a 3 min / 2 h / 1 jour
-        (r"il\s+y\s+a\s+(\d+)\s*(minutes?|mins?|min\.?|heures?|h|jours?|j)\b", "fr"),
+        (r"il\s+y\s+a\s+(\d+)\s*(minutes?|mins?|min\.?|heures?|h|jours?|j|secondes?|secs?|semaines?|mois)\b", "fr"),
         # ES: hace 3 min / hace 2 h
-        (r"hace\s+(\d+)\s*(minutos?|mins?|min\.?|horas?|h|días?|dias?)\b", "es"),
+        (r"hace\s+(\d+)\s*(minutos?|mins?|min\.?|horas?|h|días?|dias?|segundos?|semanas?|meses|mes)\b", "es"),
         # IT: 3 min fa / 2 ore fa
-        (r"(\d+)\s*(minuti?|mins?|min\.?|ore?|h|giorni?)\s+fa\b", "it"),
+        (r"(\d+)\s*(minuti?|mins?|min\.?|ore?|h|giorni?|secondi?|settiman[ae]|mesi)\s+fa\b", "it"),
         # PL: 3 min temu / 2 godz. temu
         (r"(\d+)\s*(minut[y]?|min\.?|godz\.?|h|dni)\s+temu\b", "pl"),
         # EN: 3 minutes ago / 2 hours ago / 2 min ago
-        (r"(\d+)\s*(minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago\b", "en"),
+        (r"(\d+)\s*(minutes?|mins?|min\.?|hours?|hrs?|h|days?|seconds?|secs?|weeks?|months?)\s+ago\b", "en"),
         # UK short: 3m ago / 2h ago
-        (r"(\d+)\s*([mhd])\s*ago\b", "en_short"),
+        (r"(\d+)\s*([mhdsw])\s*ago\b", "en_short"),
     )
     low = raw.lower()
+    # «il y a un jour» / «an hour ago» / «vor einer Stunde» -> число 1
+    low = _SINGULAR_RE.sub("1 ", low)
+    if _JUST_NOW_RE.search(low):
+        return time.time() if now is None else now
     for pat, _kind in patterns:
         m = re.search(pat, low, re.I)
         if not m:
@@ -158,6 +189,12 @@ def parse_relative_listed_age(text: str, *, now: float | None = None) -> float |
             "dni",
         }:
             delta = n * 86400
+        elif unit in _SECONDS_UNITS:
+            delta = n
+        elif unit in _WEEK_UNITS:
+            delta = n * 7 * 86400
+        elif unit in _MONTH_UNITS:
+            delta = n * 30 * 86400
         else:
             continue
         base = time.time() if now is None else now
@@ -2024,9 +2061,27 @@ class VintedParser(Parser):
                 allow_redirects=True,
             )
             if self._http_status(resp) != 200:
+                logger.info(
+                    "Vinted enrich %s: item page HTTP %s",
+                    item_id,
+                    self._http_status(resp),
+                )
                 return item
             body = getattr(resp, "text", None) or ""
             patch = self._enrichment_from_item_html(body)
+            if "created_at_ts" not in patch:
+                low_body = body.lower()
+                seen = [
+                    m
+                    for m in ("ajouté", "added", "uploaded", "hochgeladen", "il y a", "ago")
+                    if m in low_body
+                ]
+                logger.info(
+                    "Vinted enrich %s: no listing age in item HTML (len=%d, markers=%s)",
+                    item_id,
+                    len(body),
+                    seen or "none",
+                )
             if patch:
                 return self._merge_enrichment(item, patch)
         except Exception:
@@ -2126,7 +2181,7 @@ class VintedParser(Parser):
             soup = None
 
         label_re = re.compile(
-            r"^(uploaded|hochgeladen|mis en ligne|mise en ligne|"
+            r"^(uploaded|added|hochgeladen|mis en ligne|mise en ligne|ajoutée?|"
             r"publicado|subido|caricato|dodano|wystawiono)\b",
             re.I,
         )
@@ -2156,7 +2211,9 @@ class VintedParser(Parser):
                     # сусідні spans у тому ж row
                     texts = [
                         t.get_text(" ", strip=True)
-                        for t in row.find_all(["span", "div", "time"])
+                        for t in row.find_all(
+                            ["span", "div", "time", "dt", "dd", "li", "td", "th", "p"]
+                        )
                         if t.get_text(" ", strip=True)
                     ]
                     joined = " · ".join(texts[:6])
@@ -2167,7 +2224,7 @@ class VintedParser(Parser):
 
         # Regex fallback без DOM (крихкий nth-child не потрібен)
         m = re.search(
-            r"(?:Uploaded|Hochgeladen|Mis en ligne|Subido|Caricato|Dodano)"
+            r"(?:Uploaded|Added|Ajoutée?|Hochgeladen|Mis en ligne|Subido|Caricato|Dodano)"
             r"[\s·:\-]*"
             r"(\d+\s*(?:minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago"
             r"|vor\s+\d+\s*\w+"

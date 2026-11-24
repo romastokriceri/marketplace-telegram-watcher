@@ -190,6 +190,9 @@ def parse_seller_rating(meta: dict[str, Any] | None) -> float | None:
             value = float(raw)
         except (TypeError, ValueError):
             continue
+        if 0.0 < value <= 1.0:
+            # Vinted часто віддає частку 0..1 (наприклад 0.98) -> переводимо в зірки 0..5.
+            value *= 5.0
         if 0.0 <= value <= 5.0:
             return value
     return None
@@ -229,11 +232,32 @@ def should_skip_young_account(
     return age_days < float(min_account_age_days())
 
 
-def should_skip_seller(platform: str, meta: dict[str, Any] | None) -> bool:
+def describe_seller(meta: dict[str, Any] | None) -> str:
+    """Короткий опис для логу: зірки, відгуки, вік акаунта (або «?»)."""
+    rating = parse_seller_rating(meta)
+    fb = meta.get("feedback_count") if meta else None
+    ts = parse_account_created_ts(meta)
+    days = f"{(time.time() - ts) / 86400.0:.0f}" if ts is not None else "?"
+    return (
+        f"rating={'?' if rating is None else f'{rating:.2f}'} "
+        f"feedback={'?' if fb in (None, '') else fb} account_days={days}"
+    )
+
+
+def seller_skip_reason(platform: str, meta: dict[str, Any] | None) -> str | None:
+    """Причина відсіву продавця або None, якщо лот проходить.
+
+    feedback = 0 відгуків, rating = рейтинг нижче порогу,
+    account_age = занадто молодий акаунт.
+    """
     if platform == "vinted" and should_skip_zero_feedback(meta):
-        return True
+        return "feedback"
     if platform == "vinted" and should_skip_low_rating(meta):
-        return True
+        return "rating"
     if should_skip_young_account(platform, meta):
-        return True
-    return False
+        return "account_age"
+    return None
+
+
+def should_skip_seller(platform: str, meta: dict[str, Any] | None) -> bool:
+    return seller_skip_reason(platform, meta) is not None

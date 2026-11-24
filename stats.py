@@ -11,7 +11,7 @@ DEFAULT_STATS_DB_PATH = "stats.db"
 EVENT_ITEM_FOUND = "item_found"
 EVENT_ITEM_POSTED = "item_posted"
 EVENT_ITEM_AI_FILTERED = "item_ai_filtered"
-EVENT_ITEM_FILTERED = "item_filtered"  # detail: seller|text|photo|ai|age
+EVENT_ITEM_FILTERED = "item_filtered"  # detail: age|feedback|rating|account_age|text|photo|ai
 EVENT_SNIPE_OUTCOME = "snipe_outcome"
 EVENT_ERROR = "error"
 
