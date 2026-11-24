@@ -31,7 +31,7 @@ STATUS_CHANGING_CODES = frozenset({"login_required", "blocked", "datadome_challe
 
 PREPARE_MESSAGES: dict[str, str] = {
     "checkout_ready": "Checkout відкрито на Mac.",
-    "login_required": "Сесія Vinted на Mac застаріла. Повторіть вхід в акаунт.",
+    "login_required": "Сесія Vinted на Mac застаріла. Chrome лишено відкритим у профілі акаунта для ручного входу.",
     "account_missing": "Акаунт Vinted для цього регіону не підключено.",
     "checkout_incomplete": "У Vinted-акаунті бракує адреси або картки.",
     "delivery_not_set": "Не вдалося підтвердити обраний спосіб доставки. Щоб не відправити не туди, оплату зупинено.",
@@ -51,7 +51,7 @@ PREPARE_MESSAGES: dict[str, str] = {
 }
 
 NEXT_STEPS: dict[str, str] = {
-    "login_required": "Мої акаунти → «🔁 Повторити вхід на Mac», потім знову «Придбати».",
+    "login_required": "Якщо маєте доступ до Mac: увійдіть у вже відкрите вікно Chrome, далі «Мої акаунти» → «Перевірити». Якщо це неможливо — «🔁 Повторити вхід на Mac» / Connect, потім знову «Придбати».",
     "account_missing": "Мої акаунти → Підключити Vinted (Connect), потім знову «Придбати».",
     "checkout_incomplete": "Додайте адресу й картку на сайті Vinted у профілі Chrome на Mac, "
     "потім знову «Придбати».",

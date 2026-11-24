@@ -310,7 +310,8 @@ class _Slot:
     """A Chrome context deliberately left open for a human.
 
     ``parked``: a checkout that reached the pay screen.
-    ``held``: a DataDome challenge window the human is solving.
+    ``held``: a DataDome challenge or expired-session window the human is
+    resolving.  It is always the same persistent account profile.
     """
 
     key: str
@@ -426,9 +427,10 @@ class MacVintedAgent:
     async def _profile_context(self, key: str, account_id: str, domain: str):
         """Persistent context for the profile.
 
-        Reuses a window left open after a DataDome challenge; anything else
-        that still holds the profile (an old parked checkout) is closed first,
-        so a new request for the same account replaces it.
+        Reuses a window left open for a DataDome challenge or a manual session
+        repair; anything else that still holds the profile (an old parked
+        checkout) is closed first, so a new request for the same account
+        replaces it.
         """
         slot = self._slots.pop(key, None)
         self._cancel_ttl(key)
@@ -963,11 +965,19 @@ class MacVintedAgent:
                         screenshot_saved=shot,
                     )
                 if status == 401:
+                    # Keep the exact persistent profile open.  An operator can
+                    # sign in there (for example via a browser password
+                    # manager) and then run a session check, without creating
+                    # a new profile or asking the client to re-send cookies.
+                    keep_open = True
                     return self._response(
                         trace,
                         ok=False,
                         code="login_required",
-                        message="У локальному Chrome потрібен вхід у Vinted.",
+                        message=(
+                            "У локальному Chrome потрібен вхід у Vinted. "
+                            "Вікно лишено відкритим для ручного входу у той самий профіль."
+                        ),
                         domain=domain,
                         screenshot_saved=shot,
                     )
@@ -1002,11 +1012,19 @@ class MacVintedAgent:
                         await self._dismiss_gates(page, domain)
                         logged_out = await self._looks_logged_out(page)
                 if logged_out:
+                    # Do not throw away a persistent profile merely because
+                    # Vinted invalidated its web session.  It may still have a
+                    # browser password manager or a human can repair it on the
+                    # Mac; a later /session/check will reconcile server state.
+                    keep_open = True
                     return self._response(
                         trace,
                         ok=False,
                         code="login_required",
-                        message=("Сесія Vinted застаріла або порожня: перезайдіть у боті. Checkout не просували." if use_state else "У профілі Chrome цього акаунта на Mac немає входу у Vinted. Checkout не просували."),
+                        message=(
+                            "Сесія Vinted застаріла або порожня. Chrome лишено відкритим "
+                            "у профілі цього акаунта для ручного входу; checkout не просували."
+                        ),
                         domain=domain,
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )

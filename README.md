@@ -272,6 +272,48 @@ chmod +x scripts/mac_home_proxy.sh scripts/mac_vinted_agent.sh scripts/install_l
 він відкриває Chrome лише після кнопки «Придбати», а фінальний Pay/3DS не
 вмикається цими командами.
 
+#### Стійкість Vinted-сесії
+
+Вхід зберігається не в оперативній пам'яті агента, а в окремому сталому
+Chrome-профілі на Mac:
+
+```text
+~/Library/Application Support/marketplace-vinted/acct-c<TELEGRAM_CHAT_ID>-vinted.fr
+```
+
+Тому вимкнення Mac, перезапуск агента чи оновлення репозиторію самі по собі
+не повинні вилогінювати Vinted. Не змінюйте `MAC_VINTED_PROFILE_DIR` і не
+видаляйте цей каталог. Якщо Vinted відкликав web-сесію, пароль навмисно не
+зберігається після успішного Connect — автоматично ввійти заново без пароля,
+2FA або CAPTCHA система не може.
+
+Щоб не виявляти прострочення тільки під час покупки, можна ввімкнути один
+обережний keepalive на добу для конкретного профілю в `scripts/mac_proxy.env`:
+
+```env
+MAC_AGENT_KEEPALIVE_ACCOUNTS=c654441326
+MAC_AGENT_KEEPALIVE_H=24
+MAC_AGENT_KEEPALIVE_FIRST_S=900
+```
+
+Це лише відкриває домашню сторінку Vinted і перевіряє, чи є вхід: Buy, Pay,
+паролі та cookies не передаються і не натискаються. Після зміни env один раз
+перезапустіть агент. Якщо сесія вже втрачена, при `login_required` Chrome
+лишається відкритим у тому самому профілі: оператор може увійти там вручну,
+після чого в Telegram натиснути «Мої акаунти» → «Перевірити». Якщо ручний
+вхід неможливий, потрібен новий Connect від власниці.
+
+З сервера точна неінвазивна перевірка одного профілю:
+
+```powershell
+.\venv\Scripts\python.exe vinted_account_ctl.py status 654441326 fr
+.\venv\Scripts\python.exe vinted_account_ctl.py check 654441326 fr
+```
+
+`status` не відкриває Vinted. `check` відкриває лише домашню сторінку в уже
+наявному Mac-профілі та покаже одне з: сесія жива, потрібен вхід, challenge,
+або агент/тунель недоступний.
+
 З Windows-сервера перевірити обидві сторони без відкриття Vinted чи браузера:
 
 ```powershell
