@@ -20,7 +20,9 @@ import mac_client
 import purchase_intents
 import vinted_accounts_ui
 import vinted_actor
+import vinted_accounts_db
 import vinted_checkout_codes as checkout_codes
+import vinted_login_flow
 from config import Config
 
 logger = logging.getLogger(__name__)
@@ -581,8 +583,27 @@ async def purchase_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if intent.requester_chat_id and intent.requester_chat_id != requester:
             await query.answer("Повторити може лише той, хто запустив checkout.", show_alert=True)
             return
-        # This is intentionally human-triggered after the person completes the
-        # challenge in visible Chrome. The bot never accepts or solves CAPTCHA.
+        # The retry follows a human action in visible Chrome.  A DataDome
+        # result puts the server account in ``needs_human``; blindly changing
+        # that to logged_in would turn a failed challenge into a checkout.
+        # Instead, ask the same Mac profile whether the person actually
+        # completed it, and proceed only on an affirmative session check.
+        buyer_chat, buyer_err = _resolve_prep_chat_id(config, requester, intent)
+        short_domain = vinted_actor._domain_from_item_url(intent.url)
+        host = vinted_accounts_db.host_for_short(short_domain or "")
+        if buyer_chat is None:
+            await query.answer(buyer_err[:180], show_alert=True)
+            return
+        if host is None:
+            await query.answer("Не вдалося визначити регіон Vinted для перевірки.", show_alert=True)
+            return
+        await query.answer("Перевіряю сесію у Chrome на Mac…")
+        checked = await vinted_login_flow.run_check(
+            buyer_chat, host, db_path=config.accounts_db_path
+        )
+        if not checked.ok:
+            await query.answer(f"Сесію не підтверджено: {checked.message}"[:190], show_alert=True)
+            return
         action = "prep"
 
     if action in {"prep", "ask", "yes", "pay", "retry"} and intent.platform.lower() != "vinted":

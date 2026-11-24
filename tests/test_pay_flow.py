@@ -210,6 +210,23 @@ def test_other_user_cannot_confirm(env):
     assert env.agent.count(f"/v1/pay/{CO}") == 0 and "лише той" in q.answers[0][0]
 
 
+def test_human_challenge_retry_checks_mac_session_before_preparing(env):
+    """A human retry must reconcile needs_human instead of being blocked by it."""
+    async def scenario():
+        env.agent.set("POST", "/v1/prepare", 200, {"ok": False, "code": "datadome_challenge"})
+        await _prep(env)
+        assert va.get_account("c111", "vinted.fr", env.cfg.accounts_db_path).status == va.NEEDS_HUMAN
+        env.agent.set("POST", "/v1/session/check", 200, {"ok": True, "code": "ok", "logged_in": True})
+        env.agent.set("POST", "/v1/prepare", 200, READY)
+        return await _press(env, f"buy:retry:{env.iid}")
+
+    q = run(scenario())
+    assert env.agent.count("/v1/session/check") == 1
+    assert env.agent.count("/v1/prepare") == 2
+    assert intent(env).status == pi.STATUS_CONFIRMED
+    assert q.answers[0][0] == "Перевіряю сесію у Chrome на Mac…"
+
+
 # ---- кожен код pay() ----
 
 @pytest.mark.parametrize("code,status,released", [
