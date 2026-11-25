@@ -212,6 +212,16 @@ def login_status(account_id: str) -> dict:
     )
 
 
+def login_code(account_id: str, otp: str) -> dict:
+    """Passes the email/2FA code to a login that is waiting for it. The code is never logged."""
+    err = _check_account(account_id)
+    if err:
+        return err
+    if not isinstance(otp, str) or not re.fullmatch(r"[0-9A-Za-z]{4,10}", otp):
+        return _bad("код має містити 4-10 літер або цифр")
+    return _request("POST", "/v1/login/code", {"account_id": account_id, "otp": otp}, timeout=10)
+
+
 def session_check(account_id: str, domain: str) -> dict:
     err = _check_account(account_id, domain)
     if err:

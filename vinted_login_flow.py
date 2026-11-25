@@ -42,6 +42,26 @@ STAGE_TEXTS = {
     "done": "Завершую…",
 }
 
+CODE_PROMPT_TEXT = "Vinted надіслав код на пошту. Введіть його в полі нижче."
+CODE_TYPING_TEXT = "Вводжу код з пошти…"
+CODE_FIELD_MISSING_TEXT = (
+    "Код отримано, але поле для коду не знайдено. Оператор введе його у вікні Chrome на Mac…"
+)
+
+
+def stage_text(status: dict) -> str | None:
+    """Text for an agent login status {'stage', 'detail'}; None when the stage is unknown."""
+    stage = str(status.get("stage") or "")
+    detail = str(status.get("detail") or "")
+    if stage == "waiting_human" and detail == "email_code":
+        return CODE_PROMPT_TEXT
+    if stage == "waiting_human" and detail == "code_field_not_found":
+        return CODE_FIELD_MISSING_TEXT
+    if stage in ("typing", "submitted") and detail == "code":
+        return CODE_TYPING_TEXT
+    return STAGE_TEXTS.get(stage)
+
+
 # код -> (заголовок, повідомлення, наступний крок)
 CODE_INFO: dict[str, tuple[str, str, str]] = {
     "ok": (
@@ -233,7 +253,7 @@ async def run_login(
                 break
             if on_stage is not None:
                 st = await asyncio.to_thread(mac_client.login_status, account_id)
-                text = STAGE_TEXTS.get(str(st.get("stage") or ""))
+                text = stage_text(st)
                 if text and text != last_text:
                     last_text = text
                     await _emit(on_stage, text)
@@ -265,6 +285,20 @@ def _normalize_code(result: dict) -> str:
 def run_login_blocking(*args, **kwargs) -> LoginOutcome:
     """Синхронна обгортка для потоків і CLI."""
     return asyncio.run(run_login(*args, **kwargs))
+
+
+async def submit_login_code(chat_id: int, otp: str, *, account_id: str | None = None) -> dict:
+    """Передає код з пошти у вхід, що вже виконується на Mac. Код не логується.
+
+    Повертає лише {'ok', 'code'}: queued | no_login_running | bad_code | agent_* ...
+    """
+    if account_id is None:
+        account_id = va.client_account_id(chat_id)
+    result = await asyncio.to_thread(mac_client.login_code, account_id, otp)
+    code = str(result.get("code") or "")
+    if not _CODE_RE.fullmatch(code):
+        code = "agent_error"
+    return {"ok": result.get("ok") is True and code == "queued", "code": code}
 
 
 # ---- перевірка сесії (без входу) -------------------------------------------------------

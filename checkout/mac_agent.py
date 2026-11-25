@@ -2076,6 +2076,98 @@ async def login_status(
     return LoginStatusResponse(**get_stage(account_id))
 
 
+# ---------------------------------------------------------------------------
+# Live login code (email / 2FA code typed into the already running login)
+# ---------------------------------------------------------------------------
+#
+# The login keeps running while Vinted asks for a code from the mailbox. The server relays the
+# code the client typed on the Connect page to POST /v1/login/code; the running login picks it
+# up, types it into the code field and submits. The code is held in memory only, for a short
+# time, is used once and is never printed or logged.
+#
+# TODO(A3): the selectors below are the usual ones for a one-time-code input. They have NOT been
+# checked against Vinted's real code step. If the field is not recognised the login reports
+# waiting_human/code_field_not_found and the person types the code in the Chrome window.
+# MAC_AGENT_LOGIN_CODE_SEL adds one more selector without a code change.
+
+_LOGIN_CODE_SEL = [
+    "input[autocomplete='one-time-code']",
+    "input[name*='code' i]",
+    "input[id*='code' i]",
+    "input[data-testid*='code' i]",
+]
+_LOGIN_OTP_RE = re.compile(r"[0-9A-Za-z]{4,10}")
+_LOGIN_OTP_TTL_S = 180.0
+_LOGIN_OTPS: dict[str, tuple[str, float]] = {}
+
+
+def _login_code_selectors() -> list[str]:
+    extra = os.getenv("MAC_AGENT_LOGIN_CODE_SEL", "").strip()
+    return ([extra] if extra else []) + list(_LOGIN_CODE_SEL)
+
+
+def queue_login_code(account_id: str, otp: str) -> str:
+    """Hand a code to the running login: queued | bad_account | bad_code | no_login_running."""
+    if not valid_account_id(account_id):
+        return "bad_account"
+    if not isinstance(otp, str) or _LOGIN_OTP_RE.fullmatch(otp) is None:
+        return "bad_code"
+    if get_stage(account_id)["stage"] != "waiting_human":
+        return "no_login_running"
+    _LOGIN_OTPS[account_id] = (otp, time.monotonic() + _LOGIN_OTP_TTL_S)
+    return "queued"
+
+
+def _take_login_code(account_id: str) -> str | None:
+    """The queued code, once. An expired code is dropped."""
+    item = _LOGIN_OTPS.pop(account_id, None)
+    if item is None:
+        return None
+    otp, until = item
+    return otp if time.monotonic() <= until else None
+
+
+async def _login_code_field(page) -> str | None:
+    """The first visible code-input selector, or None. Never raises."""
+    for selector in _login_code_selectors():
+        try:
+            if await _careful_visible(page, selector):
+                return selector
+        except Exception:
+            continue
+    return None
+
+
+class LoginCodeRequest(BaseModel):
+    account_id: str = Field(min_length=1, max_length=40)
+    otp: str = Field(min_length=4, max_length=10, repr=False)
+
+
+class LoginCodeResponse(BaseModel):
+    ok: bool
+    code: str  # queued | bad_account | bad_code | no_login_running
+    message: str = ""
+
+
+_LOGIN_CODE_MESSAGES = {
+    "queued": "Код передано у вікно входу.",
+    "bad_account": "Невірний account_id.",
+    "bad_code": "Код має містити 4-10 літер або цифр.",
+    "no_login_running": "Вхід для цього акаунта зараз не чекає на код.",
+}
+
+
+@app.post("/v1/login/code", response_model=LoginCodeResponse)
+async def login_code(
+    payload: LoginCodeRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> LoginCodeResponse:
+    """Pass the email/2FA code to a login that is waiting for a person. Takes no lock."""
+    _verify_secret(x_mac_agent_secret)
+    status = queue_login_code(payload.account_id, payload.otp)
+    return LoginCodeResponse(ok=status == "queued", code=status, message=_LOGIN_CODE_MESSAGES[status])
+
+
 _LOGGED_IN_MARKER = "[data-testid='user-menu-button']"
 _GUEST_MARKER = "[data-testid='header--login-button']"
 
@@ -2579,6 +2671,8 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
             started = _time.monotonic()
             deadline = started + payload.timeout_s
             warned = False
+            code_prompted = False
+            code_prompt_at = 0.0
             last_diag = 0.0
             dumps_done = 0
             while _time.monotonic() < deadline:
@@ -2618,7 +2712,8 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                 if not warned and _time.monotonic() - started > 20:
                     warned = True
                     captcha = await _captcha_on_page(page)
-                    set_stage(payload.account_id, "waiting_human", "captcha" if captcha else "human_check")
+                    if not code_prompted:
+                        set_stage(payload.account_id, "waiting_human", "captcha" if captcha else "human_check")
                     print(
                         "[login] чекаю людину у вікні Chrome (капча/2FA/код з пошти)"
                         + (" — схоже на капчу" if captcha else ""),
@@ -2631,6 +2726,33 @@ async def _login_impl(payload: LoginRequest, run: _LoginRun) -> LoginResponse:
                             ok=False, code="blocked", profile=profile.name,
                             message="Vinted тимчасово обмежив доступ. Зачекайте і не повторюйте спроби.",
                         )
+                # Live code: tell the server a code field is on screen, then type the code the
+                # client sends through POST /v1/login/code. The code is never printed.
+                otp = _take_login_code(payload.account_id)
+                if otp:
+                    field = await _login_code_field(page)
+                    filled = False
+                    if field:
+                        set_stage(payload.account_id, "typing", "code")
+                        filled = await _human_fill(page, [field], otp, timeout=3_000)
+                    otp = ""
+                    if filled:
+                        await page.wait_for_timeout(_human_pause_ms(500, 1_200))
+                        if not await _click_first(page, _LOGIN_SUBMIT_SEL):
+                            await page.keyboard.press("Enter")
+                        set_stage(payload.account_id, "submitted", "code")
+                        print("[login] код введено та надіслано", flush=True)
+                        code_prompted = False
+                        code_prompt_at = _time.monotonic() + 8.0  # a wrong code may show the field again
+                    else:
+                        set_stage(payload.account_id, "waiting_human", "code_field_not_found")
+                        print("[login] код отримано, але поля для коду не видно: введіть його у вікні", flush=True)
+                        code_prompted = True
+                elif not code_prompted and _time.monotonic() >= code_prompt_at:
+                    if await _login_code_field(page):
+                        code_prompted = True
+                        set_stage(payload.account_id, "waiting_human", "email_code")
+                        print("[login] Vinted просить код з пошти", flush=True)
                 await page.wait_for_timeout(2_000)
             return LoginResponse(
                 ok=False, code="login_timeout", profile=profile.name,

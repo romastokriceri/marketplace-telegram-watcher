@@ -498,7 +498,9 @@ async def _run_vinted_prep(
         f"Код: <code>{html.escape(str(result.code or '?'))}</code>\n"
         f"Причина: {html.escape(str(result_message)[:200])}\n"
         f"Лот: {html.escape(intent.title or str(intent.item_id))}\n"
-        f"Чат покупця: {_operator_buyer_chat_label(config, intent, chat_id)}",
+        f"Чат покупця: {_operator_buyer_chat_label(config, intent, chat_id)}\n"
+        f"Mac-акаунт checkout: <code>{html.escape(vinted_accounts_db.client_account_id(chat_id))}</code> "
+        "(має збігатися з акаунтом, під яким робили Connect)",
     )
     rows: list[list[InlineKeyboardButton]] = []
     short_domain = vinted_actor._domain_from_item_url(intent.url)

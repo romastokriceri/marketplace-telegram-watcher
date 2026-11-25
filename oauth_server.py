@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import re
 import time
 from typing import Any
 
@@ -72,12 +73,37 @@ def _waiting_page(token: str) -> HTMLResponse:
 <h1>Підключення Vinted…</h1>
 {host_line}
 <p id="stage" class="stage pulse">Старт…</p>
+<form id="codeForm" style="display:none">
+  <label for="otp">Код з пошти Vinted</label>
+  <input id="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" minlength="4" maxlength="10" required/>
+  <button type="submit">Надіслати код</button>
+  <p id="codeMsg" class="hint"></p>
+</form>
 <p class="hint">Не закривайте вкладку. Вхід виконується на Mac оператора,
 зазвичай 30–90 секунд.</p>
 <script>
 (function() {{
   var token = {token_js};
   var stageEl = document.getElementById('stage');
+  var codeForm = document.getElementById('codeForm');
+  var codeMsg = document.getElementById('codeMsg');
+  codeForm.addEventListener('submit', async function(ev) {{
+    ev.preventDefault();
+    var otpEl = document.getElementById('otp');
+    codeMsg.textContent = 'Надсилаю…';
+    try {{
+      var r = await fetch('/vinted/connect/code', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/x-www-form-urlencoded'}},
+        body: new URLSearchParams({{token: token, otp: otpEl.value.trim()}})
+      }});
+      var j = await r.json();
+      codeMsg.textContent = j.message || (j.ok ? 'Код надіслано.' : 'Не вдалося надіслати код.');
+      if (j.ok) {{ otpEl.value = ''; }}
+    }} catch (e) {{
+      codeMsg.textContent = 'Помилка мережі, спробуйте ще раз.';
+    }}
+  }});
   function showDone(ok, title, msg, hint) {{
     stageEl.classList.remove('pulse');
     document.body.innerHTML = '';
@@ -101,6 +127,7 @@ def _waiting_page(token: str) -> HTMLResponse:
       var j = await r.json();
       var job = (j && j.job) || {{}};
       if (job.stage) stageEl.textContent = job.stage;
+      codeForm.style.display = (job.status === 'running' && job.need_code) ? 'block' : 'none';
       if (job.status === 'ok') {{
         showDone(true, job.title, job.message, job.next_step);
         return;
@@ -336,7 +363,7 @@ async def vinted_connect_page(
   <input name="password" type="password" autocomplete="current-password" required/>
   <button type="submit" id="go">{html.escape(btn)}</button>
 </form>
-<p class="hint">Якщо Vinted попросить капчу чи код з пошти, оператор підтвердить вхід на Mac.</p>
+<p class="hint">Якщо Vinted попросить код з пошти, поле для нього з'явиться на наступній сторінці. Капчу пройде оператор на Mac.</p>
 <script>
 document.getElementById('f').addEventListener('submit', function() {{
   var b = document.getElementById('go');
@@ -409,6 +436,7 @@ async def vinted_connect_login(
         job = _connect_jobs.get(job_id)
         if job is not None and job.get("status") == "running":
             job["stage"] = msg
+            job["need_code"] = msg == vinted_login_flow.CODE_PROMPT_TEXT
             job["updated_at"] = time.time()
 
     async def _runner() -> None:
@@ -468,6 +496,49 @@ async def vinted_connect_login(
 
     asyncio.create_task(_runner())
     return _waiting_page(token)
+
+
+@app.post("/vinted/connect/code")
+async def vinted_connect_code(token: str = Form(...), otp: str = Form(...)) -> JSONResponse:
+    """Код з пошти для входу, що вже йде на Mac. Код не зберігається й не логується."""
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return JSONResponse(
+            {"ok": False, "message": "Посилання недійсне або протухло."}, status_code=400
+        )
+    job = _connect_jobs.get(token[:24])
+    if not job or job.get("status") != "running" or not job.get("need_code"):
+        return JSONResponse(
+            {"ok": False, "message": "Код зараз не потрібен."}, status_code=409
+        )
+    attempts = int(job.get("code_attempts") or 0)
+    if attempts >= 5:
+        return JSONResponse(
+            {"ok": False, "message": "Забагато спроб. Поверніться в Telegram і запустіть Connect знову."},
+            status_code=429,
+        )
+    otp_v = (otp or "").strip().replace(" ", "")
+    if not re.fullmatch(r"[0-9A-Za-z]{4,10}", otp_v):
+        return JSONResponse(
+            {"ok": False, "message": "Код має містити 4-10 літер або цифр."}, status_code=400
+        )
+    job["code_attempts"] = attempts + 1
+    result = await vinted_login_flow.submit_login_code(chat_id, otp_v)
+    otp_v = ""
+    if result.get("ok"):
+        job["need_code"] = False
+        job["stage"] = "Код надіслано, чекаю відповіді Vinted…"
+        job["updated_at"] = time.time()
+        return JSONResponse({"ok": True, "message": "Код надіслано."})
+    messages = {
+        "no_login_running": "Вхід зараз не чекає на код. Дочекайтесь запиту.",
+        "bad_code": "Код має містити 4-10 літер або цифр.",
+        "agent_unreachable": "Mac недоступний. Спробуйте за хвилину.",
+    }
+    return JSONResponse(
+        {"ok": False, "message": messages.get(str(result.get("code")), "Не вдалося передати код на Mac.")},
+        status_code=502,
+    )
 
 
 import html as _html
