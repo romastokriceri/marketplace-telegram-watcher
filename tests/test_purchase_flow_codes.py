@@ -114,8 +114,12 @@ def test_second_click_after_failed_login_is_gated_without_mac_call(env):
     agent.set("POST", "/v1/prepare", 200, {"ok": False, "code": "login_required"})
     run_prep(env)
     calls = agent.count("/v1/prepare")
+    # Після reconcile-коміту повторний клік питає Mac лише про сесію (не про checkout).
+    agent.set("POST", "/v1/session/check", 200,
+              {"ok": True, "code": "ok", "logged_in": False})
     status, kw = run_prep(env)
     assert agent.count("/v1/prepare") == calls
+    assert agent.count("/v1/session/check") == 1
     assert status == purchase_intents.STATUS_AWAITING_CONFIRM
 
 
