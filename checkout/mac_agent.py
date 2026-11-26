@@ -1359,6 +1359,7 @@ class MacVintedAgent:
                 )
             self._arm_ttl(key)  # keep the window open for 3DS
             verdict, path = await _watch_after_pay(page)
+            await self._log_after_pay(page, checkout_id, verdict, path)
             if verdict == "confirmed":
                 return reply("order_confirmed", "Замовлення підтверджено.", ok=True, url_path=path, **known)
             if verdict == "three_ds":
@@ -1376,6 +1377,27 @@ class MacVintedAgent:
             )
         finally:
             lock.release()
+
+    async def _log_after_pay(self, page, checkout_id: str, verdict: str | None, path: str | None) -> None:
+        """Evidence for the operator after the one Pay click: did the page change at all?
+
+        Without URL rules the verdict stays ``None`` (pay_clicked_unverified) even when Vinted
+        accepted the order, so this line and the screenshot are what tells the two cases apart:
+        ``pay_button_still_visible=True`` on /checkout means the click did not go through.
+        Path only: no query, cookies, address or card data are printed.
+        """
+        still_visible = None
+        try:
+            if not page.is_closed():
+                still_visible = bool(await page.locator(_PAY_BUTTON_SEL).first.is_visible(timeout=500))
+        except Exception:
+            pass
+        shot = await self._screenshot(page, f"after-pay-{checkout_id}")
+        print(
+            f"[pay] after-click checkout={checkout_id} verdict={verdict} path={path} "
+            f"pay_button_still_visible={still_visible} screenshot={shot}",
+            flush=True,
+        )
 
     async def cancel(self, checkout_id: str) -> bool:
         """Close the parked checkout with this id. False if unknown or its profile is busy."""

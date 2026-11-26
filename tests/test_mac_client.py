@@ -177,6 +177,25 @@ def test_prepare_has_no_health_preflight(agent):
     assert [s[1] for s in agent.seen] == ["/v1/prepare"]
 
 
+def test_prepare_asks_the_agent_for_home_delivery_by_default(agent, monkeypatch):
+    monkeypatch.delenv("VINTED_CHECKOUT_DELIVERY", raising=False)
+    monkeypatch.setattr(mac_client, "setting", lambda name: {
+        "MAC_CHECKOUT_URL": mac_client.os.environ["MAC_CHECKOUT_URL"],
+        "MAC_AGENT_SECRET": SECRET,
+    }.get(name, ""))
+    agent.routes[("POST", "/v1/prepare")] = (200, {"ok": True, "code": "checkout_ready"}, 0)
+    mac_client.prepare("r1", "https://www.vinted.fr/items/1", "c1", "vinted.fr")
+    assert json.loads(agent.seen[-1][3])["delivery"] == "home"
+
+
+@pytest.mark.parametrize("value", ["keep", "none", "OFF"])
+def test_prepare_can_leave_vinteds_delivery_choice_alone(agent, monkeypatch, value):
+    monkeypatch.setenv("VINTED_CHECKOUT_DELIVERY", value)
+    agent.routes[("POST", "/v1/prepare")] = (200, {"ok": True, "code": "checkout_ready"}, 0)
+    mac_client.prepare("r1", "https://www.vinted.fr/items/1", "c1", "vinted.fr")
+    assert "delivery" not in json.loads(agent.seen[-1][3])
+
+
 def test_maybe_sent_distinguishes_refused_from_ambiguous(agent, monkeypatch):
     # 401: запит відхилено, нічого не виконано
     agent.routes[("POST", "/v1/pay/c1")] = (401, {"detail": "x"}, 0)

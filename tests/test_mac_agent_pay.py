@@ -375,6 +375,26 @@ def test_debug_line_shows_path_and_frame_hosts_but_never_the_query(monkeypatch, 
 # ---------------------------------------------------------------- маршрут
 
 
+def test_after_click_line_tells_whether_the_pay_button_is_still_there(monkeypatch, capsys):
+    real_click(monkeypatch)
+    page = PayPage(url="https://www.vinted.fr/checkout?transaction_id=SECRET123")
+    park(page)
+    r = pay()
+    out = capsys.readouterr().out
+    assert r.code == "pay_clicked_unverified"  # без правил вердикт не вигадується
+    assert "[pay] after-click" in out and "pay_button_still_visible=True" in out
+    assert "path=/checkout" in out and "SECRET123" not in out
+
+    page2 = PayPage()
+    page2.els[PAY_BTN] = FakeEl(on_click=lambda p: p.els.__setitem__(PAY_BTN, FakeEl(visible=False)))
+    park(page2, checkout_id="req-00000002")
+    pay("req-00000002")
+    assert "pay_button_still_visible=False" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- маршрут
+
+
 async def post(checkout_id=CID, body=None, secret=SECRET):
     transport = httpx.ASGITransport(app=mac_agent.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://agent") as client:

@@ -231,6 +231,20 @@ def session_check(account_id: str, domain: str) -> dict:
     )
 
 
+def delivery_wish() -> str | None:
+    """Який спосіб доставки сервер просить у Mac-агента під час prepare.
+
+    За замовчуванням ``home``: агент сам обирає й ПЕРЕВІРЯЄ «Ship to home» і не
+    паркує checkout, якщо вибір не підтверджено. Раніше сервер не передавав нічого,
+    і вибір залежав від MAC_AGENT_DELIVERY у scripts/mac_proxy.env на Mac.
+    ``VINTED_CHECKOUT_DELIVERY=keep`` лишає те, що Vinted запропонував сам.
+    """
+    raw = setting("VINTED_CHECKOUT_DELIVERY").strip().lower()
+    if raw in ("keep", "none", "off"):
+        return None
+    return raw or "home"
+
+
 def prepare(
     request_id: str, item_url: str, account_id: str, domain: str, *, timeout_s: float = 120
 ) -> dict:
@@ -241,17 +255,16 @@ def prepare(
     err = _check_account(account_id, domain)
     if err:
         return err
-    return _request(
-        "POST",
-        "/v1/prepare",
-        {
-            "request_id": request_id,
-            "item_url": item_url,
-            "account_id": account_id,
-            "domain": domain,
-        },
-        timeout=timeout_s,
-    )
+    body = {
+        "request_id": request_id,
+        "item_url": item_url,
+        "account_id": account_id,
+        "domain": domain,
+    }
+    wish = delivery_wish()
+    if wish:
+        body["delivery"] = wish
+    return _request("POST", "/v1/prepare", body, timeout=timeout_s)
 
 
 def pay(checkout_id: str, expected_total_cents: int, currency: str) -> dict:
