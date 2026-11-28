@@ -1,4 +1,4 @@
-"""Спільні фікстури: тести не залежать від справжнього .env (проксі, Gixen)."""
+"""Спільні фікстури: тести не залежать від справжнього .env/проксі."""
 import pytest
 
 _ISOLATED_ENV = (
@@ -7,7 +7,8 @@ _ISOLATED_ENV = (
     "VINTED_CONNECT_USE_PROXY",
     "VINTED_CONNECT_PROXY",
     "VINTED_PROXY_LIST_URL",
-    "GIXEN_MODE",
+    "EBAY_SNIPER_PROVIDER",
+    "BIDSLAMMER_API_KEY",
 )
 
 

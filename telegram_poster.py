@@ -10,7 +10,12 @@ from telegram.error import RetryAfter, TelegramError
 from telegram.request import HTTPXRequest
 
 from base import Item
-from seller_filters import parse_seller_rating
+from seller_filters import (
+    has_complete_vinted_seller_meta,
+    parse_account_created_ts,
+    parse_feedback_count,
+    parse_seller_rating,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -236,9 +241,27 @@ def build_caption(item: Item, tag: str | None = None) -> str:
     if listed:
         lines.append(listed)
     if (item.platform or "").lower() == "vinted":
-        rating = parse_seller_rating(getattr(item, "seller_meta", None))
+        meta = getattr(item, "seller_meta", None) or {}
+        rating = parse_seller_rating(meta)
+        fb_count = parse_feedback_count(meta)
+        created_ts = parse_account_created_ts(meta)
+        details: list[str] = []
+        if fb_count is not None:
+            details.append(f"{fb_count} відгуків")
+        if created_ts is not None:
+            age_years = max(0.0, (time.time() - created_ts) / (365.0 * 86400.0))
+            details.append(f"акаунт {age_years:.1f} р.")
         if rating is not None:
-            lines.append(f"Рейтинг продавця: {rating:.1f}/5 ⭐")
+            suffix = f" ({', '.join(details)})" if details else ""
+            lines.append(f"Рейтинг продавця: {rating:.1f}/5 ⭐{suffix}")
+        elif details:
+            lines.append(f"Продавець: {', '.join(details)}")
+        if has_complete_vinted_seller_meta(meta):
+            pass
+        elif rating is not None or fb_count is not None or created_ts is not None:
+            lines.append("⚠️ Профіль продавця перевірено частково")
+        else:
+            lines.append("⚠️ Профіль продавця не перевірено")
     if tag:
         lines.append(f"Tag: {tag}")
     if not _is_valid_item_url(item.url):
@@ -368,8 +391,8 @@ def build_action_button(
 
     if platform == "ebay":
         is_auction = (item.listing_type or "FIXED_PRICE").upper() == "AUCTION"
-        mode = os.getenv("GIXEN_MODE", "").strip().lower()
-        if is_auction and mode in {"api", "web"}:
+        provider = os.getenv("EBAY_SNIPER_PROVIDER", "").strip().lower()
+        if is_auction and provider == "bidslammer_api":
             return InlineKeyboardButton(
                 text="🎯 Снайпити",
                 callback_data=f"snipe:ask:{item.item_id}:{_ebay_marketplace_from_item(item)}",

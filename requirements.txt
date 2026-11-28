@@ -2,7 +2,6 @@ aiosqlite
 APScheduler
 beautifulsoup4
 httpx
-gixenpy
 pytest
 pytest-asyncio
 python-dotenv

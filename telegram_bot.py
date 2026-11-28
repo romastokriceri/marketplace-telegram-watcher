@@ -2852,12 +2852,25 @@ async def run_bot() -> None:
     await application.initialize()
     await application.start()
     await application.updater.start_polling()
+    status_monitor_task = None
+    if config.ebay_sniper_provider == "bidslammer_api":
+        from snipe_status_monitor import run as run_snipe_status_monitor
+
+        status_monitor_task = asyncio.create_task(
+            run_snipe_status_monitor(application, config), name="bidslammer-status-monitor"
+        )
     logger.info("Telegram bot polling started")
     try:
         await asyncio.Event().wait()
     except asyncio.CancelledError:
         logger.info("Telegram bot task cancelled — shutting down")
     finally:
+        if status_monitor_task is not None:
+            status_monitor_task.cancel()
+            try:
+                await status_monitor_task
+            except asyncio.CancelledError:
+                pass
         try:
             if application.updater.running:
                 await application.updater.stop()

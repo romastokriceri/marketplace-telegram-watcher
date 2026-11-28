@@ -190,7 +190,7 @@ async def test_ebay_parser_oauth():
             json={
                 "itemSummaries": [
                     {
-                        "itemId": "abc",
+                        "itemId": "123456789012",
                         "title": "Vintage Watch",
                         "itemWebUrl": "https://www.ebay.com/itm/abc",
                         "image": {"imageUrl": "https://img.test/abc.jpg"},
@@ -218,7 +218,7 @@ async def test_ebay_parser_oauth():
     assert items == [
         Item(
             platform="ebay",
-            item_id="abc",
+            item_id="123456789012",
             title="Vintage Watch",
             price=42.5,
             currency="USD",
@@ -707,10 +707,9 @@ def test_config_env_names(monkeypatch):
         "PURCHASE_INTENTS_DB_PATH",
         "SNIPES_DB_PATH",
         "SNIPE_DEFAULT_FIRE_OFFSET_MS",
-        "GIXEN_MODE",
-        "GIXEN_USERNAME",
-        "GIXEN_PASSWORD",
-        "GIXEN_MAX_BID_LIMIT",
+        "EBAY_SNIPER_PROVIDER",
+        "BIDSLAMMER_API_KEY",
+        "EBAY_SNIPER_MAX_BID_LIMIT",
         "ENABLE_BUY_BUTTON",
         "VINTED_PLAYWRIGHT_CATALOG",
         "VINTED_CHECKOUT_PREP",
@@ -773,10 +772,9 @@ def test_config_env_names(monkeypatch):
             "PURCHASE_INTENTS_DB_PATH": "data/purchase_intents.db",
             "SNIPES_DB_PATH": "data/snipes.db",
             "SNIPE_DEFAULT_FIRE_OFFSET_MS": "3000",
-            "GIXEN_MODE": "web",
-            "GIXEN_USERNAME": "test-user",
-            "GIXEN_PASSWORD": "",
-            "GIXEN_MAX_BID_LIMIT": "100",
+            "EBAY_SNIPER_PROVIDER": "bidslammer_api",
+            "BIDSLAMMER_API_KEY": "test-key",
+            "EBAY_SNIPER_MAX_BID_LIMIT": "100",
             "ENABLE_BUY_BUTTON": "1",
             "VINTED_PLAYWRIGHT_CATALOG": "1",
             "VINTED_CHECKOUT_PREP": "1",

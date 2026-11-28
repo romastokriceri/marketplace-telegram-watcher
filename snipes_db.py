@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -30,7 +31,7 @@ class Snipe:
     created_at: str
     marketplace: str = "de"
     source: str = "legacy"
-    gixen_status: str = ""
+    provider_status: str = ""
     error_code: str = ""
 
     def end_time_dt(self) -> datetime:
@@ -43,8 +44,18 @@ def _connect(db_path: str = DEFAULT_SNIPES_DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def _connection(db_path: str = DEFAULT_SNIPES_DB_PATH):
+    """Always close the SQLite handle (``Connection.__exit__`` does not)."""
+    conn = _connect(db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def init_db(db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS snipes (
@@ -60,7 +71,7 @@ def init_db(db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
                 result_text TEXT NOT NULL DEFAULT '',
                 marketplace TEXT NOT NULL DEFAULT 'de',
                 source TEXT NOT NULL DEFAULT 'legacy',
-                gixen_status TEXT NOT NULL DEFAULT '',
+                provider_status TEXT NOT NULL DEFAULT '',
                 error_code TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -82,13 +93,24 @@ def init_db(db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
             pass
         for name, definition in (
             ("source", "TEXT NOT NULL DEFAULT 'legacy'"),
-            ("gixen_status", "TEXT NOT NULL DEFAULT ''"),
+            ("provider_status", "TEXT NOT NULL DEFAULT ''"),
             ("error_code", "TEXT NOT NULL DEFAULT ''"),
         ):
             try:
                 conn.execute(f"ALTER TABLE snipes ADD COLUMN {name} {definition}")
             except sqlite3.OperationalError:
                 pass
+        # Databases created by the retired Gixen implementation used the
+        # provider-neutral value in a poorly named column. Preserve it during
+        # the one-way schema upgrade so active historic rows remain visible.
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(snipes)").fetchall()
+        }
+        if "gixen_status" in columns and "provider_status" in columns:
+            conn.execute(
+                "UPDATE snipes SET provider_status=gixen_status "
+                "WHERE provider_status='' AND gixen_status<>''"
+            )
         conn.commit()
 
 
@@ -104,7 +126,7 @@ def create_snipe(
     db_path: str = DEFAULT_SNIPES_DB_PATH,
 ) -> int:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         cursor = conn.execute(
             """
             INSERT INTO snipes
@@ -119,7 +141,7 @@ def create_snipe(
 
 def get_snipe(snipe_id: int, db_path: str = DEFAULT_SNIPES_DB_PATH) -> Snipe | None:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         row = conn.execute("SELECT * FROM snipes WHERE id = ?", (snipe_id,)).fetchone()
     return _from_row(row) if row else None
 
@@ -128,7 +150,7 @@ def get_snipes_for_owner(
     owner_chat_id: int, db_path: str = DEFAULT_SNIPES_DB_PATH
 ) -> list[Snipe]:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         rows = conn.execute(
             "SELECT * FROM snipes WHERE owner_chat_id = ? ORDER BY item_end_time",
             (owner_chat_id,),
@@ -150,7 +172,7 @@ def _get_due_snipes_sync(within_seconds: float, db_path: str) -> list[Snipe]:
     cutoff = datetime.fromtimestamp(
         time.time() + within_seconds, tz=timezone.utc
     ).isoformat()
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT * FROM snipes
@@ -164,7 +186,7 @@ def _get_due_snipes_sync(within_seconds: float, db_path: str) -> list[Snipe]:
 
 def get_all_pending(db_path: str = DEFAULT_SNIPES_DB_PATH) -> list[Snipe]:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT * FROM snipes
@@ -187,7 +209,7 @@ def set_status(
     db_path: str = DEFAULT_SNIPES_DB_PATH,
 ) -> None:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         conn.execute(
             "UPDATE snipes SET status = ?, result_text = ? WHERE id = ?",
             (status, result_text, snipe_id),
@@ -200,7 +222,7 @@ def update_end_time(
 ) -> None:
     """Продавець іноді продовжує лістинг — плановик звіряє це перед пострілом."""
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         conn.execute(
             "UPDATE snipes SET item_end_time = ? WHERE id = ?",
             (item_end_time, snipe_id),
@@ -213,7 +235,7 @@ def cancel_snipe(
 ) -> bool:
     """Скасовує, лише якщо снайп належить owner_chat_id і ще pending."""
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         cursor = conn.execute(
             """
             UPDATE snipes SET status = ?
@@ -240,81 +262,147 @@ def _from_row(row: sqlite3.Row) -> Snipe:
         created_at=str(row["created_at"]),
         marketplace=str(row["marketplace"]) if row["marketplace"] else "de",
         source=str(row["source"]) if "source" in row.keys() else "legacy",
-        gixen_status=str(row["gixen_status"]) if "gixen_status" in row.keys() else "",
+        provider_status=(
+            str(row["provider_status"])
+            if "provider_status" in row.keys()
+            else str(row["gixen_status"]) if "gixen_status" in row.keys() else ""
+        ),
         error_code=str(row["error_code"]) if "error_code" in row.keys() else "",
     )
 
 
-def get_active_gixen_snipe(item_id: str, db_path: str = DEFAULT_SNIPES_DB_PATH) -> Snipe | None:
+def get_active_provider_snipe(item_id: str, provider: str, db_path: str = DEFAULT_SNIPES_DB_PATH) -> Snipe | None:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM snipes WHERE source='gixen' AND item_id=? AND status IN ('pending','scheduled') ORDER BY id DESC LIMIT 1",
-            (item_id,),
+            "SELECT * FROM snipes WHERE source=? AND item_id=? AND status IN ('pending','scheduled') ORDER BY id DESC LIMIT 1",
+            (provider, item_id),
         ).fetchone()
     return _from_row(row) if row else None
 
 
-def create_gixen_pending(
+def create_provider_pending(
     owner_chat_id: int, item_id: str, title: str, max_bid: Decimal,
-    fire_offset_ms: int, marketplace: str, db_path: str = DEFAULT_SNIPES_DB_PATH,
+    fire_offset_ms: int, marketplace: str, provider: str,
+    db_path: str = DEFAULT_SNIPES_DB_PATH,
 ) -> tuple[int | None, Snipe | None]:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
-            "SELECT * FROM snipes WHERE source='gixen' AND item_id=? AND status IN ('pending','scheduled') ORDER BY id DESC LIMIT 1",
-            (item_id,),
+            "SELECT * FROM snipes WHERE source=? AND item_id=? AND status IN ('pending','scheduled') ORDER BY id DESC LIMIT 1",
+            (provider, item_id),
         ).fetchone()
         if existing:
             return None, _from_row(existing)
         cursor = conn.execute(
-            "INSERT INTO snipes (owner_chat_id,item_id,title,max_bid,currency,item_end_time,fire_offset_ms,status,marketplace,source) VALUES (?,?,?,?,?,'',?,'pending',?,'gixen')",
-            (owner_chat_id,item_id,title,float(max_bid),'EUR',fire_offset_ms,marketplace),
+            "INSERT INTO snipes (owner_chat_id,item_id,title,max_bid,currency,item_end_time,fire_offset_ms,status,marketplace,source) VALUES (?,?,?,?,?,'',?,'pending',?,?)",
+            (owner_chat_id, item_id, title, float(max_bid), 'EUR', fire_offset_ms, marketplace, provider),
         )
         conn.commit()
         return int(cursor.lastrowid), None
 
 
-def set_gixen_result(
-    snipe_id: int, status: str, gixen_status: str = "", error_code: str = "",
+def set_provider_result(
+    snipe_id: int, status: str, provider_status: str, error_code: str,
+    provider: str, db_path: str = DEFAULT_SNIPES_DB_PATH,
+    expected_status: str | None = None,
+) -> bool:
+    """Write a provider outcome. With ``expected_status`` the row is only
+    touched if it still has that status (guards against a user cancelling
+    while the monitor was waiting on the network). Returns True if updated."""
+    init_db(db_path)
+    sql = "UPDATE snipes SET status=?,provider_status=?,error_code=? WHERE id=? AND source=?"
+    args: list = [status, provider_status, error_code, snipe_id, provider]
+    if expected_status is not None:
+        sql += " AND status=?"
+        args.append(expected_status)
+    with _connection(db_path) as conn:
+        cur = conn.execute(sql, args)
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def update_provider_bid(
+    snipe_id: int, max_bid: Decimal, provider: str,
     db_path: str = DEFAULT_SNIPES_DB_PATH,
 ) -> None:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         conn.execute(
-            "UPDATE snipes SET status=?,gixen_status=?,error_code=? WHERE id=? AND source='gixen'",
-            (status,gixen_status,error_code,snipe_id),
+            "UPDATE snipes SET max_bid=?,status='scheduled',error_code='' WHERE id=? AND source=?",
+            (float(max_bid), snipe_id, provider),
         )
         conn.commit()
 
 
-def update_gixen_bid(snipe_id: int, max_bid: Decimal, db_path: str = DEFAULT_SNIPES_DB_PATH) -> None:
+def cancel_provider_snipe(
+    snipe_id: int, owner_chat_id: int, provider: str,
+    db_path: str = DEFAULT_SNIPES_DB_PATH,
+) -> bool:
     init_db(db_path)
-    with _connect(db_path) as conn:
-        conn.execute(
-            "UPDATE snipes SET max_bid=?,status='scheduled',error_code='' WHERE id=? AND source='gixen'",
-            (float(max_bid),snipe_id),
-        )
-        conn.commit()
-
-
-def cancel_gixen_snipe(snipe_id: int, owner_chat_id: int, db_path: str = DEFAULT_SNIPES_DB_PATH) -> bool:
-    init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         cur = conn.execute(
-            "UPDATE snipes SET status='cancelled' WHERE id=? AND owner_chat_id=? AND source='gixen' AND status IN ('pending','scheduled')",
-            (snipe_id,owner_chat_id),
+            "UPDATE snipes SET status='cancelled' WHERE id=? AND owner_chat_id=? AND source=? AND status IN ('pending','scheduled')",
+            (snipe_id, owner_chat_id, provider),
         )
         conn.commit()
         return cur.rowcount > 0
 
 
-def get_gixen_snipes_for_owner(owner_chat_id: int, db_path: str = DEFAULT_SNIPES_DB_PATH) -> list[Snipe]:
+def get_provider_snipes_for_owner(
+    owner_chat_id: int, provider: str, db_path: str = DEFAULT_SNIPES_DB_PATH,
+) -> list[Snipe]:
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with _connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM snipes WHERE owner_chat_id=? AND source='gixen' AND status IN ('pending','scheduled') ORDER BY id DESC",
-            (owner_chat_id,),
+            "SELECT * FROM snipes WHERE owner_chat_id=? AND source=? AND status IN ('pending','scheduled') ORDER BY id DESC",
+            (owner_chat_id, provider),
         ).fetchall()
     return [_from_row(row) for row in rows]
+
+
+def get_scheduled_provider_snipes(
+    provider: str, db_path: str = DEFAULT_SNIPES_DB_PATH,
+) -> list[Snipe]:
+    init_db(db_path)
+    with _connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM snipes WHERE source=? AND status='scheduled' ORDER BY id ASC",
+            (provider,),
+        ).fetchall()
+    return [_from_row(row) for row in rows]
+
+
+def get_stale_provider_snipes(
+    provider: str, owner_chat_id: int | None = None,
+    db_path: str = DEFAULT_SNIPES_DB_PATH,
+) -> list[Snipe]:
+    """Rows left by a crash (``fail_pending``) whose provider state is unknown."""
+    init_db(db_path)
+    sql = "SELECT * FROM snipes WHERE source=? AND status='error' AND error_code='StalePending'"
+    args: list = [provider]
+    if owner_chat_id is not None:
+        sql += " AND owner_chat_id=?"
+        args.append(owner_chat_id)
+    with _connection(db_path) as conn:
+        rows = conn.execute(sql + " ORDER BY id ASC", args).fetchall()
+    return [_from_row(row) for row in rows]
+
+
+def fail_pending(provider: str, db_path: str = DEFAULT_SNIPES_DB_PATH) -> int:
+    """Turn leftover 'pending' rows of a provider into 'error'.
+
+    Call only at process start, when no provider call can be in flight.
+    Returns the number of rows changed. The provider may still hold a live
+    snipe for such a row, so the error text tells the user to check it.
+    """
+    init_db(db_path)
+    with _connection(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE snipes SET status='error', error_code='StalePending' "
+            "WHERE source=? AND status='pending'",
+            (provider,),
+        )
+        conn.commit()
+        return cur.rowcount

@@ -29,7 +29,7 @@ def test_snipe_ask_regex_accepts_legacy_and_browse():
     assert SNIPE_ASK_RE.match("snipe:ask:v1|267790049515|0:us")  # not «Невідома»
 
 
-def test_auction_button_requires_gixen_mode(monkeypatch):
+def test_auction_button_requires_bidslammer_provider(monkeypatch):
     item = Item(
         platform="ebay",
         item_id="v1|267790049515|0",
@@ -40,10 +40,10 @@ def test_auction_button_requires_gixen_mode(monkeypatch):
         image_url="",
         listing_type="AUCTION",
     )
-    monkeypatch.delenv("GIXEN_MODE", raising=False)
+    monkeypatch.delenv("EBAY_SNIPER_PROVIDER", raising=False)
     btn = build_action_button(item, enabled=True)
     assert btn is None
-    monkeypatch.setenv("GIXEN_MODE", "web")
+    monkeypatch.setenv("EBAY_SNIPER_PROVIDER", "bidslammer_api")
     btn = build_action_button(item, enabled=True)
     assert btn is not None and btn.text == "🎯 Снайпити"
     assert btn.callback_data.startswith("snipe:ask:")
@@ -57,7 +57,7 @@ def test_snipe_handlers_not_registered_without_feature_gate():
     class App:
         def __init__(self, mode, enabled):
             self.bot_data = {"config": SimpleNamespace(
-                gixen_mode=mode,
+                ebay_sniper_provider=mode,
                 enable_buy_button=enabled,
                 snipes_db_path=":memory:",
             )}
@@ -66,7 +66,7 @@ def test_snipe_handlers_not_registered_without_feature_gate():
         def add_handler(self, handler, **kwargs):
             self.handlers.append(handler)
 
-    for app in (App("", True), App("web", False)):
+    for app in (App("", True), App("bidslammer_api", False)):
         register(app)
         assert app.handlers == []
 

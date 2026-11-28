@@ -96,10 +96,10 @@ class Config:
     startup_seed_dedupe: bool
     # Не постити лоти старші за N хвилин (за published_at_ts). 0 = вимкнено.
     item_max_age_minutes: int  # inline «Придбати зараз» / «Написати продавцю»
-    gixen_mode: str = ""
-    gixen_username: str = ""
-    gixen_password: str = ""
-    gixen_max_bid_limit: Decimal = Decimal("0")
+    # Official third-party sniper integration.
+    ebay_sniper_provider: str = ""
+    bidslammer_api_key: str = ""
+    ebay_sniper_max_bid_limit: Decimal = Decimal("0")
     # OmniRouter is the only active remote LLM gateway. The openrouter_* fields
     # above remain as constructor compatibility for existing local callers.
     omnirouter_api_key: str = ""
@@ -110,20 +110,13 @@ class Config:
 
 
 def load_config() -> Config:
-    raw_bid_limit = os.getenv("GIXEN_MAX_BID_LIMIT", "").strip()
-    if not raw_bid_limit:
-        gixen_max_bid_limit = DEFAULT_MAX_BID_LIMIT
-        logger.warning(
-            "GIXEN_MAX_BID_LIMIT is empty; using DEFAULT_MAX_BID_LIMIT=%s",
-            DEFAULT_MAX_BID_LIMIT,
-        )
-    else:
-        try:
-            gixen_max_bid_limit = Decimal(raw_bid_limit)
-        except InvalidOperation as exc:
-            raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal") from exc
-        if not gixen_max_bid_limit.is_finite() or gixen_max_bid_limit <= 0:
-            raise ValueError("GIXEN_MAX_BID_LIMIT must be a positive decimal")
+    raw_provider_bid_limit = os.getenv("EBAY_SNIPER_MAX_BID_LIMIT", "").strip()
+    try:
+        provider_bid_limit = Decimal(raw_provider_bid_limit or DEFAULT_MAX_BID_LIMIT)
+    except InvalidOperation as exc:
+        raise ValueError("EBAY_SNIPER_MAX_BID_LIMIT must be a positive decimal") from exc
+    if not provider_bid_limit.is_finite() or provider_bid_limit <= 0:
+        raise ValueError("EBAY_SNIPER_MAX_BID_LIMIT must be a positive decimal")
     ai_model = os.getenv("AI_MODEL", "auto").strip() or "auto"
     configured_models = _parse_model_list(
         os.getenv("AI_MODELS", "") or os.getenv("OMNIROUTER_MODELS", "")
@@ -206,10 +199,9 @@ def load_config() -> Config:
         enable_buy_button=_bool_env(os.getenv("ENABLE_BUY_BUTTON", "1")),
         startup_seed_dedupe=_bool_env(os.getenv("STARTUP_SEED_DEDUPE", "1")),
         item_max_age_minutes=int(os.getenv("ITEM_MAX_AGE_MINUTES", "5")),
-        gixen_mode=os.getenv("GIXEN_MODE", "").strip().lower(),
-        gixen_username=os.getenv("GIXEN_USERNAME", ""),
-        gixen_password=os.getenv("GIXEN_PASSWORD", ""),
-        gixen_max_bid_limit=gixen_max_bid_limit,
+        ebay_sniper_provider=os.getenv("EBAY_SNIPER_PROVIDER", "").strip().lower(),
+        bidslammer_api_key=os.getenv("BIDSLAMMER_API_KEY", "").strip(),
+        ebay_sniper_max_bid_limit=provider_bid_limit,
         omnirouter_api_key=omnirouter_api_key,
         omnirouter_base_url=omnirouter_base_url,
         omnirouter_models=omnirouter_models,

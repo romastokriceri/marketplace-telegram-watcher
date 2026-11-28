@@ -201,6 +201,6 @@ import pytest as _pytest
 
 
 @_pytest.fixture(autouse=True)
-def _no_gixen_mode(monkeypatch):
-    """Тести кнопок не залежать від GIXEN_MODE зі справжнього .env."""
-    monkeypatch.delenv("GIXEN_MODE", raising=False)
+def _no_sniper_provider(monkeypatch):
+    """Тести кнопок не залежать від sniper provider зі справжнього .env."""
+    monkeypatch.delenv("EBAY_SNIPER_PROVIDER", raising=False)

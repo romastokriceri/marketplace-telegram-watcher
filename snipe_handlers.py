@@ -328,7 +328,7 @@ async def snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def _ask_max_bid(message, context, pending: dict, prompt: str | None = None) -> None:
     context.user_data[AWAITING_SNIPE_KEY] = pending
-    limit = context.application.bot_data["config"].gixen_max_bid_limit
+    limit = context.application.bot_data["config"].ebay_sniper_max_bid_limit
     await message.reply_text(prompt or f"Введи максимальну ставку в € (до {limit} €).")
 
 
@@ -339,7 +339,7 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if user is None:
         return
     config: Config = context.application.bot_data["config"]
-    if config.gixen_mode not in {"api", "web"} or not config.enable_buy_button:
+    if config.ebay_sniper_provider != "bidslammer_api" or not config.enable_buy_button:
         return
     match = SNIPE_ASK_RE.match(query.data or "")
     if not match:
@@ -349,7 +349,9 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     item_id = normalize_ebay_item_id(match.group(1)) or match.group(1)
     title_source = (query.message.caption or query.message.text or "").splitlines()
     title = title_source[0].strip() if title_source else item_id
-    existing = snipes_db.get_active_gixen_snipe(item_id, config.snipes_db_path)
+    existing = snipes_db.get_active_provider_snipe(
+        item_id, "bidslammer", config.snipes_db_path
+    )
     pending = {
         "item_id": item_id,
         "title": title,
@@ -357,12 +359,19 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "owner_chat_id": user.chat_id,
         "attempts": 0,
     }
+    if existing and existing.status == "pending":
+        # The first add is still in flight: it is not editable yet.
+        await query.message.reply_text(
+            "Снайп для цього лота ще створюється. Зачекай хвилину й натисни ще раз."
+        )
+        return
     if existing:
         pending["edit_snipe_id"] = existing.id
+        pending["previous_bid"] = str(existing.max_bid)
         await _ask_max_bid(
             query.message, context, pending,
             f"Для цього лота вже є снайп з max {existing.max_bid:.2f} €. "
-            f"Введи нову максимальну ставку (до {config.gixen_max_bid_limit} €).",
+            f"Введи нову максимальну ставку (до {config.ebay_sniper_max_bid_limit} €).",
         )
     else:
         await _ask_max_bid(query.message, context, pending)
@@ -377,7 +386,7 @@ async def snipe_amount_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     config: Config = context.application.bot_data["config"]
     try:
-        bid = parse_max_bid(update.effective_message.text or "", config.gixen_max_bid_limit)
+        bid = parse_max_bid(update.effective_message.text or "", config.ebay_sniper_max_bid_limit)
     except ValueError as exc:
         pending["attempts"] = int(pending.get("attempts", 0)) + 1
         if pending["attempts"] >= MAX_BID_ATTEMPTS:
@@ -418,21 +427,51 @@ async def snipe_confirm_callback(update: Update, context: ContextTypes.DEFAULT_T
     if user is None:
         return
     config: Config = context.application.bot_data["config"]
-    from snipe import gixen_adapter as adapter
+    from snipe import bidslammer_adapter as adapter
     bid = pending["max_bid"]
     edit_id = pending.get("edit_snipe_id")
     if edit_id:
-        result = await asyncio.to_thread(adapter.edit, pending["item_id"], bid)
-        if result.ok:
-            snipes_db.update_gixen_bid(edit_id, bid, config.snipes_db_path)
-            reply = f"Max bid змінено: {escape(pending['title'])}, {bid:.2f} €."
-        else:
-            reply = _gixen_error_message(result.error_code)
+        previous = pending.get("previous_bid")
+        try:
+            result = await asyncio.to_thread(
+                adapter.edit, pending["item_id"], bid,
+                _bidslammer_delay_seconds(config),
+                Decimal(previous) if previous is not None else None,
+            )
+        except ValueError as exc:  # rejected locally, nothing was deleted
+            context.user_data.pop(AWAITING_SNIPE_KEY, None)
+            await query.message.reply_text(f"Зміну не виконано: {exc}. Старий снайп не чіпали.")
+            return
+        title = escape(pending["title"])
+        if result.state == adapter.EDIT_UPDATED:
+            snipes_db.update_provider_bid(edit_id, bid, "bidslammer", config.snipes_db_path)
+            reply = f"Max bid змінено: {title}, {bid:.2f} €."
+        elif result.state in (adapter.EDIT_UNCHANGED, adapter.EDIT_RESTORED):
+            # DB keeps the old max_bid: it matches what is live at BidSlammer.
+            reply = (
+                f"Нову ставку не прийнято, лишився старий снайп "
+                f"({title}, max {float(previous or 0):.2f} €). "
+                + _provider_error_message(result.error_code, result.message)
+            )
+        elif result.state == adapter.EDIT_LOST:
+            snipes_db.set_provider_result(
+                edit_id, "error", result.status, "SnipeLost",
+                "bidslammer", config.snipes_db_path,
+            )
+            reply = (
+                f"⚠️ Снайп для {title} зараз НЕ активний: стару ставку видалено, "
+                "а нову BidSlammer не прийняв. Постав снайп заново."
+            )
+        else:  # EDIT_UNKNOWN: do not guess, step 2 (reconcile) will settle it
+            reply = (
+                f"⚠️ Не вдалося підтвердити стан снайпу для {title}. "
+                "Перевір Dashboard BidSlammer, перш ніж покладатися на нього."
+            )
     else:
         offset_ms = config.snipe_default_fire_offset_ms
-        snipe_id, existing = snipes_db.create_gixen_pending(
+        snipe_id, existing = snipes_db.create_provider_pending(
             int(pending["owner_chat_id"]), pending["item_id"], pending["title"],
-            bid, offset_ms, pending["marketplace"], config.snipes_db_path,
+            bid, offset_ms, pending["marketplace"], "bidslammer", config.snipes_db_path,
         )
         if existing:
             context.user_data.pop(AWAITING_SNIPE_KEY, None)
@@ -441,33 +480,70 @@ async def snipe_confirm_callback(update: Update, context: ContextTypes.DEFAULT_T
                 "Відкрий /snipes, щоб змінити max bid."
             )
             return
+        delay = _bidslammer_delay_seconds(config)
         result = await asyncio.to_thread(
-            adapter.add, pending["item_id"], bid, max(1, offset_ms // 1000)
+            _add_and_record, snipe_id, pending["item_id"], bid, delay, config.snipes_db_path
         )
         if result.ok:
-            snipes_db.set_gixen_result(
-                snipe_id, "scheduled", result.gixen_status, "", config.snipes_db_path
-            )
             reply = (
                 f"Снайп поставлено: {escape(pending['title'])}, max {bid:.2f} €. "
-                f"Спрацює за {offset_ms // 1000} с до кінця."
+                f"BidSlammer підтвердив ставку. Lead time: {delay} с."
             )
         else:
-            snipes_db.set_gixen_result(
-                snipe_id, "error", result.gixen_status, result.error_code or "Parse",
-                config.snipes_db_path,
-            )
-            reply = _gixen_error_message(result.error_code)
+            reply = _provider_error_message(result.error_code, result.message)
     context.user_data.pop(AWAITING_SNIPE_KEY, None)
     await query.message.reply_text(reply)
 
 
-def _gixen_error_message(code: str | None) -> str:
+def _bidslammer_delay_seconds(config: Config) -> int:
+    """BidSlammer API only permits lead time 1..15 seconds."""
+    return min(15, max(1, int(config.snipe_default_fire_offset_ms // 1000)))
+
+
+def _add_and_record(
+    snipe_id: int, item_id: str, bid: Decimal, delay: int, db_path: str,
+):
+    """Run adapter.add and always leave the pending row in a final state.
+
+    Any exception from the adapter becomes an ``error`` row, so a 'pending'
+    row can never block the lot. ``expected_status='pending'`` keeps a
+    cancellation that happened meanwhile from being overwritten.
+    """
+    from snipe import bidslammer_adapter as adapter
+
+    try:
+        result = adapter.add(item_id, bid, delay)
+    except Exception as exc:  # noqa: BLE001 - must never leave a pending row
+        # Log only the exception type: its text may contain request details.
+        logger.error("BidSlammer add crashed item=%s snipe=%s type=%s",
+                     item_id, snipe_id, type(exc).__name__)
+        result = adapter.SnipeResult(False, "error", "ProviderRejected", "")
+    if result.ok:
+        snipes_db.set_provider_result(
+            snipe_id, "scheduled", result.status, "", "bidslammer",
+            db_path, expected_status="pending",
+        )
+    else:
+        snipes_db.set_provider_result(
+            snipe_id, "error", result.status, result.error_code or "ProviderRejected",
+            "bidslammer", db_path, expected_status="pending",
+        )
+    return result
+
+
+def _provider_error_message(code: str | None, detail: str = "") -> str:
     if code == "AuthFailed":
-        return "Не вдалося увійти в Gixen. Перевір налаштування акаунта й спробуй пізніше."
+        return "BidSlammer відхилив API-ключ. Відкрий Preferences → API і перевір Power Pack та ключ."
     if code == "Network":
-        return "Gixen тимчасово недоступний. Спробуй ще раз пізніше."
-    return "Gixen не підтвердив цю дію. Перевір снайп у /snipes або спробуй пізніше."
+        return "BidSlammer тимчасово недоступний. Ставку не створено — спробуй ще раз."
+    if code == "BidTooLow":
+        return "BidSlammer відхилив ставку: вона нижча за мінімально допустиму."
+    if code == "ItemEnded":
+        return "BidSlammer повідомив, що аукціон уже завершився."
+    if code == "RateLimited":
+        return "BidSlammer тимчасово обмежив API. Ставку не створено."
+    suffix = f" Деталі: {escape(detail)}" if detail else ""
+    return "BidSlammer не підтвердив створення ставки. Перевір /snipes або Dashboard." + suffix
 
 
 async def snipe_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -478,15 +554,19 @@ async def snipe_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     config: Config = context.application.bot_data["config"]
     raw_id = (query.data or "").rsplit(":", 1)[-1]
-    snipe = next((s for s in snipes_db.get_gixen_snipes_for_owner(user.chat_id, config.snipes_db_path) if str(s.id) == raw_id), None)
+    snipe = next((s for s in snipes_db.get_provider_snipes_for_owner(user.chat_id, "bidslammer", config.snipes_db_path) if str(s.id) == raw_id), None)
     if not snipe:
         await query.message.reply_text("Активний снайп не знайдено.")
+        return
+    if snipe.status != "scheduled":
+        await query.message.reply_text("Снайп ще створюється. Змінити max bid можна, коли він стане активним.")
         return
     await _ask_max_bid(query.message, context, {
         "item_id": snipe.item_id, "title": snipe.title or snipe.item_id,
         "marketplace": snipe.marketplace, "owner_chat_id": user.chat_id,
-        "edit_snipe_id": snipe.id, "attempts": 0,
-    }, f"Введи новий max bid для {snipe.title or snipe.item_id} (до {config.gixen_max_bid_limit} €).")
+        "edit_snipe_id": snipe.id, "previous_bid": str(snipe.max_bid),
+        "attempts": 0,
+    }, f"Введи новий max bid для {snipe.title or snipe.item_id} (до {config.ebay_sniper_max_bid_limit} €).")
 
 
 async def snipe_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -497,17 +577,17 @@ async def snipe_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
     config: Config = context.application.bot_data["config"]
     raw_id = (query.data or "").rsplit(":", 1)[-1]
-    snipe = next((s for s in snipes_db.get_gixen_snipes_for_owner(user.chat_id, config.snipes_db_path) if str(s.id) == raw_id), None)
+    snipe = next((s for s in snipes_db.get_provider_snipes_for_owner(user.chat_id, "bidslammer", config.snipes_db_path) if str(s.id) == raw_id), None)
     if not snipe:
         await query.message.reply_text("Активний снайп не знайдено.")
         return
-    from snipe import gixen_adapter as adapter
+    from snipe import bidslammer_adapter as adapter
     result = await asyncio.to_thread(adapter.remove, snipe.item_id)
     if result.ok:
-        snipes_db.cancel_gixen_snipe(snipe.id, user.chat_id, config.snipes_db_path)
+        snipes_db.cancel_provider_snipe(snipe.id, user.chat_id, "bidslammer", config.snipes_db_path)
         await query.message.reply_text(f"Снайп {snipe.item_id} скасовано.")
     else:
-        await query.message.reply_text(_gixen_error_message(result.error_code))
+        await query.message.reply_text(_provider_error_message(result.error_code, result.message))
 
 
 async def snipes_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -515,19 +595,34 @@ async def snipes_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     if user is None:
         return
     config: Config = context.application.bot_data["config"]
-    snipes = snipes_db.get_gixen_snipes_for_owner(user.chat_id, config.snipes_db_path)
-    if not snipes:
-        await update.effective_message.reply_text("Немає активних снайпів Gixen.")
+    snipes = snipes_db.get_provider_snipes_for_owner(user.chat_id, "bidslammer", config.snipes_db_path)
+    stale = snipes_db.get_stale_provider_snipes("bidslammer", user.chat_id, config.snipes_db_path)
+    if not snipes and not stale:
+        await update.effective_message.reply_text("Немає активних снайпів BidSlammer.")
         return
     rows = []
     lines = []
     for snipe in snipes:
-        lines.append(f"🎯 {snipe.title or snipe.item_id} · max {snipe.max_bid:.2f} €")
+        label = snipe.title or snipe.item_id
+        if snipe.status == "pending":
+            # No buttons while the first add is in flight (edit/cancel would race it).
+            lines.append(f"⏳ {label} · max {snipe.max_bid:.2f} € · ще створюється")
+            continue
+        lines.append(f"🎯 {label} · max {snipe.max_bid:.2f} €")
         rows.append([
             InlineKeyboardButton("Змінити max bid", callback_data=f"snipe:edit:{snipe.id}"),
             InlineKeyboardButton("Скасувати", callback_data=f"snipe:cancel:{snipe.id}"),
         ])
-    await update.effective_message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+    for snipe in stale:
+        lines.append(
+            f"⚠️ {snipe.title or snipe.item_id} · max {snipe.max_bid:.2f} € · "
+            "стан невідомий (після збою бот не підтвердив ставку). "
+            "Бот перевірить у BidSlammer сам; можеш й своє перевірити у Dashboard."
+        )
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+    )
 
 
 async def cancel_snipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -552,9 +647,14 @@ async def cancel_snipe_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
 def register(application) -> None:
     config = application.bot_data["config"]
-    if config.gixen_mode not in {"api", "web"} or not config.enable_buy_button:
+    if config.ebay_sniper_provider != "bidslammer_api" or not config.enable_buy_button:
         return
     snipes_db.init_db(config.snipes_db_path)
+    # Nothing can be in flight right after start, so any leftover 'pending'
+    # row is from a crash and must not keep blocking its lot.
+    stale = snipes_db.fail_pending("bidslammer", config.snipes_db_path)
+    if stale:
+        logger.warning("Marked %s stale BidSlammer pending snipe(s) as error", stale)
     application.add_handler(CommandHandler("snipes", snipes_list_command))
     application.add_handler(CallbackQueryHandler(snipe_ask_callback, pattern=r"^snipe:ask:"))
     application.add_handler(CallbackQueryHandler(snipe_confirm_callback, pattern=r"^snipe:confirm:"))
