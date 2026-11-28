@@ -24,7 +24,16 @@ from bs4 import BeautifulSoup
 from requests.exceptions import RequestException
 
 from base import Item, Parser
+from seller_filters import (
+    extract_vinted_member_since,
+    has_complete_vinted_seller_meta,
+    parse_account_created_ts,
+    parse_feedback_count,
+    parse_seller_rating,
+    _truthy_default_on,
+)
 from vinted_extractors import extract_field
+from vinted_seller_cache import VintedSellerCache
 
 
 logger = logging.getLogger(__name__)
@@ -438,7 +447,7 @@ class VintedParser(Parser):
             return 0
 
     def _is_cooling(self, domain: str) -> bool:
-        until = self._blocked_until.get(domain, 0.0)
+        until = (getattr(self, "_blocked_until", None) or {}).get(domain, 0.0)
         now = time.monotonic()
         if now >= until:
             return False
@@ -1410,8 +1419,8 @@ class VintedParser(Parser):
 
     @classmethod
     def extract_embedded_catalog_items(cls, html: str) -> list[dict]:
-        """Шукає масиви items у SSR (Next/JSON blobs) — багатші за ItemBox."""
-        if not html or '"items"' not in html:
+        """Шукає масиви items у SSR (Next/JSON blobs + Flight) — багатші за ItemBox."""
+        if not html or ('"items"' not in html and '\\"items\\"' not in html):
             return []
         candidates: list[dict] = []
         seen: set[str] = set()
@@ -1476,19 +1485,25 @@ class VintedParser(Parser):
             if candidates:
                 return candidates
 
-        # Sliding raw_decode на "items":[
+        # Sliding raw_decode на "items":[ (у сирому HTML і в Flight-чанках)
         dec = json.JSONDecoder()
-        for m in re.finditer(r'"items"\s*:\s*\[', html):
-            start = m.end() - 1
-            chunk = html[start : start + 2_000_000]
-            try:
-                arr, _ = dec.raw_decode(chunk)
-            except (ValueError, TypeError):
-                continue
-            if isinstance(arr, list) and arr and isinstance(arr[0], dict) and "id" in arr[0]:
-                _take(arr)
-                if len(candidates) >= 5:
-                    break
+        sources = [html]
+        if "__next_f" in html:
+            sources.extend(cls._iter_flight_chunks(html))
+        for src in sources:
+            for m in re.finditer(r'"items"\s*:\s*\[', src):
+                start = m.end() - 1
+                chunk = src[start : start + 2_000_000]
+                try:
+                    arr, _ = dec.raw_decode(chunk)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(arr, list) and arr and isinstance(arr[0], dict) and "id" in arr[0]:
+                    _take(arr)
+                    if len(candidates) >= 5:
+                        break
+            if candidates:
+                break
         return candidates
 
     def _catalog_html_via_playwright(self, catalog_url: str, domain: str) -> str:
@@ -1852,12 +1867,16 @@ class VintedParser(Parser):
     def _seller_meta(raw: dict) -> dict:
         user = raw.get("user")
         if not isinstance(user, dict):
+            user = raw.get("seller")
+        if not isinstance(user, dict):
             return {}
         keys_of_interest = (
             "id",
             "login",
             "feedback_count",
             "positive_feedback_count",
+            "neutral_feedback_count",
+            "negative_feedback_count",
             "feedback_reputation",
             "feedback_rating",
             "feedback_score",
@@ -1868,8 +1887,13 @@ class VintedParser(Parser):
             "reputation",
             "created_at",
             "created_at_ts",
+            "account_created_ts",
+            "member_since",
             "item_count",
             "is_account_banned",
+            "is_deleted",
+            "verification",
+            "business",
         )
         meta = {k: user.get(k) for k in keys_of_interest if k in user}
         meta["_user_keys"] = sorted(user.keys())
@@ -1943,27 +1967,121 @@ class VintedParser(Parser):
             seller_meta={k: v for k, v in seller_meta.items() if k != "_user_keys"},
         )
 
-    async def fetch_detail(self, item: Item) -> Item:
-        """Збагачує HTML-лоти (published_at / seller_meta) з деталки.
+    def _get_seller_cache(self) -> VintedSellerCache:
+        cache = getattr(self, "_seller_cache", None)
+        if cache is None:
+            cache = VintedSellerCache()
+            self._seller_cache = cache
+        return cache
 
-        Увімкнено за замовчуванням (VINTED_HTML_ENRICH=1). Не чіпає лоти,
-        у яких метадані вже є (API / embedded JSON).
-        Якщо є published_at — seller не блокує постинг (VINTED_HTML_ENRICH_NEED_SELLER=0).
+    def _domain_for_item(self, item: Item) -> str:
+        url = item.url or ""
+        for code, host in self.DOMAIN_HOSTS.items():
+            if host in url:
+                return code
+        return self.DEFAULT_DOMAIN
+
+    def apply_cached_seller_meta(self, item: Item) -> bool:
+        """Підтягує закешований профіль продавця за user.id без HTTP-запиту."""
+        if item.platform != "vinted":
+            return False
+        meta = item.seller_meta or {}
+        uid = meta.get("id")
+        if uid in (None, ""):
+            return False
+        domain = self._domain_for_item(item)
+        cached, is_miss = self._get_seller_cache().get(domain, uid)
+        if cached:
+            merged = dict(meta)
+            for k, v in cached.items():
+                if v is not None and k not in merged:
+                    merged[k] = v
+            item.seller_meta = merged
+        return cached is not None or is_miss
+
+    def _api_endpoint_blocked(self, store_attr: str, domain: str) -> bool:
+        store = getattr(self, store_attr, None)
+        if not store:
+            return False
+        return time.monotonic() < store.get(domain, 0.0)
+
+    def _mark_api_endpoint_blocked(
+        self, store_attr: str, domain: str, seconds: float = 600.0
+    ) -> None:
+        store = getattr(self, store_attr, None)
+        if store is None:
+            store = {}
+            setattr(self, store_attr, store)
+        store[domain] = time.monotonic() + seconds
+
+    def _wait_user_lookup_budget(self, domain: str) -> None:
+        """Плавний інтервал між запитами профілю продавця, щоб не тригерити Datadome."""
+        try:
+            min_gap = float(
+                os.getenv("VINTED_USER_LOOKUP_MIN_INTERVAL_SECONDS", "0.5").strip()
+                or "0.5"
+            )
+        except ValueError:
+            min_gap = 0.5
+        if min_gap <= 0:
+            return
+        lock = getattr(self, "_user_lookup_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._user_lookup_lock = lock
+        with lock:
+            last_map = getattr(self, "_last_user_lookup_at", None)
+            if last_map is None:
+                last_map = {}
+                self._last_user_lookup_at = last_map
+            now = time.monotonic()
+            wait = min_gap - (now - last_map.get(domain, 0.0))
+            if wait > 0:
+                time.sleep(min(wait, 5.0))
+            last_map[domain] = time.monotonic()
+
+    @staticmethod
+    def _seller_filters_active() -> bool:
+        return (
+            _truthy_default_on("VINTED_SELLER_RATING_FILTER_ENABLED")
+            or _truthy_default_on("SELLER_MIN_ACCOUNT_AGE_ENABLED")
+            or _truthy_default_on("VINTED_SKIP_ZERO_FEEDBACK")
+            or bool(os.getenv("VINTED_MIN_SELLER_FEEDBACK", "").strip())
+        )
+
+    async def fetch_detail(self, item: Item) -> Item:
+        """Збагачує Vinted-лоти (published_at + повний seller_meta) з мінімумом запитів.
+
+        1) Спершу перевіряє SellerCache за user.id (0 HTTP).
+        2) Якщо немає published_at або бракує полів продавця (відгуки/рейтинг/вік) —
+           підтягує /api/v2/items/{id}/details або HTML /items/{id} за 1 запит.
+        3) Якщо після сторінки лоту досі бракує created_at/відгуків і відомий user.id —
+           один раз за 24 год підтягує /api/v2/users/{id} або /member/{id} та кешує.
         """
         if item.platform != "vinted":
             return item
         if not _env_truthy("VINTED_HTML_ENRICH", "1"):
             return item
+
+        self.apply_cached_seller_meta(item)
+
         has_pub = item.published_at_ts is not None
-        has_seller = bool(item.seller_meta)
-        need_seller = _env_truthy("VINTED_HTML_ENRICH_NEED_SELLER", "0")
-        # Rating filtering needs seller metadata even when the publication
-        # timestamp was already available in the catalog ItemBox.
-        if (
-            not has_seller
-            and _env_truthy("VINTED_SELLER_RATING_FILTER_ENABLED", "1")
-        ):
-            need_seller = True
+        raw_need_seller = os.getenv("VINTED_HTML_ENRICH_NEED_SELLER")
+        if raw_need_seller is not None and raw_need_seller.strip() != "":
+            need_seller = _env_truthy("VINTED_HTML_ENRICH_NEED_SELLER", "1")
+        else:
+            need_seller = self._seller_filters_active()
+
+        has_seller = has_complete_vinted_seller_meta(item.seller_meta)
+        uid = (item.seller_meta or {}).get("id")
+        if uid not in (None, "") and not has_seller:
+            _, is_miss = self._get_seller_cache().get(
+                self._domain_for_item(item), uid
+            )
+            if is_miss:
+                # Недавній miss для цього продавця — не повторюємо без потреби
+                has_seller = True
+
         if has_pub and (has_seller or not need_seller):
             return item
         try:
@@ -1974,64 +2092,234 @@ class VintedParser(Parser):
             )
             return item
 
+    def _remember_seller_from_item(self, domain: str, item: Item) -> None:
+        meta = item.seller_meta or {}
+        uid = meta.get("id")
+        if uid in (None, ""):
+            return
+        if (
+            parse_feedback_count(meta) is not None
+            or parse_seller_rating(meta) is not None
+            or parse_account_created_ts(meta) is not None
+        ):
+            self._get_seller_cache().put(domain, uid, meta, is_miss=False)
+
     def _enrich_item_sync(self, item: Item) -> Item:
-        domain = self.DEFAULT_DOMAIN
-        for code, host in self.DOMAIN_HOSTS.items():
-            if host in (item.url or ""):
-                domain = code
-                break
+        domain = self._domain_for_item(item)
+        if self._is_cooling(domain):
+            return item
         if not self._bootstrap_session(domain):
             return item
 
         session = self._get_session(domain)
         host = self._host_for(domain)
         item_id = item.item_id
+        cache = self._get_seller_cache()
 
-        # 1) details API (короткий timeout — не гальмувати TG drip)
-        details_url = f"https://www.{host}/api/v2/items/{item_id}/details"
-        try:
-            resp = self._session_get(
-                session,
-                details_url,
-                headers={
-                    **self._bearer_headers(session),
-                    "Accept": "application/json, text/plain, */*",
-                    "Referer": item.url or f"https://www.{host}/items/{item_id}",
-                    "X-Requested-With": "XMLHttpRequest",
-                },
-                timeout=8,
-            )
-            if self._http_status(resp) == 200:
-                data = resp.json()
-                node = data.get("item") if isinstance(data, dict) else None
-                if isinstance(node, dict):
-                    return self._merge_enrichment(item, node)
-        except Exception:
-            logger.debug("Vinted details API enrich miss %s", item_id, exc_info=True)
+        self.apply_cached_seller_meta(item)
 
-        # 2) HTML item page — JSON-LD / embedded created_at_ts
-        page_url = item.url or f"https://www.{host}/items/{item_id}"
-        try:
-            resp = self._session_get(
-                session,
-                page_url,
-                headers={
-                    **self.BOOTSTRAP_HEADERS,
-                    "Referer": f"https://www.{host}/",
-                    "Sec-Fetch-Site": "same-origin",
-                },
-                timeout=12,
-                allow_redirects=True,
+        need_pub = item.published_at_ts is None
+        need_seller = not has_complete_vinted_seller_meta(item.seller_meta)
+        has_uid = bool((item.seller_meta or {}).get("id"))
+        has_item_stats = (
+            parse_feedback_count(item.seller_meta) is not None
+            and (
+                parse_seller_rating(item.seller_meta) is not None
+                or parse_feedback_count(item.seller_meta) == 0
             )
-            if self._http_status(resp) != 200:
-                return item
-            body = getattr(resp, "text", None) or ""
-            patch = self._enrichment_from_item_html(body)
-            if patch:
-                return self._merge_enrichment(item, patch)
-        except Exception:
-            logger.debug("Vinted item HTML enrich miss %s", item_id, exc_info=True)
+        )
+
+        # 1) Item details API + Item HTML (лише якщо бракує published_at або user.id / item-stats)
+        if need_pub or (need_seller and (not has_uid or not has_item_stats)):
+            details_fetched_ok = False
+            if _api_catalog_enabled() and not self._api_endpoint_blocked(
+                "_details_api_blocked_until", domain
+            ):
+                details_url = f"https://www.{host}/api/v2/items/{item_id}/details"
+                try:
+                    resp = self._session_get(
+                        session,
+                        details_url,
+                        headers={
+                            **self._bearer_headers(session),
+                            "Accept": "application/json, text/plain, */*",
+                            "Referer": item.url or f"https://www.{host}/items/{item_id}",
+                            "X-Requested-With": "XMLHttpRequest",
+                        },
+                        timeout=8,
+                    )
+                    status = self._http_status(resp)
+                    if status == 200:
+                        data = resp.json()
+                        node = data.get("item") if isinstance(data, dict) else None
+                        if isinstance(node, dict):
+                            self._merge_enrichment(item, node)
+                            self._remember_seller_from_item(domain, item)
+                            details_fetched_ok = True
+                    elif status == 429:
+                        self._apply_429_cooldown(domain, resp)
+                        return item
+                    elif status in (401, 403, 404):
+                        self._mark_api_endpoint_blocked(
+                            "_details_api_blocked_until", domain, 600.0
+                        )
+                except Exception:
+                    logger.debug(
+                        "Vinted details API enrich miss %s", item_id, exc_info=True
+                    )
+
+            # Перевіряємо чи досі потрібна HTML сторінка лоту
+            still_need_pub = item.published_at_ts is None
+            still_need_uid_or_stats = (
+                not has_complete_vinted_seller_meta(item.seller_meta)
+                and (
+                    not (item.seller_meta or {}).get("id")
+                    or parse_feedback_count(item.seller_meta) is None
+                )
+            )
+            if not details_fetched_ok and (still_need_pub or still_need_uid_or_stats):
+                page_url = item.url or f"https://www.{host}/items/{item_id}"
+                try:
+                    resp = self._session_get(
+                        session,
+                        page_url,
+                        headers={
+                            **self.BOOTSTRAP_HEADERS,
+                            "Referer": f"https://www.{host}/catalog",
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                        timeout=12,
+                        allow_redirects=True,
+                    )
+                    status = self._http_status(resp)
+                    if status == 429:
+                        self._apply_429_cooldown(domain, resp)
+                        return item
+                    if status == 200:
+                        body = getattr(resp, "text", None) or ""
+                        patch = self._enrichment_from_item_html(body)
+                        if patch:
+                            self._merge_enrichment(item, patch)
+                            self._remember_seller_from_item(domain, item)
+                except Exception:
+                    logger.debug(
+                        "Vinted item HTML enrich miss %s", item_id, exc_info=True
+                    )
+
+        # 2) Якщо продавець досі неповний (напр., бракує created_at / відгуків),
+        #    тягнемо профіль продавця 1 раз на 24 год і кешуємо по user.id.
+        self.apply_cached_seller_meta(item)
+        uid = (item.seller_meta or {}).get("id")
+        if (
+            uid not in (None, "")
+            and not has_complete_vinted_seller_meta(item.seller_meta)
+            and not self._is_cooling(domain)
+        ):
+            _, is_miss = cache.get(domain, uid)
+            if not is_miss:
+                self._enrich_seller_profile_sync(
+                    item=item,
+                    session=session,
+                    domain=domain,
+                    host=host,
+                    user_id=str(uid),
+                )
         return item
+
+    def _enrich_seller_profile_sync(
+        self,
+        *,
+        item: Item,
+        session,
+        domain: str,
+        host: str,
+        user_id: str,
+    ) -> None:
+        cache = self._get_seller_cache()
+        self._wait_user_lookup_budget(domain)
+
+        # 2a) JSON /api/v2/users/{user_id}
+        if _api_catalog_enabled() and not self._api_endpoint_blocked(
+            "_users_api_blocked_until", domain
+        ):
+            user_url = f"https://www.{host}/api/v2/users/{user_id}"
+            try:
+                resp = self._session_get(
+                    session,
+                    user_url,
+                    headers={
+                        **self._bearer_headers(session),
+                        "Accept": "application/json, text/plain, */*",
+                        "Referer": item.url or f"https://www.{host}/items/{item.item_id}",
+                        "X-Requested-With": "XMLHttpRequest",
+                    },
+                    timeout=8,
+                )
+                status = self._http_status(resp)
+                if status == 200:
+                    data = resp.json()
+                    user_node = data.get("user") if isinstance(data, dict) else None
+                    if isinstance(user_node, dict):
+                        self._merge_enrichment(item, {"user": user_node})
+                        cache.put(domain, user_id, item.seller_meta or {}, is_miss=False)
+                        if has_complete_vinted_seller_meta(item.seller_meta):
+                            return
+                elif status == 429:
+                    self._apply_429_cooldown(domain, resp)
+                    return
+                elif status in (401, 403, 404):
+                    self._mark_api_endpoint_blocked(
+                        "_users_api_blocked_until", domain, 600.0
+                    )
+            except Exception:
+                logger.debug(
+                    "Vinted user API enrich miss user=%s", user_id, exc_info=True
+                )
+
+        # 2b) HTML /member/{user_id} (якщо API недоступний або не віддав created_at)
+        if not has_complete_vinted_seller_meta(item.seller_meta):
+            member_url = f"https://www.{host}/member/{user_id}"
+            try:
+                resp = self._session_get(
+                    session,
+                    member_url,
+                    headers={
+                        **self.BOOTSTRAP_HEADERS,
+                        "Referer": item.url or f"https://www.{host}/items/{item.item_id}",
+                        "Sec-Fetch-Site": "same-origin",
+                    },
+                    timeout=10,
+                    allow_redirects=True,
+                )
+                status = self._http_status(resp)
+                if status == 429:
+                    self._apply_429_cooldown(domain, resp)
+                    return
+                if status == 200:
+                    body = getattr(resp, "text", None) or ""
+                    user_patch = self._extract_user_from_member_html(
+                        body, user_id=user_id
+                    )
+                    if user_patch:
+                        self._merge_enrichment(item, {"user": user_patch})
+                        cache.put(domain, user_id, item.seller_meta or {}, is_miss=False)
+                        return
+            except Exception:
+                logger.debug(
+                    "Vinted member HTML enrich miss user=%s", user_id, exc_info=True
+                )
+
+        # Записуємо результат (або короткий miss, щоб не довбити профіль на кожному лоті)
+        got_any = (
+            parse_account_created_ts(item.seller_meta) is not None
+            or parse_feedback_count(item.seller_meta) is not None
+        )
+        cache.put(
+            domain,
+            user_id,
+            item.seller_meta or {},
+            is_miss=not got_any,
+        )
 
     @staticmethod
     def _merge_enrichment(item: Item, node: dict) -> Item:
@@ -2044,27 +2332,283 @@ class VintedParser(Parser):
             for k, v in meta.items():
                 if k == "_user_keys":
                     continue
-                if v is not None and k not in merged:
+                if v is not None and (k not in merged or merged[k] in (None, "")):
                     merged[k] = v
             item.seller_meta = merged
         return item
 
     @classmethod
+    def _iter_flight_chunks(cls, html: str) -> list[str]:
+        """Витягує текстові Flight-чанки Next.js (`self.__next_f.push([1,"..."])`)."""
+        if "__next_f" not in html:
+            return []
+        dec = json.JSONDecoder()
+        chunks: list[str] = []
+        for m in re.finditer(r'__next_f\.push\(\[\s*\d+\s*,\s*"', html):
+            str_start = m.end() - 1
+            try:
+                decoded, _ = dec.raw_decode(html[str_start : str_start + 2_000_000])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(decoded, str) and decoded:
+                chunks.append(decoded)
+        return chunks
+
+    @classmethod
+    def _raw_decode_key_objects(
+        cls, text: str, key: str, *, max_scan: int = 200_000
+    ) -> list[dict]:
+        """Витягує вкладені JSON-об'єкти для `"<key>": { ... }` через JSONDecoder.raw_decode."""
+        if not text or f'"{key}"' not in text:
+            return []
+        dec = json.JSONDecoder()
+        found: list[dict] = []
+        pattern = re.compile(rf'"{re.escape(key)}"\s*:\s*\{{')
+        for m in pattern.finditer(text):
+            start = m.end() - 1
+            try:
+                obj, _ = dec.raw_decode(text[start : start + max_scan])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(obj, dict):
+                found.append(obj)
+        return found
+
+    @classmethod
+    def _pick_best_user_dict(
+        cls, candidates: list[dict], *, preferred_user_id: str | None = None
+    ) -> dict | None:
+        best: dict | None = None
+        best_score = -1
+        for obj in candidates:
+            if not isinstance(obj, dict):
+                continue
+            uid = obj.get("id")
+            if uid in (None, "", 0, "0"):
+                continue
+            score = 1
+            if preferred_user_id and str(uid) == str(preferred_user_id):
+                score += 10
+            if obj.get("feedback_count") is not None:
+                score += 3
+            if obj.get("feedback_reputation") is not None:
+                score += 3
+            if obj.get("positive_feedback_count") is not None:
+                score += 2
+            if obj.get("created_at") or obj.get("created_at_ts"):
+                score += 4
+            if obj.get("login"):
+                score += 1
+            if obj.get("item_count") is not None:
+                score += 1
+            if score > best_score:
+                best_score = score
+                best = obj
+        return best if best_score >= 2 else None
+
+    @classmethod
+    def _extract_dom_seller_hints(cls, html: str) -> dict:
+        """Fallback по DOM сторінки товару/профілю: /member/{id}, зірки, відгуки."""
+        user: dict = {}
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+        except Exception:
+            soup = None
+
+        # Посилання на профіль продавця: /member/123456-username
+        m_link = re.search(r'/member/(\d+)(?:-([A-Za-z0-9._-]+))?', html)
+        if m_link:
+            user["id"] = int(m_link.group(1))
+            if m_link.group(2):
+                user["login"] = m_link.group(2)
+
+        if soup is not None:
+            # Рейтинг з aria-label / title на елементах рейтингу
+            rating_candidates: list[str] = []
+            for el in soup.find_all(
+                attrs={"aria-label": re.compile(r"\d+(?:[.,]\d+)?\s*(?:/|out\s+of|of|von|sur|de|su|z)\s*5", re.I)}
+            ):
+                lbl = el.get("aria-label") or ""
+                if lbl:
+                    rating_candidates.append(lbl)
+                parent_txt = el.parent.get_text(" ", strip=True) if el.parent else ""
+                if parent_txt:
+                    rating_candidates.append(parent_txt)
+
+            for el in soup.find_all(
+                attrs={"data-testid": re.compile(r"(?:seller|user|rating|feedback)", re.I)}
+            ):
+                txt = el.get_text(" ", strip=True)
+                if txt and len(txt) <= 120:
+                    rating_candidates.append(txt)
+                lbl = el.get("aria-label") or ""
+                if lbl:
+                    rating_candidates.append(lbl)
+
+            for txt in rating_candidates:
+                if "rating" not in user:
+                    rm = re.search(
+                        r"(\d+(?:[.,]\d+)?)\s*(?:/|out\s+of|of|von|sur|de|su|z)\s*5",
+                        txt,
+                        re.I,
+                    )
+                    if rm:
+                        try:
+                            val = float(rm.group(1).replace(",", "."))
+                            if 0.0 <= val <= 5.0:
+                                user["rating"] = val
+                        except ValueError:
+                            pass
+                if "feedback_count" not in user:
+                    cm = re.search(
+                        r"\((\d+)\)|(\d+)\s*(?:reviews?|bewertungen?|évaluations?|avis|valoraciones?|recensioni|opinii)",
+                        txt,
+                        re.I,
+                    )
+                    if cm:
+                        raw_cnt = cm.group(1) or cm.group(2)
+                        try:
+                            user["feedback_count"] = int(raw_cnt)
+                        except (TypeError, ValueError):
+                            pass
+
+        return user
+
+    @classmethod
+    def _extract_user_from_html_payloads(
+        cls, html: str, *, preferred_user_id: str | None = None
+    ) -> tuple[dict | None, float | None]:
+        """Витягує seller `user` (і item `created_at_ts` якщо є) з __NEXT_DATA__,
+        application/json, Next.js Flight та вкладених JSON-блоків.
+        """
+        candidates: list[dict] = []
+        item_created_ts: float | None = None
+
+        def _walk_json(node, depth: int = 0) -> None:
+            nonlocal item_created_ts
+            if depth > 12 or node is None:
+                return
+            if isinstance(node, dict):
+                # Якщо це item-вузол — беремо його created_at і user пріоритетно
+                if "user" in node and isinstance(node["user"], dict):
+                    candidates.append(node["user"])
+                    if item_created_ts is None and (
+                        "price" in node or "title" in node or "photos" in node
+                    ):
+                        item_created_ts = cls._published_at_ts(node)
+                if "seller" in node and isinstance(node["seller"], dict):
+                    candidates.append(node["seller"])
+                if preferred_user_id and str(node.get("id") or "") == str(preferred_user_id):
+                    if any(
+                        k in node
+                        for k in (
+                            "feedback_count",
+                            "feedback_reputation",
+                            "created_at",
+                            "login",
+                        )
+                    ):
+                        candidates.append(node)
+                for v in node.values():
+                    _walk_json(v, depth + 1)
+            elif isinstance(node, list) and depth < 5:
+                for v in node[:50]:
+                    _walk_json(v, depth + 1)
+
+        # 1) __NEXT_DATA__ та <script type="application/json">
+        for sm in re.finditer(
+            r'<script[^>]+(?:id=["\']__NEXT_DATA__["\']|type=["\']application/json["\'])[^>]*>(.*?)</script>',
+            html,
+            re.I | re.S,
+        ):
+            raw = (sm.group(1) or "").strip()
+            if not raw or len(raw) < 20:
+                continue
+            try:
+                _walk_json(json.loads(raw))
+            except (ValueError, TypeError):
+                continue
+
+        # 2) Сирий HTML: повне JSON-декодування `"user": {...}` (працює для будь-якої вкладеності)
+        candidates.extend(cls._raw_decode_key_objects(html, "user"))
+        candidates.extend(cls._raw_decode_key_objects(html, "seller"))
+
+        # 3) Next.js App Router Flight чанки (`self.__next_f.push([1,"..."])`)
+        for chunk in cls._iter_flight_chunks(html):
+            candidates.extend(cls._raw_decode_key_objects(chunk, "user"))
+            candidates.extend(cls._raw_decode_key_objects(chunk, "seller"))
+            if item_created_ts is None:
+                for item_obj in cls._raw_decode_key_objects(chunk, "item"):
+                    ts = cls._published_at_ts(item_obj)
+                    if ts:
+                        item_created_ts = ts
+                        break
+
+        best = cls._pick_best_user_dict(candidates, preferred_user_id=preferred_user_id)
+        return best, item_created_ts
+
+    @classmethod
+    def _extract_user_from_member_html(
+        cls, html: str, *, user_id: str | None = None
+    ) -> dict:
+        """Витягує дані продавця з HTML-сторінки профілю /member/{id}."""
+        if not html:
+            return {}
+        user, _ = cls._extract_user_from_html_payloads(
+            html, preferred_user_id=user_id
+        )
+        merged: dict = dict(user or {})
+
+        if user_id and not merged.get("id"):
+            try:
+                merged["id"] = int(user_id)
+            except ValueError:
+                merged["id"] = user_id
+
+        # Локалізована дата реєстрації ("Mitglied seit ...", "Member since ...", тощо)
+        if parse_account_created_ts(merged) is None:
+            try:
+                text = BeautifulSoup(html, "html.parser").get_text("\n", strip=True)
+            except Exception:
+                text = re.sub(r"<[^>]+>", "\n", html)
+            since = extract_vinted_member_since(text) or extract_vinted_member_since(html)
+            if since:
+                merged.update(since)
+
+        # DOM fallback для зірок/відгуків
+        if merged.get("feedback_count") is None or (
+            merged.get("rating") is None and merged.get("feedback_reputation") is None
+        ):
+            dom_hints = cls._extract_dom_seller_hints(html)
+            for k, v in dom_hints.items():
+                if v is not None and k not in merged:
+                    merged[k] = v
+
+        return merged
+
+    @classmethod
     def _enrichment_from_item_html(cls, html: str) -> dict:
         """Витягує created_at / user з HTML сторінки товару.
 
-        Також «Uploaded 2 min ago» у details-list (sidebar) — без крихкого nth-child.
+        Підтримує __NEXT_DATA__, Next.js Flight (`__next_f`), вкладений JSON
+        будь-якої глибини, DOM-підказки продавця (/member/{id}, зірки/відгуки)
+        і «Uploaded 2 min ago» у details-list.
         """
         patch: dict = {}
         if not html:
             return patch
 
-        # created_at_ts у script blobs
-        m = re.search(r'"created_at_ts"\s*:\s*(\d{9,13})', html)
-        if m:
-            patch["created_at_ts"] = float(m.group(1))
-            if patch["created_at_ts"] > 1e12:
-                patch["created_at_ts"] /= 1000.0
+        user_obj, item_ts = cls._extract_user_from_html_payloads(html)
+        if item_ts is not None:
+            patch["created_at_ts"] = item_ts
+
+        # created_at_ts у script blobs (fallback якщо не знайдено в item-об'єкті)
+        if "created_at_ts" not in patch:
+            m = re.search(r'"created_at_ts"\s*:\s*(\d{9,13})', html)
+            if m:
+                patch["created_at_ts"] = float(m.group(1))
+                if patch["created_at_ts"] > 1e12:
+                    patch["created_at_ts"] /= 1000.0
         if "created_at_ts" not in patch:
             m = re.search(
                 r'"created_at"\s*:\s*"([^"]+)"',
@@ -2081,18 +2625,14 @@ class VintedParser(Parser):
             if ts:
                 patch["created_at_ts"] = ts
 
-        # user fragment
-        um = re.search(
-            r'"user"\s*:\s*(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})',
-            html,
-        )
-        if um:
-            try:
-                user = json.loads(um.group(1))
-                if isinstance(user, dict):
-                    patch["user"] = user
-            except (ValueError, TypeError):
-                pass
+        # Об'єднуємо user з JSON і DOM-підказками
+        dom_user = cls._extract_dom_seller_hints(html)
+        if user_obj or dom_user:
+            merged_user = dict(user_obj or {})
+            for k, v in dom_user.items():
+                if v is not None and k not in merged_user:
+                    merged_user[k] = v
+            patch["user"] = merged_user
 
         # JSON-LD Product datePublished (рідко)
         for lm in re.finditer(

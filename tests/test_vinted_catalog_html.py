@@ -179,3 +179,139 @@ def test_is_api_shaped_raw():
     assert is_api_shaped_raw({"id": 1, "_source": "api", "title": "x"}) is True
     assert is_api_shaped_raw({"id": 1, "user": {"id": 2}, "title": "x"}) is True
     assert is_api_shaped_raw({"id": 1, "created_at_ts": 1, "title": "x"}) is True
+
+
+def test_item_html_extracts_deep_nested_user_and_flight_and_dom():
+    import json
+
+    deep_html = """
+    <html><script>
+    {"item":{"id":111,"created_at_ts":1795000000,"price":{"amount":"10.00"},"user":{
+      "id":777,"login":"deep_seller","feedback_count":1,"feedback_reputation":0.98,
+      "photo":{"id":1,"thumbnails":[{"width":50},{"width":100}]},
+      "verification":{"email":{"valid":true}}
+    }}}
+    </script></html>
+    """
+    patch = VintedParser._enrichment_from_item_html(deep_html)
+    assert patch["created_at_ts"] == 1795000000.0
+    assert patch["user"]["id"] == 777
+    assert patch["user"]["feedback_count"] == 1
+    assert patch["user"]["feedback_reputation"] == 0.98
+
+    # Next.js Flight payload with escaped JSON
+    flight_inner = json.dumps(
+        {
+            "item": {
+                "id": 222,
+                "created_at_ts": 1795000100,
+                "user": {
+                    "id": 888,
+                    "login": "flight_seller",
+                    "feedback_count": 5,
+                    "feedback_reputation": 0.96,
+                    "created_at": "2022-01-10T10:00:00Z",
+                },
+            }
+        }
+    )
+    flight_html = f"<script>self.__next_f.push([1,{json.dumps(flight_inner)}])</script>"
+    patch2 = VintedParser._enrichment_from_item_html(flight_html)
+    assert patch2["user"]["id"] == 888
+    assert patch2["user"]["feedback_count"] == 5
+    assert "created_at" in patch2["user"]
+
+    # DOM fallback when embedded JSON is absent
+    dom_html = """
+    <a href="/member/999-scam_acc">scam_acc</a>
+    <div data-testid="seller-rating" aria-label="1.5 out of 5">1.5/5 (2 reviews)</div>
+    """
+    patch3 = VintedParser._enrichment_from_item_html(dom_html)
+    assert patch3["user"]["id"] == 999
+    assert patch3["user"]["login"] == "scam_acc"
+    assert patch3["user"]["rating"] == 1.5
+    assert patch3["user"]["feedback_count"] == 2
+
+
+def test_fetch_detail_uses_seller_cache_and_member_age_fallback(monkeypatch, tmp_path):
+    import asyncio
+    import time
+    from base import Item
+
+    monkeypatch.setenv("VINTED_SELLER_CACHE_DB_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("VINTED_USER_LOOKUP_MIN_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
+    hits: list[str] = []
+
+    class Resp:
+        def __init__(self, code: int, text: str = "", json_data=None):
+            self.status_code = code
+            self.text = text
+            self._json = json_data
+            self.headers = {"Content-Type": "application/json" if json_data else "text/html"}
+
+        def json(self):
+            return self._json
+
+    class FakeSession:
+        headers = {}
+        cookies = {}
+
+        def get(self, url, **kwargs):
+            hits.append(url)
+            if "/api/v2/items/" in url:
+                return Resp(404, "not found")
+            if "/items/101" in url:
+                return Resp(
+                    200,
+                    '<html><script>{"item":{"id":101,"created_at_ts":1795000000,"price":{"amount":"5"},'
+                    '"user":{"id":555,"login":"young_scammer","feedback_count":10,"feedback_reputation":1.0}}}</script></html>',
+                )
+            if "/api/v2/users/555" in url:
+                return Resp(404, "not found")
+            if "/member/555" in url:
+                return Resp(200, "<html><body><div>Mitglied seit Oktober 2026</div></body></html>")
+            return Resp(404, "")
+
+    p = VintedParser.__new__(VintedParser)
+    p._sessions = {"de": FakeSession()}
+    p._bootstrapped_at = {"de": time.monotonic()}
+    p._blocked_until = {}
+    p._block_streak = {}
+    p._block_logged_until = {}
+    p._domain_locks = {}
+    p._session_proxy = {}
+    monkeypatch.setattr(VintedParser, "_bootstrap_session", lambda self, d, force=False: True)
+
+    item1 = Item(
+        platform="vinted",
+        item_id="101",
+        title="MLP",
+        price=5.0,
+        currency="EUR",
+        url="https://www.vinted.de/items/101-mlp",
+        image_url="",
+        seller_meta={"id": 555, "login": "young_scammer"},  # partial meta!
+    )
+    enriched1 = asyncio.run(p.fetch_detail(item1))
+    assert enriched1.seller_meta["feedback_count"] == 10
+    assert enriched1.seller_meta["account_created_ts"] > 1_750_000_000
+    assert any("/member/555" in u for u in hits)
+
+    # Second listing from the SAME seller (already has published_at_ts + user.id): 0 HTTP calls!
+    hits.clear()
+    item2 = Item(
+        platform="vinted",
+        item_id="102",
+        title="MLP 2",
+        price=6.0,
+        currency="EUR",
+        url="https://www.vinted.de/items/102-mlp",
+        image_url="",
+        published_at_ts=time.time() - 10,
+        seller_meta={"id": 555},
+    )
+    enriched2 = asyncio.run(p.fetch_detail(item2))
+    assert hits == []
+    assert enriched2.seller_meta["feedback_count"] == 10
+    assert "account_created_ts" in enriched2.seller_meta

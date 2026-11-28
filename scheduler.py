@@ -29,7 +29,7 @@ from db import Watch, get_active_watches
 from dedupe import Dedupe
 from ebay_parser import EbayParser
 from kleinanzeigen_parser import KleinanzeigenParser
-from seller_filters import parse_seller_rating
+from seller_filters import parse_seller_rating, seller_filter_reason
 from telegram_poster import post_item
 from text_prefilter import text_verdict
 from vinted_parser import VintedParser
@@ -490,7 +490,39 @@ class Scheduler:
                     elif not await self.dedupe.is_new(item):
                         continue
 
-                    # 1) enrich FIRST (Vinted published_at / KA detail)
+                    # 1) Pre-enrich fast skip (0 HTTP requests):
+                    #    - вже застарілий за віком з каталогу
+                    #    - продавець уже провалює фільтр або знайдений у SellerCache
+                    if item.published_at_ts is not None and self._should_skip_stale(
+                        item, now_ts=now_ts, require_ts=False
+                    ):
+                        await self.dedupe.mark_posted(item)
+                        await stats.record_item_filtered_async(
+                            item.platform, "age", self.config.stats_db_path
+                        )
+                        continue
+
+                    if item.platform == "vinted":
+                        apply_cache = getattr(parser, "apply_cached_seller_meta", None)
+                        if callable(apply_cache):
+                            apply_cache(item)
+                        if self._should_skip_seller(item):
+                            logger.info(
+                                "Skip %s %s before enrich: seller filter %s",
+                                item.platform,
+                                item.item_id,
+                                getattr(item, "seller_meta", None),
+                            )
+                            await stats.record_item_found_async(
+                                item.platform, self.config.stats_db_path
+                            )
+                            await stats.record_item_filtered_async(
+                                item.platform, "seller", self.config.stats_db_path
+                            )
+                            await self.dedupe.mark_posted(item)
+                            continue
+
+                    # 2) enrich (Vinted published_at / seller / KA detail)
                     if fetch_detail is not None:
                         try:
                             item = await fetch_detail(item)
@@ -533,10 +565,14 @@ class Scheduler:
                         item.platform, self.config.stats_db_path
                     )
                     if self._should_skip_seller(item):
+                        reason = seller_filter_reason(
+                            item.platform, getattr(item, "seller_meta", None)
+                        )
                         logger.info(
-                            "Skip %s %s: seller filter %s",
+                            "Skip %s %s: seller filter (%s) %s",
                             item.platform,
                             item.item_id,
+                            reason,
                             getattr(item, "seller_meta", None),
                         )
                         await stats.record_item_filtered_async(
