@@ -13,10 +13,20 @@ from telegram.error import TelegramError
 
 import accounts_db
 import sessions_db
+import snipe_connect
 import vinted_accounts_db
 import vinted_login_flow
 from config import load_config
-from ebay_oauth import EbayOAuthError, exchange_code_for_token, verify_state
+from ebay_oauth import (
+    EbayOAuthError,
+    build_authorize_url,
+    exchange_code_for_token,
+    oauth_config_problem,
+    verify_state,
+)
+from ebay_token import ensure_fresh_token
+from ebay_trading import get_my_ebay_user_id
+from snipe import bidslammer_adapter
 from vinted_connect import DOMAIN_HOSTS, verify_token
 
 logger = logging.getLogger(__name__)
@@ -632,6 +642,176 @@ import test_account_ui as _tui
 _tui.register(app, page=_page, verify_token=verify_token, config=config, domain_hosts=DOMAIN_HOSTS)
 
 
+async def _load_ebay_profile_summary(chat_id: int) -> tuple[bool, str | None, str | None]:
+    """Return (ebay_linked, ebay_user_id, authorize_url)."""
+    ebay_token = await ensure_fresh_token(chat_id, config)
+    ebay_user_id: str | None = None
+    if ebay_token:
+        try:
+            ebay_user_id = await get_my_ebay_user_id(
+                ebay_token, environment=config.ebay_environment
+            )
+        except Exception:
+            logger.warning("Could not fetch eBay UserID for chat_id=%s", chat_id)
+        return True, ebay_user_id, None
+
+    auth_url: str | None = None
+    if not oauth_config_problem(config):
+        try:
+            auth_url = build_authorize_url(chat_id, config)
+        except Exception:
+            auth_url = None
+    return False, None, auth_url
+
+
+def _render_snipe_connect_form(
+    *,
+    token: str,
+    ebay_linked: bool,
+    ebay_user_id: str | None,
+    ebay_auth_url: str | None,
+    bidslammer_linked: bool,
+    error_msg: str = "",
+) -> HTMLResponse:
+    if ebay_linked:
+        user_badge = (
+            f"<b>{html.escape(ebay_user_id)}</b>" if ebay_user_id else "акаунт підтверджено"
+        )
+        ebay_block = f'<p class="ok">✅ eBay підключено: {user_badge}</p>'
+    elif ebay_auth_url:
+        ebay_block = (
+            '<p class="err">eBay ще не підключено.</p>'
+            f'<p><a href="{html.escape(ebay_auth_url)}" '
+            'style="display:inline-block;padding:.55rem .9rem;background:#0064d2;'
+            'color:#fff;border-radius:8px;text-decoration:none;font-weight:600">'
+            '➕ Підключити eBay (OAuth)</a></p>'
+        )
+    else:
+        ebay_block = '<p class="hint">eBay OAuth наразі не налаштовано на сервері.</p>'
+
+    snipe_status = (
+        '<p class="ok">✅ BidSlammer API-ключ вже збережено. Можете оновити його нижче.</p>'
+        if bidslammer_linked
+        else '<p class="hint">Статус BidSlammer: ще не підключено.</p>'
+    )
+    err_block = f'<p class="err">⚠️ {html.escape(error_msg)}</p>' if error_msg else ""
+
+    body = f"""
+<h1>Підключення снайпера eBay</h1>
+<p class="hint">Ця сторінка зв'язує ваш eBay-профіль і персональний ключ BidSlammer для автоматичних ставок з Telegram.</p>
+
+<h2>1. Ваш акаунт eBay</h2>
+{ebay_block}
+
+<h2>2. Реєстрація на BidSlammer</h2>
+<ol class="hint">
+  <li>Відкрийте <a href="{html.escape(snipe_connect.BIDSLAMMER_SIGNUP_URL)}" target="_blank" rel="noopener">bidslammer.com</a> і створіть акаунт (або увійдіть).</li>
+  <li>У кабінеті BidSlammer прив'яжіть свій акаунт eBay.</li>
+  <li>Увімкніть тариф <b>Power Pack</b> і скопіюйте ключ у <b>Preferences → API</b>.</li>
+</ol>
+
+<h2>3. Вставте API-ключ BidSlammer</h2>
+{snipe_status}
+{err_block}
+<form method="post" action="/snipe/connect">
+  <input type="hidden" name="token" value="{html.escape(token)}"/>
+  <label for="api_key">BidSlammer API Key</label>
+  <input id="api_key" name="api_key" type="password" autocomplete="off" placeholder="Вставте ваш API-ключ" required/>
+  <button type="submit">Перевірити і зберегти API-ключ</button>
+</form>
+<p class="hint">Ключ перевіряється одразу через API BidSlammer і зберігається зашифрованим.</p>
+"""
+    return _page("Підключення eBay + BidSlammer", body)
+
+
+@app.get("/snipe/connect", response_class=HTMLResponse)
+async def snipe_connect_page(token: str | None = Query(default=None)) -> HTMLResponse:
+    if not token:
+        return _page("Помилка", "<h1>Немає токена</h1><p>Відкрийте посилання з Telegram.</p>", 400)
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return _page(
+            "Посилання протухло",
+            "<h1>Посилання недійсне або протухло (30 хв)</h1>"
+            "<p>У Telegram: Мої акаунти → Підключити BidSlammer → нове посилання.</p>",
+            400,
+        )
+
+    ebay_linked, ebay_user_id, auth_url = await _load_ebay_profile_summary(chat_id)
+    bidslammer_linked = accounts_db.account_usable(
+        chat_id,
+        snipe_connect.PLATFORM_BIDSLAMMER,
+        config.accounts_encryption_key,
+        config.accounts_db_path,
+    )
+    return _render_snipe_connect_form(
+        token=token,
+        ebay_linked=ebay_linked,
+        ebay_user_id=ebay_user_id,
+        ebay_auth_url=auth_url,
+        bidslammer_linked=bidslammer_linked,
+    )
+
+
+@app.post("/snipe/connect", response_class=HTMLResponse)
+async def snipe_connect_submit(
+    token: str = Form(...),
+    api_key: str = Form(...),
+) -> HTMLResponse:
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return _page(
+            "Посилання протухло",
+            "<h1>Посилання недійсне або протухло (30 хв)</h1>"
+            "<p>У Telegram відкрийте «Мої акаунти» і отримайте нове посилання.</p>",
+            400,
+        )
+
+    cleaned_key = (api_key or "").strip()
+    ok, msg = await asyncio.to_thread(bidslammer_adapter.verify_api_key, cleaned_key)
+    if not ok:
+        ebay_linked, ebay_user_id, auth_url = await _load_ebay_profile_summary(chat_id)
+        bidslammer_linked = accounts_db.account_usable(
+            chat_id,
+            snipe_connect.PLATFORM_BIDSLAMMER,
+            config.accounts_encryption_key,
+            config.accounts_db_path,
+        )
+        return _render_snipe_connect_form(
+            token=token,
+            ebay_linked=ebay_linked,
+            ebay_user_id=ebay_user_id,
+            ebay_auth_url=auth_url,
+            bidslammer_linked=bidslammer_linked,
+            error_msg=msg,
+        )
+
+    try:
+        accounts_db.save_account(
+            chat_id=chat_id,
+            platform=snipe_connect.PLATFORM_BIDSLAMMER,
+            access_token=cleaned_key,
+            refresh_token=None,
+            expires_at=0.0,
+            encryption_key=config.accounts_encryption_key,
+            db_path=config.accounts_db_path,
+        )
+    except Exception as exc:
+        logger.exception("BidSlammer save_account failed chat_id=%s", chat_id)
+        return _page(
+            "Помилка збереження",
+            f"<h1 class='err'>Не вдалося зберегти ключ</h1><p>{html.escape(str(exc))}</p>",
+            500,
+        )
+
+    await _notify(chat_id, "✅ BidSlammer API-ключ підключено! Тепер можна ставити снайпи на аукціони eBay.")
+    return _page(
+        "Готово",
+        "<h1 class='ok'>✅ BidSlammer підключено</h1>"
+        "<p>API-ключ перевірено і збережено. Можете закрити вкладку і повернутись у Telegram.</p>",
+    )
+
+
 @app.get("/")
 async def root() -> HTMLResponse:
     # Не редіректити на зовнішній t.me: cloudflared/CF інколи йдуть за 302
@@ -639,7 +819,7 @@ async def root() -> HTMLResponse:
     return _page(
         "OAuth OK",
         "<h1>OAuth server OK</h1>"
-        "<p>eBay: <code>/ebay/callback</code> · Vinted: <code>/vinted/connect</code></p>",
+        "<p>eBay: <code>/ebay/callback</code> · BidSlammer: <code>/snipe/connect</code> · Vinted: <code>/vinted/connect</code></p>",
     )
 
 

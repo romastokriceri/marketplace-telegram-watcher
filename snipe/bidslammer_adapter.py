@@ -52,8 +52,8 @@ class SnipeStatus:
     error_code: str | None = None
 
 
-def _api_key() -> str:
-    key = os.getenv("BIDSLAMMER_API_KEY", "").strip()
+def _api_key(api_key: str | None = None) -> str:
+    key = (api_key if api_key is not None else os.getenv("BIDSLAMMER_API_KEY", "")).strip()
     if not key:
         raise PermissionError("BidSlammer API key is not configured")
     return key
@@ -99,9 +99,14 @@ def _error_code(payload: Any, status_code: int | None = None) -> str:
     return "ProviderRejected"
 
 
-def _call(method: str, **params: str | int | float) -> dict[str, Any]:
+def _call(
+    method: str,
+    *,
+    api_key: str | None = None,
+    **params: str | int | float,
+) -> dict[str, Any]:
     """Call the documented GET API without ever logging the URL/API key."""
-    payload = {"key": _api_key(), **params}
+    payload = {"key": _api_key(api_key), **params}
     try:
         response = httpx.get(
             f"{API_BASE}/{method}", params=payload, timeout=TIMEOUT_SECONDS
@@ -132,7 +137,13 @@ def _result(payload: dict[str, Any]) -> SnipeResult:
     return SnipeResult(False, status=status or "error", error_code=_error_code(payload, http_status), message=message)
 
 
-def add(item_id: str, max_bid: Decimal, offset_seconds: int) -> SnipeResult:
+def add(
+    item_id: str,
+    max_bid: Decimal,
+    offset_seconds: int,
+    *,
+    api_key: str | None = None,
+) -> SnipeResult:
     """Schedule one snipe via the official ``addBid`` endpoint.
 
     BidSlammer accepts a 1..15 second lead time.  Values outside that range
@@ -143,7 +154,7 @@ def add(item_id: str, max_bid: Decimal, offset_seconds: int) -> SnipeResult:
     _validate_offset(offset_seconds)
     try:
         payload = _call(
-            "addBid", item_no=item_id, bid=f"{bid:.2f}",
+            "addBid", api_key=api_key, item_no=item_id, bid=f"{bid:.2f}",
             delay=int(offset_seconds), enabled=1,
         )
     except PermissionError:
@@ -158,10 +169,10 @@ def add(item_id: str, max_bid: Decimal, offset_seconds: int) -> SnipeResult:
     return result
 
 
-def remove(item_id: str) -> SnipeResult:
+def remove(item_id: str, *, api_key: str | None = None) -> SnipeResult:
     item_id = _validate_item(item_id)
     try:
-        payload = _call("deleteBid", item_no=item_id)
+        payload = _call("deleteBid", api_key=api_key, item_no=item_id)
     except PermissionError:
         return SnipeResult(False, "error", "AuthFailed")
     except ConnectionError:
@@ -173,7 +184,7 @@ def remove(item_id: str) -> SnipeResult:
     return result
 
 
-def list_current() -> dict[str, Decimal] | None:
+def list_current(*, api_key: str | None = None) -> dict[str, Decimal] | None:
     """Map ``item_no -> bid`` of snipes BidSlammer reports as pending/active.
 
     Returns ``None`` whenever the answer cannot be trusted (network error,
@@ -184,7 +195,7 @@ def list_current() -> dict[str, Decimal] | None:
     for page in range(LIST_MAX_PAGES):
         try:
             payload = _call(
-                "getUserItems", filter="current",
+                "getUserItems", api_key=api_key, filter="current",
                 limit=LIST_PAGE_SIZE, offset=page * LIST_PAGE_SIZE,
             )
         except (PermissionError, ConnectionError, RuntimeError):
@@ -214,6 +225,8 @@ def edit(
     max_bid: Decimal,
     offset_seconds: int,
     previous_bid: Decimal | None = None,
+    *,
+    api_key: str | None = None,
 ) -> SnipeResult:
     """Change the max bid of an existing snipe without ever losing it silently.
 
@@ -235,9 +248,9 @@ def edit(
         if previous_bid is not None else None
     )
 
-    deleted = remove(item_id)
+    deleted = remove(item_id, api_key=api_key)
     if not deleted.ok:
-        live = list_current()
+        live = list_current(api_key=api_key)
         if live is None:
             return SnipeResult(
                 False, deleted.status, deleted.error_code,
@@ -251,14 +264,14 @@ def edit(
             )
         # The old snipe is already absent at the provider: go on and add.
 
-    added = add(item_id, new_bid, delay)
+    added = add(item_id, new_bid, delay, api_key=api_key)
     if added.ok:
         return SnipeResult(True, added.status, None, added.message, state=EDIT_UPDATED)
 
     # The add reported failure, but may still have been accepted (timeout).
     # Never re-add blindly: addBid on an item that already has a snipe is
     # undocumented, so first find out what is really live.
-    live = list_current()
+    live = list_current(api_key=api_key)
     if live is None:
         return SnipeResult(
             False, added.status, added.error_code,
@@ -282,7 +295,7 @@ def edit(
     # Confirmed: nothing is live for the item. Put the old bid back.
     if previous is not None:
         try:
-            restored = add(item_id, previous, delay)
+            restored = add(item_id, previous, delay, api_key=api_key)
         except ValueError:  # e.g. the configured limit was lowered meanwhile
             restored = SnipeResult(False, "error", "ProviderRejected")
         if restored.ok:
@@ -290,7 +303,7 @@ def edit(
                 False, added.status, added.error_code, added.message,
                 state=EDIT_RESTORED,
             )
-        live = list_current()  # the rollback may also have succeeded unseen
+        live = list_current(api_key=api_key)  # the rollback may also have succeeded unseen
         if live is not None and live.get(item_id) == previous:
             return SnipeResult(
                 False, added.status, added.error_code, added.message,
@@ -310,7 +323,7 @@ def edit(
     )
 
 
-def check_status(item_id: str) -> SnipeStatus:
+def check_status(item_id: str, *, api_key: str | None = None) -> SnipeStatus:
     """Return the provider's definitive result when it is known.
 
     BidSlammer documents ``bidResult.success == 1`` as the only definitive
@@ -319,7 +332,7 @@ def check_status(item_id: str) -> SnipeStatus:
     """
     item_id = _validate_item(item_id)
     try:
-        payload = _call("checkSnipeStatus", item_no=item_id)
+        payload = _call("checkSnipeStatus", api_key=api_key, item_no=item_id)
     except PermissionError:
         # A missing/rejected key says nothing about the auction: never a loss.
         return SnipeStatus(False, status="error", error_code="AuthFailed")
@@ -344,3 +357,31 @@ def check_status(item_id: str) -> SnipeStatus:
         True, won=False, status=status, message=message,
         error_code=_error_code(bid_result),
     )
+
+
+def verify_api_key(api_key: str) -> tuple[bool, str]:
+    """Validate a user-supplied BidSlammer API key without modifying any snipes."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        return False, "API-ключ порожній."
+    try:
+        payload = _call("getUserItems", api_key=cleaned, filter="current", limit=1, offset=0)
+    except PermissionError:
+        return False, "API-ключ порожній."
+    except ConnectionError:
+        return False, "Не вдалося з'єднатися з BidSlammer. Спробуйте ще раз через хвилину."
+    except RuntimeError as exc:
+        return False, f"Неочікувана відповідь BidSlammer: {exc}"
+
+    http_status = int(payload.get("_http_status") or 0)
+    if http_status >= 400 or (
+        isinstance(payload.get("status"), str)
+        and payload.get("status", "").upper() not in {"", "OK"}
+        and "items" not in payload
+    ):
+        code = _error_code(payload, http_status)
+        if code == "AuthFailed":
+            return False, "BidSlammer відхилив API-ключ. Перевірте ключ та наявність тарифу Power Pack."
+        msg = str(payload.get("short_message") or payload.get("message") or "").strip()
+        return False, msg or f"BidSlammer повернув помилку ({code})."
+    return True, "Ключ перевірено і підтверджено."

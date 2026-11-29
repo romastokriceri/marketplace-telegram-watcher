@@ -105,7 +105,11 @@ async def _withdraw_if_outbid(application: Application, config: Config, snipe) -
     """Max bid can no longer win: take the snipe out of BidSlammer."""
     if not await _price_exceeds_max(config, snipe):
         return
-    removed = await asyncio.to_thread(bidslammer_adapter.remove, snipe.item_id)
+    from snipe_connect import resolve_user_bidslammer_api_key
+
+    api_key = resolve_user_bidslammer_api_key(snipe.owner_chat_id, config)
+    api_kwargs = {"api_key": api_key} if api_key else {}
+    removed = await asyncio.to_thread(bidslammer_adapter.remove, snipe.item_id, **api_kwargs)
     if not removed.ok:  # keep the row as is; the next cycle tries again
         return
     if not snipes_db.set_provider_result(
@@ -174,10 +178,16 @@ async def _poll_once(
         misses = _MISSES
     snipes = snipes_db.get_scheduled_provider_snipes("bidslammer", config.snipes_db_path)
 
+    from snipe_connect import resolve_user_bidslammer_api_key
+
     open_rows = []
     for snipe in snipes:
+        api_key = resolve_user_bidslammer_api_key(snipe.owner_chat_id, config)
+        api_kwargs = {"api_key": api_key} if api_key else {}
         try:
-            result = await asyncio.to_thread(bidslammer_adapter.check_status, snipe.item_id)
+            result = await asyncio.to_thread(
+                bidslammer_adapter.check_status, snipe.item_id, **api_kwargs
+            )
         except Exception:
             # One bad row (e.g. malformed item_id) must not starve the others.
             logger.exception("BidSlammer status check failed for snipe=%s", snipe.id)
@@ -197,11 +207,29 @@ async def _poll_once(
     if not open_rows and not stale:
         return
 
-    live = await asyncio.to_thread(bidslammer_adapter.list_current)
-    if live is None:  # untrustworthy answer: keep everything as it is
-        return
-    await _recover_stale(application, config, stale, live)
+    live_by_key: dict[str | None, dict[str, Decimal] | None] = {}
+    for snipe in [*stale, *open_rows]:
+        key = resolve_user_bidslammer_api_key(snipe.owner_chat_id, config)
+        if key not in live_by_key:
+            api_kwargs = {"api_key": key} if key else {}
+            live_by_key[key] = await asyncio.to_thread(
+                bidslammer_adapter.list_current, **api_kwargs
+            )
+
+    stale_by_key: dict[str | None, list] = {}
+    for snipe in stale:
+        key = resolve_user_bidslammer_api_key(snipe.owner_chat_id, config)
+        stale_by_key.setdefault(key, []).append(snipe)
+    for key, group in stale_by_key.items():
+        live = live_by_key.get(key)
+        if live is not None:
+            await _recover_stale(application, config, group, live)
+
     for snipe in open_rows:
+        key = resolve_user_bidslammer_api_key(snipe.owner_chat_id, config)
+        live = live_by_key.get(key)
+        if live is None:  # untrustworthy answer: keep everything as it is
+            continue
         if snipe.item_id in live:
             misses.pop(snipe.id, None)
             await _withdraw_if_outbid(application, config, snipe)

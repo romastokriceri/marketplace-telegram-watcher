@@ -428,6 +428,10 @@ async def snipe_confirm_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
     config: Config = context.application.bot_data["config"]
     from snipe import bidslammer_adapter as adapter
+    from snipe_connect import resolve_user_bidslammer_api_key
+
+    user_api_key = resolve_user_bidslammer_api_key(user.chat_id, config)
+    api_kwargs = {"api_key": user_api_key} if user_api_key else {}
     bid = pending["max_bid"]
     edit_id = pending.get("edit_snipe_id")
     if edit_id:
@@ -437,6 +441,7 @@ async def snipe_confirm_callback(update: Update, context: ContextTypes.DEFAULT_T
                 adapter.edit, pending["item_id"], bid,
                 _bidslammer_delay_seconds(config),
                 Decimal(previous) if previous is not None else None,
+                **api_kwargs,
             )
         except ValueError as exc:  # rejected locally, nothing was deleted
             context.user_data.pop(AWAITING_SNIPE_KEY, None)
@@ -482,7 +487,8 @@ async def snipe_confirm_callback(update: Update, context: ContextTypes.DEFAULT_T
             return
         delay = _bidslammer_delay_seconds(config)
         result = await asyncio.to_thread(
-            _add_and_record, snipe_id, pending["item_id"], bid, delay, config.snipes_db_path
+            _add_and_record, snipe_id, pending["item_id"], bid, delay, config.snipes_db_path,
+            user_api_key,
         )
         if result.ok:
             reply = (
@@ -502,6 +508,7 @@ def _bidslammer_delay_seconds(config: Config) -> int:
 
 def _add_and_record(
     snipe_id: int, item_id: str, bid: Decimal, delay: int, db_path: str,
+    api_key: str | None = None,
 ):
     """Run adapter.add and always leave the pending row in a final state.
 
@@ -512,7 +519,8 @@ def _add_and_record(
     from snipe import bidslammer_adapter as adapter
 
     try:
-        result = adapter.add(item_id, bid, delay)
+        api_kwargs = {"api_key": api_key} if api_key else {}
+        result = adapter.add(item_id, bid, delay, **api_kwargs)
     except Exception as exc:  # noqa: BLE001 - must never leave a pending row
         # Log only the exception type: its text may contain request details.
         logger.error("BidSlammer add crashed item=%s snipe=%s type=%s",
@@ -582,7 +590,11 @@ async def snipe_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text("Активний снайп не знайдено.")
         return
     from snipe import bidslammer_adapter as adapter
-    result = await asyncio.to_thread(adapter.remove, snipe.item_id)
+    from snipe_connect import resolve_user_bidslammer_api_key
+
+    user_api_key = resolve_user_bidslammer_api_key(user.chat_id, config)
+    api_kwargs = {"api_key": user_api_key} if user_api_key else {}
+    result = await asyncio.to_thread(adapter.remove, snipe.item_id, **api_kwargs)
     if result.ok:
         snipes_db.cancel_provider_snipe(snipe.id, user.chat_id, "bidslammer", config.snipes_db_path)
         await query.message.reply_text(f"Снайп {snipe.item_id} скасовано.")

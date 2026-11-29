@@ -525,6 +525,37 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
             auth_url = build_authorize_url(chat_id, config)
             rows.append([InlineKeyboardButton("➕ Підключити eBay", url=auth_url)])
 
+    import snipe_connect
+
+    bs_ok = accounts_db.account_usable(
+        chat_id,
+        snipe_connect.PLATFORM_BIDSLAMMER,
+        config.accounts_encryption_key,
+        config.accounts_db_path,
+    )
+    bs_problem = snipe_connect.connect_config_problem(config)
+    if bs_ok:
+        rows.append(
+            [InlineKeyboardButton("✅ BidSlammer підключено", callback_data="account:noop")]
+        )
+        if not bs_problem:
+            bs_url = snipe_connect.build_snipe_connect_url(chat_id, config)
+            rows.append(
+                [InlineKeyboardButton("🔄 Оновити BidSlammer API", url=bs_url)]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🗑 Відключити BidSlammer", callback_data="account:unlink:bidslammer"
+                )
+            ]
+        )
+    elif not bs_problem:
+        bs_url = snipe_connect.build_snipe_connect_url(chat_id, config)
+        rows.append(
+            [InlineKeyboardButton("🎯 Підключити BidSlammer (API)", url=bs_url)]
+        )
+
     if chat_id in mac_test.owner_ids():
         rows.append([mac_test.menu_button()])
     vinted = sessions_db.list_sessions(
@@ -1122,6 +1153,16 @@ async def account_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         accounts_db.delete_account(chat_id, "ebay", config.accounts_db_path)
         await _edit_accounts_menu(
             query, chat_id, config, "🗑 eBay-акаунт відключено.\n\n" + accounts_menu_text(config)
+        )
+        return
+
+    if data == "account:unlink:bidslammer":
+        accounts_db.delete_account(chat_id, "bidslammer", config.accounts_db_path)
+        await _edit_accounts_menu(
+            query,
+            chat_id,
+            config,
+            "🗑 BidSlammer API-ключ відключено.\n\n" + accounts_menu_text(config),
         )
         return
 
