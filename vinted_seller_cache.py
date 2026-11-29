@@ -81,10 +81,9 @@ class VintedSellerCache:
     def _ttl_for(meta: dict[str, Any], is_miss: bool) -> float:
         if is_miss:
             return float(_env_int("VINTED_SELLER_MISS_CACHE_SECONDS", DEFAULT_MISS_CACHE_TTL_SECONDS))
-        has_age = parse_account_created_ts(meta) is not None
         has_fb = parse_feedback_count(meta) is not None
         has_rating = parse_seller_rating(meta) is not None or (parse_feedback_count(meta) == 0)
-        if has_age and has_fb and has_rating:
+        if has_fb and has_rating:
             return float(_env_int("VINTED_SELLER_CACHE_TTL_SECONDS", DEFAULT_SELLER_CACHE_TTL_SECONDS))
         return float(_env_int("VINTED_SELLER_PARTIAL_CACHE_SECONDS", DEFAULT_PARTIAL_CACHE_TTL_SECONDS))
 

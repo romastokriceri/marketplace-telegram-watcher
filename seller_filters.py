@@ -449,7 +449,9 @@ def has_complete_vinted_seller_meta(meta: dict[str, Any] | None) -> bool:
         count = parse_feedback_count(meta)
         if (count is None or count > 0) and parse_seller_rating(meta) is None:
             return False
-    if _truthy_default_on("SELLER_MIN_ACCOUNT_AGE_ENABLED"):
+    if _truthy_default_off("VINTED_REQUIRE_ACCOUNT_AGE") and _truthy_default_on(
+        "SELLER_MIN_ACCOUNT_AGE_ENABLED"
+    ):
         if parse_account_created_ts(meta) is None:
             return False
     return True

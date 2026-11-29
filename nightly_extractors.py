@@ -3,10 +3,6 @@ import logging
 
 from bs4 import BeautifulSoup
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
-
 from ai_filter import AiFilter
 from config import Config
 from db import Watch, get_active_watches
@@ -21,6 +17,7 @@ from vinted_extractors import (
     verify_proposed_path,
 )
 from vinted_parser import VintedParser, is_api_shaped_raw
+import vinted_dom_selectors
 
 import kleinanzeigen_extractors as ka_extractors
 from kleinanzeigen_parser import KleinanzeigenParser, _resolve_item_url
@@ -32,6 +29,7 @@ logger = logging.getLogger(__name__)
 # (кожна вимагає окремого запиту на сторінку деталей — тримаємо невеликим,
 # щоб не збільшувати навантаження/ризик rate-limit на додачу до звичайних watches)
 KA_DESCRIPTION_SAMPLE_SIZE = 10
+VINTED_SELLER_DIAG_SAMPLE_SIZE = 3
 
 # Нічний transport-probe: не спамити адміна щоночі про штатний html_fallback.
 # HTML fallback є штатним робочим режимом, тому в Telegram його не шлемо.
@@ -215,6 +213,15 @@ async def run_vinted_extractor_diagnostics(config: Config) -> None:
             raw_items = await parser.fetch_raw(**params)
             all_raw_items.extend(raw_items)
 
+        # Спочатку перевіряємо живі DOM-селектори сторінки поста (продавець/рейтинг/відгуки),
+        # навіть якщо каталог іде через HTML fallback.
+        await run_vinted_dom_seller_diagnostics(
+            config,
+            parser,
+            raw_items=all_raw_items,
+            admin_chat_ids=admin_chat_ids,
+        )
+
         # FIELD_STRATEGIES лише на API/embedded-shaped raw — html_itembox
         # stubs завжди «ламають» description/location і плодять шумні AI proposals.
         api_raw_items = [r for r in all_raw_items if is_api_shaped_raw(r)]
@@ -301,6 +308,135 @@ async def run_vinted_extractor_diagnostics(config: Config) -> None:
                 await send_alert(config.telegram_bot_token, chat_id, text)
     finally:
         await parser.aclose()
+
+
+async def run_vinted_dom_seller_diagnostics(
+    config: Config,
+    parser: VintedParser,
+    *,
+    raw_items: list[dict] | None = None,
+    item_htmls: list[str] | None = None,
+    admin_chat_ids: list[str] | None = None,
+) -> dict[str, bool]:
+    """Нічна перевірка DOM-селекторів сторінки поста Vinted (продавець/рейтинг/відгуки).
+
+    Аналог run_kleinanzeigen_extractor_diagnostics: відкриває до
+    VINTED_SELLER_DIAG_SAMPLE_SIZE реальних постів, перевіряє активні селектори
+    з vinted_dom_selectors.py і при поломці формує /approve_extractor <id>.
+    """
+    import asyncio
+
+    vinted_dom_selectors.purge_expired_dom_pending()
+    admins = admin_chat_ids if admin_chat_ids is not None else _admin_chat_ids(config)
+
+    htmls: list[str] = list(item_htmls or [])
+    if not htmls:
+        candidates = [
+            r for r in (raw_items or []) if isinstance(r, dict) and r.get("url")
+        ]
+        for raw in candidates[:VINTED_SELLER_DIAG_SAMPLE_SIZE]:
+            url = str(raw["url"])
+            dom = "de"
+            for code, host in parser.DOMAIN_HOSTS.items():
+                if host in url:
+                    dom = code
+                    break
+            html = await asyncio.to_thread(
+                parser.fetch_item_html_for_diagnostics_sync, url, domain=dom
+            )
+            if html:
+                htmls.append(html)
+
+    if not htmls:
+        logger.info("Vinted seller DOM diagnostics: no item HTML samples fetched, skipping")
+        return {}
+
+    fields = (
+        "item_seller_link",
+        "item_seller_username",
+        "item_seller_rating",
+        "item_seller_feedback_count",
+        "item_upload_date",
+    )
+    status_by_field: dict[str, bool] = {}
+
+    for field_name in fields:
+        fail_htmls = [
+            html
+            for html in htmls
+            if vinted_dom_selectors.extract_seller_field(html, field_name) is None
+        ]
+        if not fail_htmls:
+            status_by_field[field_name] = True
+            continue
+        # Якщо хоча б на частині постів селектор працює (напр., у нового продавця
+        # ще немає відгуків/рейтингу), не піднімаємо хибну тривогу.
+        if len(fail_htmls) < len(htmls):
+            status_by_field[field_name] = True
+            continue
+
+        status_by_field[field_name] = False
+        if vinted_dom_selectors.has_recent_dom_pending(field_name) is not None:
+            logger.info(
+                "Vinted seller DOM diagnostics: skipping %s, pending proposal already open",
+                field_name,
+            )
+            continue
+
+        diag = vinted_dom_selectors.diagnose_item_seller_selector(field_name, fail_htmls)
+        if not diag.new_selector:
+            logger.warning(
+                "Vinted seller DOM diagnostics: %s failed on %s/%s item pages, "
+                "no heuristic candidate found",
+                field_name,
+                len(fail_htmls),
+                len(htmls),
+            )
+            continue
+
+        verify = vinted_dom_selectors.verify_item_seller_selector(
+            field_name, diag.new_selector, htmls
+        )
+        if not verify.ok:
+            logger.info(
+                "Rejected Vinted seller DOM proposal field=%s selector=%s errors=%s",
+                field_name,
+                diag.new_selector,
+                verify.errors,
+            )
+            continue
+
+        pending = vinted_dom_selectors.create_pending_dom_selector(
+            field_name=field_name,
+            old_selector=diag.old_selector,
+            new_selector=diag.new_selector,
+            verify=verify,
+            sample_values=diag.sample_values,
+        )
+        text = (
+            "Vinted seller DOM selector proposal\n"
+            f"Field: {pending.field}\n"
+            f"Old: {pending.old_selector}\n"
+            f"New: {pending.new_selector}\n"
+            f"Verify: ratio={pending.verify.ratio:.0%} {_verify_summary(pending.verify.errors)}\n"
+            f"Samples: {pending.sample_values}\n"
+            f"Approve: /approve_extractor {pending.id}"
+        )
+        if not admins:
+            logger.warning(
+                "Vinted seller DOM proposal created (no admin chat): %s",
+                text.replace("\n", " | "),
+            )
+            continue
+        for chat_id in admins:
+            await send_alert(config.telegram_bot_token, chat_id, text)
+
+    logger.info(
+        "Vinted seller DOM diagnostics (%d item pages): %s",
+        len(htmls),
+        status_by_field,
+    )
+    return status_by_field
 
 
 async def _send_ka_proposal_alert(config: Config, admin_chat_ids: list[str], pending) -> None:
@@ -436,7 +572,11 @@ async def run_kleinanzeigen_extractor_diagnostics(config: Config) -> None:
     await _send_ka_proposal_alert(config, admin_chat_ids, pending)
 
 
-def start_nightly_extractor_scheduler(config: Config) -> AsyncIOScheduler:
+def start_nightly_extractor_scheduler(config: Config):
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
     scheduler = AsyncIOScheduler(timezone=config.timezone)
     scheduler.add_job(
         run_vinted_extractor_diagnostics,

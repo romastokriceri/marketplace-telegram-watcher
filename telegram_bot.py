@@ -2250,6 +2250,18 @@ async def approve_extractor_command(update: Update, context: ContextTypes.DEFAUL
         )
         return
 
+    import vinted_dom_selectors as dom_sel
+
+    dom = dom_sel.approve_pending_dom_selector(pending_id)
+    if dom is not None:
+        await update.effective_message.reply_text(
+            "Vinted seller DOM selector updated\n"
+            f"Field: {dom.field}\n"
+            f"Old: {dom.old_selector or '-'}\n"
+            f"New: {dom.new_selector}"
+        )
+        return
+
     await update.effective_message.reply_text(
         "Pending extractor/selector was not found or was already applied."
     )

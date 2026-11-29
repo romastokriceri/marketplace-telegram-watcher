@@ -171,6 +171,25 @@ def test_uploaded_from_item_details_html():
     assert "created_at_ts" in patch
     assert abs(patch["created_at_ts"] - (time.time() - 120)) < 5
 
+    # Modern Vinted DE without "vor": Hochgeladen | 2 Min. and Hochgeladen | wenigen Sek.
+    html_de_live = """
+    <div data-testid="item-attributes-upload_date">
+      <span>Hochgeladen</span><span>2 Min.</span>
+    </div>
+    """
+    patch_de = VintedParser._enrichment_from_item_html(html_de_live)
+    assert "created_at_ts" in patch_de
+    assert abs(patch_de["created_at_ts"] - (time.time() - 120)) < 5
+
+    html_de_few_sec = """
+    <div data-testid="item-attributes-upload_date">
+      <span>Hochgeladen</span><span>wenigen Sek.</span>
+    </div>
+    """
+    patch_sec = VintedParser._enrichment_from_item_html(html_de_few_sec)
+    assert "created_at_ts" in patch_sec
+    assert abs(patch_sec["created_at_ts"] - time.time()) < 15
+
 
 def test_is_api_shaped_raw():
     from vinted_parser import is_api_shaped_raw
@@ -240,6 +259,8 @@ def test_fetch_detail_uses_seller_cache_and_member_age_fallback(monkeypatch, tmp
 
     monkeypatch.setenv("VINTED_SELLER_CACHE_DB_PATH", str(tmp_path / "cache.db"))
     monkeypatch.setenv("VINTED_USER_LOOKUP_MIN_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("VINTED_REQUIRE_ACCOUNT_AGE", "1")
+    monkeypatch.setenv("VINTED_MEMBER_HTML_LOOKUP", "1")
     monkeypatch.setenv("VINTED_USE_CURL_CFFI", "0")
     hits: list[str] = []
 

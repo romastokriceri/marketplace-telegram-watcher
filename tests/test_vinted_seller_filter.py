@@ -121,6 +121,8 @@ def test_banned_and_breakdown_and_fail_closed(monkeypatch):
     assert parse_seller_rating({"positive_feedback_count": 2, "negative_feedback_count": 1}) == 3.67
 
     monkeypatch.setenv("VINTED_SELLER_FAIL_CLOSED", "1")
+    assert s._should_skip_seller(_item(id=1)) is True  # missing feedback/rating
+    monkeypatch.setenv("VINTED_REQUIRE_ACCOUNT_AGE", "1")
     assert s._should_skip_seller(_item(feedback_count=5, feedback_reputation=0.9)) is True  # missing age
     import time
 

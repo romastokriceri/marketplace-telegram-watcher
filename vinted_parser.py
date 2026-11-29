@@ -30,8 +30,10 @@ from seller_filters import (
     parse_account_created_ts,
     parse_feedback_count,
     parse_seller_rating,
+    should_skip_seller,
     _truthy_default_on,
 )
+from vinted_dom_selectors import extract_item_seller_dom
 from vinted_extractors import extract_field
 from vinted_seller_cache import VintedSellerCache
 
@@ -72,13 +74,16 @@ def is_api_shaped_raw(raw: dict) -> bool:
     return False
 
 
-def parse_relative_listed_age(text: str, *, now: float | None = None) -> float | None:
-    """«vor 3 Min» / «Uploaded 2 min ago» / «il y a 2 h» → unix ts публікації."""
+def parse_relative_listed_age(
+    text: str, *, now: float | None = None, allow_bare: bool = False
+) -> float | None:
+    """«vor 3 Min» / «Hochgeladen 2 Min.» / «Uploaded 2 min ago» / «il y a 2 h» → unix ts."""
     if not text:
         return None
     raw = " ".join(str(text).split())
-    # Часто в UI: "Uploaded 2 min ago" / "Hochgeladen vor 3 Min." — зрізаємо префікс
+    # Часто в UI: "Uploaded 2 min ago" / "Hochgeladen 2 Min." — зрізаємо префікс
     low_full = raw.lower()
+    had_upload_prefix = False
     for prefix in (
         "uploaded",
         "hochgeladen",
@@ -93,24 +98,48 @@ def parse_relative_listed_age(text: str, *, now: float | None = None) -> float |
     ):
         if low_full.startswith(prefix):
             raw = raw[len(prefix) :].lstrip(" :·|-")
+            had_upload_prefix = True
             break
-    patterns = (
-        # DE: vor 3 Min / vor 2 Std / vor 1 Tag
-        (r"vor\s+(\d+)\s*(minuten?|mins?|min\.?|stunden?|std\.?|tage?n?)\b", "de"),
-        # FR: il y a 3 min / 2 h / 1 jour
-        (r"il\s+y\s+a\s+(\d+)\s*(minutes?|mins?|min\.?|heures?|h|jours?|j)\b", "fr"),
-        # ES: hace 3 min / hace 2 h
-        (r"hace\s+(\d+)\s*(minutos?|mins?|min\.?|horas?|h|días?|dias?)\b", "es"),
-        # IT: 3 min fa / 2 ore fa
-        (r"(\d+)\s*(minuti?|mins?|min\.?|ore?|h|giorni?)\s+fa\b", "it"),
-        # PL: 3 min temu / 2 godz. temu
-        (r"(\d+)\s*(minut[y]?|min\.?|godz\.?|h|dni)\s+temu\b", "pl"),
-        # EN: 3 minutes ago / 2 hours ago / 2 min ago
-        (r"(\d+)\s*(minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago\b", "en"),
-        # UK short: 3m ago / 2h ago
-        (r"(\d+)\s*([mhd])\s*ago\b", "en_short"),
-    )
     low = raw.lower()
+    if (allow_bare or had_upload_prefix) and re.search(
+        r"\b(just\s+now|gerade\s+eben|soeben|jetzt|à\s+l'instant|ahora\s+mismo|adesso|przed\s+chwilą)\b",
+        low,
+    ):
+        return time.time() if now is None else now
+    if re.search(
+        r"\b(?:vor\s+)?(?:wenigen|einigen|a\s+few|few|quelques|unos|pochi|kilka)\s+"
+        r"(?:sek\.?|sekunden?|sec\.?|seconds?|secondes?|segundos?|secondi?|sekund)\b",
+        low,
+    ):
+        return (time.time() if now is None else now) - 5.0
+
+    patterns = [
+        # DE: vor 3 Min / vor 2 Std / vor 1 Tag
+        (r"vor\s+(\d+)\s*(sekunden?|sek\.?|minuten?|mins?|min\.?|stunden?|std\.?|tage?n?)\b", "de"),
+        # FR: il y a 3 min / 2 h / 1 jour
+        (r"il\s+y\s+a\s+(\d+)\s*(secondes?|sec\.?|minutes?|mins?|min\.?|heures?|h|jours?|j)\b", "fr"),
+        # ES: hace 3 min / hace 2 h
+        (r"hace\s+(\d+)\s*(segundos?|sec\.?|minutos?|mins?|min\.?|horas?|h|días?|dias?)\b", "es"),
+        # IT: 3 min fa / 2 ore fa
+        (r"(\d+)\s*(secondi?|sec\.?|minuti?|mins?|min\.?|ore?|h|giorni?)\s+fa\b", "it"),
+        # PL: 3 min temu / 2 godz. temu
+        (r"(\d+)\s*(sekund[y]?|sek\.?|minut[y]?|min\.?|godz\.?|h|dni)\s+temu\b", "pl"),
+        # EN: 3 minutes ago / 2 hours ago / 2 min ago
+        (r"(\d+)\s*(seconds?|secs?|sec\.?|minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago\b", "en"),
+        # UK short: 3m ago / 2h ago
+        (r"(\d+)\s*([smhd])\s*ago\b", "en_short"),
+    ]
+    if allow_bare or had_upload_prefix:
+        # Сучасний Vinted DOM: "Hochgeladen 2 Min." / "Uploaded 5 min" без "vor"/"ago"
+        patterns.append(
+            (
+                r"(\d+)\s*(sekunden?|sek\.?|seconds?|secs?|sec\.?|secondes?|secondi?|segundos?|sekund[y]?|"
+                r"minuten?|mins?|min\.?|minutes?|minuti?|minutos?|minuty?|minut|"
+                r"stunden?|std\.?|hours?|hrs?|heures?|horas?|ore?|godz\.?|"
+                r"tage?n?|days?|jours?|días?|dias?|giorni?|dni|h|m|d|s)\b",
+                "bare",
+            )
+        )
     for pat, _kind in patterns:
         m = re.search(pat, low, re.I)
         if not m:
@@ -118,6 +147,24 @@ def parse_relative_listed_age(text: str, *, now: float | None = None) -> float |
         n = int(m.group(1))
         unit = m.group(2).lower().rstrip(".")
         if unit in {
+            "s",
+            "sec",
+            "secs",
+            "sek",
+            "sekunde",
+            "sekunden",
+            "sekund",
+            "sekundy",
+            "second",
+            "seconds",
+            "seconde",
+            "secondes",
+            "secondi",
+            "segundo",
+            "segundos",
+        }:
+            delta = n
+        elif unit in {
             "m",
             "min",
             "mins",
@@ -2206,7 +2253,12 @@ class VintedParser(Parser):
                         "Vinted item HTML enrich miss %s", item_id, exc_info=True
                     )
 
-        # 2) Якщо продавець досі неповний (напр., бракує created_at / відгуків),
+        # 2) Якщо продавець уже завідомо провалює фільтр (напр. < 2 відгуків або < 2.0 зірок) —
+        #    не витрачаємо додатковий запит на профіль.
+        if should_skip_seller("vinted", item.seller_meta):
+            return item
+
+        # 3) Якщо продавець досі неповний (напр., бракує created_at),
         #    тягнемо профіль продавця 1 раз на 24 год і кешуємо по user.id.
         self.apply_cached_seller_meta(item)
         uid = (item.seller_meta or {}).get("id")
@@ -2214,6 +2266,7 @@ class VintedParser(Parser):
             uid not in (None, "")
             and not has_complete_vinted_seller_meta(item.seller_meta)
             and not self._is_cooling(domain)
+            and not self._api_endpoint_blocked("_users_api_blocked_until", domain)
         ):
             _, is_miss = cache.get(domain, uid)
             if not is_miss:
@@ -2253,7 +2306,7 @@ class VintedParser(Parser):
                         "Referer": item.url or f"https://www.{host}/items/{item.item_id}",
                         "X-Requested-With": "XMLHttpRequest",
                     },
-                    timeout=8,
+                    timeout=6,
                 )
                 status = self._http_status(resp)
                 if status == 200:
@@ -2265,7 +2318,11 @@ class VintedParser(Parser):
                         if has_complete_vinted_seller_meta(item.seller_meta):
                             return
                 elif status == 429:
-                    self._apply_429_cooldown(domain, resp)
+                    # Не морозимо весь домен каталогу через secondary user lookup
+                    self._mark_api_endpoint_blocked(
+                        "_users_api_blocked_until", domain, 120.0
+                    )
+                    cache.put(domain, user_id, item.seller_meta or {}, is_miss=True)
                     return
                 elif status in (401, 403, 404):
                     self._mark_api_endpoint_blocked(
@@ -2276,8 +2333,12 @@ class VintedParser(Parser):
                     "Vinted user API enrich miss user=%s", user_id, exc_info=True
                 )
 
-        # 2b) HTML /member/{user_id} (якщо API недоступний або не віддав created_at)
-        if not has_complete_vinted_seller_meta(item.seller_meta):
+        # 2b) HTML /member/{user_id} — лише якщо явно увімкнено VINTED_MEMBER_HTML_LOOKUP=1
+        #     (на сучасному Vinted у DOM /member/{id} немає "Mitglied seit").
+        if (
+            _env_truthy("VINTED_MEMBER_HTML_LOOKUP", "0")
+            and not has_complete_vinted_seller_meta(item.seller_meta)
+        ):
             member_url = f"https://www.{host}/member/{user_id}"
             try:
                 resp = self._session_get(
@@ -2293,7 +2354,10 @@ class VintedParser(Parser):
                 )
                 status = self._http_status(resp)
                 if status == 429:
-                    self._apply_429_cooldown(domain, resp)
+                    self._mark_api_endpoint_blocked(
+                        "_users_api_blocked_until", domain, 120.0
+                    )
+                    cache.put(domain, user_id, item.seller_meta or {}, is_miss=True)
                     return
                 if status == 200:
                     body = getattr(resp, "text", None) or ""
@@ -2408,70 +2472,14 @@ class VintedParser(Parser):
 
     @classmethod
     def _extract_dom_seller_hints(cls, html: str) -> dict:
-        """Fallback по DOM сторінки товару/профілю: /member/{id}, зірки, відгуки."""
-        user: dict = {}
-        try:
-            soup = BeautifulSoup(html, "html.parser")
-        except Exception:
-            soup = None
-
-        # Посилання на профіль продавця: /member/123456-username
-        m_link = re.search(r'/member/(\d+)(?:-([A-Za-z0-9._-]+))?', html)
-        if m_link:
-            user["id"] = int(m_link.group(1))
-            if m_link.group(2):
-                user["login"] = m_link.group(2)
-
-        if soup is not None:
-            # Рейтинг з aria-label / title на елементах рейтингу
-            rating_candidates: list[str] = []
-            for el in soup.find_all(
-                attrs={"aria-label": re.compile(r"\d+(?:[.,]\d+)?\s*(?:/|out\s+of|of|von|sur|de|su|z)\s*5", re.I)}
-            ):
-                lbl = el.get("aria-label") or ""
-                if lbl:
-                    rating_candidates.append(lbl)
-                parent_txt = el.parent.get_text(" ", strip=True) if el.parent else ""
-                if parent_txt:
-                    rating_candidates.append(parent_txt)
-
-            for el in soup.find_all(
-                attrs={"data-testid": re.compile(r"(?:seller|user|rating|feedback)", re.I)}
-            ):
-                txt = el.get_text(" ", strip=True)
-                if txt and len(txt) <= 120:
-                    rating_candidates.append(txt)
-                lbl = el.get("aria-label") or ""
-                if lbl:
-                    rating_candidates.append(lbl)
-
-            for txt in rating_candidates:
-                if "rating" not in user:
-                    rm = re.search(
-                        r"(\d+(?:[.,]\d+)?)\s*(?:/|out\s+of|of|von|sur|de|su|z)\s*5",
-                        txt,
-                        re.I,
-                    )
-                    if rm:
-                        try:
-                            val = float(rm.group(1).replace(",", "."))
-                            if 0.0 <= val <= 5.0:
-                                user["rating"] = val
-                        except ValueError:
-                            pass
-                if "feedback_count" not in user:
-                    cm = re.search(
-                        r"\((\d+)\)|(\d+)\s*(?:reviews?|bewertungen?|évaluations?|avis|valoraciones?|recensioni|opinii)",
-                        txt,
-                        re.I,
-                    )
-                    if cm:
-                        raw_cnt = cm.group(1) or cm.group(2)
-                        try:
-                            user["feedback_count"] = int(raw_cnt)
-                        except (TypeError, ValueError):
-                            pass
-
+        """Fallback по DOM сторінки товару/профілю через self-healing селектори."""
+        user = extract_item_seller_dom(html)
+        if "id" not in user:
+            m_link = re.search(r"/member/(\d+)(?:-([A-Za-z0-9._-]+))?", html)
+            if m_link:
+                user["id"] = int(m_link.group(1))
+                if m_link.group(2) and "login" not in user:
+                    user["login"] = m_link.group(2)
         return user
 
     @classmethod
@@ -2598,7 +2606,11 @@ class VintedParser(Parser):
         if not html:
             return patch
 
-        user_obj, item_ts = cls._extract_user_from_html_payloads(html)
+        dom_user = cls._extract_dom_seller_hints(html)
+        preferred_uid = str(dom_user["id"]) if dom_user.get("id") else None
+        user_obj, item_ts = cls._extract_user_from_html_payloads(
+            html, preferred_user_id=preferred_uid
+        )
         if item_ts is not None:
             patch["created_at_ts"] = item_ts
 
@@ -2626,7 +2638,6 @@ class VintedParser(Parser):
                 patch["created_at_ts"] = ts
 
         # Об'єднуємо user з JSON і DOM-підказками
-        dom_user = cls._extract_dom_seller_hints(html)
         if user_obj or dom_user:
             merged_user = dict(user_obj or {})
             for k, v in dom_user.items():
@@ -2672,7 +2683,24 @@ class VintedParser(Parser):
         )
 
         if soup is not None:
-            # 1) будь-який span/div з повним «Uploaded 2 min ago»
+            # 0) Прямий селектор [data-testid='item-attributes-upload_date'] (напр. "Hochgeladen 2 Min.")
+            import vinted_dom_selectors as _dom_sel
+
+            for sel in _dom_sel.SELLER_SELECTORS.get(
+                "item_upload_date", ["[data-testid='item-attributes-upload_date']"]
+            ):
+                try:
+                    up_el = soup.select_one(sel)
+                except Exception:
+                    up_el = None
+                if up_el is not None:
+                    ts = parse_relative_listed_age(
+                        up_el.get_text(" ", strip=True), allow_bare=True
+                    )
+                    if ts:
+                        return ts
+
+            # 1) будь-який span/div з повним «Uploaded 2 min ago» / «Hochgeladen 2 Min.»
             for el in soup.find_all(["span", "div", "time", "p"]):
                 text = el.get_text(" ", strip=True)
                 if not text or len(text) > 80:
@@ -2709,17 +2737,18 @@ class VintedParser(Parser):
         m = re.search(
             r"(?:Uploaded|Hochgeladen|Mis en ligne|Subido|Caricato|Dodano)"
             r"[\s·:\-]*"
-            r"(\d+\s*(?:minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago"
+            r"(?:\d+\s*(?:minutes?|mins?|min\.?|hours?|hrs?|h|days?)\s+ago"
             r"|vor\s+\d+\s*\w+"
             r"|il\s+y\s+a\s+\d+\s*\w+"
             r"|hace\s+\d+\s*\w+"
             r"|\d+\s*\w+\s+fa"
-            r"|\d+\s*\w+\s+temu)",
+            r"|\d+\s*\w+\s+temu"
+            r"|\d+\s*(?:sek\.?|min\.?|std\.?|tage?n?|hours?|days?|godz\.?|dni|h|m|d))",
             html,
             re.I,
         )
         if m:
-            return parse_relative_listed_age(m.group(0))
+            return parse_relative_listed_age(m.group(0), allow_bare=True)
         return None
 
     def probe_transport_sync(
@@ -2853,6 +2882,86 @@ class VintedParser(Parser):
         keywords: list[str] | None = None,
     ) -> VintedTransportProbe:
         return await asyncio.to_thread(self.probe_transport_sync, domain, keywords)
+
+    def fetch_catalog_html_for_diagnostics_sync(
+        self,
+        domain: str = DEFAULT_DOMAIN,
+        keywords: list[str] | None = None,
+        *,
+        use_playwright: bool = False,
+    ) -> str:
+        """Відкриває сторінку каталогу Vinted і повертає HTML для перевірки селекторів."""
+        params = self._params(keywords or ["nike"])
+        host = self._host_for(domain)
+        catalog_url = f"https://www.{host}/catalog?{urlencode(self._catalog_query(params))}"
+        if use_playwright:
+            return self._catalog_html_via_playwright(catalog_url, domain)
+        if not self._bootstrap_session(domain):
+            return ""
+        body = self._warm_catalog_page(domain, params) or ""
+        if "product-item-id-" not in body and _playwright_catalog_enabled():
+            pw = self._catalog_html_via_playwright(catalog_url, domain)
+            if pw:
+                return pw
+        return body
+
+    def fetch_item_html_for_diagnostics_sync(
+        self,
+        item_url: str,
+        *,
+        domain: str = DEFAULT_DOMAIN,
+        use_playwright: bool = False,
+    ) -> str:
+        """Відкриває сторінку поста Vinted і повертає HTML для перевірки селекторів продавця."""
+        host = self._host_for(domain)
+        if use_playwright:
+            try:
+                from playwright.sync_api import sync_playwright
+
+                proxy = self._current_proxy_url()
+                launch_kwargs: dict = {"headless": True}
+                if proxy:
+                    launch_kwargs["proxy"] = self._playwright_proxy(proxy)
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    context = browser.new_context(
+                        user_agent=self.DEFAULT_HEADERS["User-Agent"],
+                        viewport={"width": 1365, "height": 900},
+                    )
+                    page = context.new_page()
+                    page.goto(item_url, wait_until="domcontentloaded", timeout=15000)
+                    try:
+                        page.wait_for_selector("a[href*='/member/']", timeout=8000)
+                    except Exception:
+                        page.wait_for_timeout(800)
+                    html = page.content()
+                    context.close()
+                    browser.close()
+                return html or ""
+            except Exception:
+                logger.debug("Playwright item HTML diagnostics failed", exc_info=True)
+                return ""
+
+        if not self._bootstrap_session(domain):
+            return ""
+        session = self._get_session(domain)
+        try:
+            resp = self._session_get(
+                session,
+                item_url,
+                headers={
+                    **self.BOOTSTRAP_HEADERS,
+                    "Referer": f"https://www.{host}/catalog",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+                timeout=12,
+                allow_redirects=True,
+            )
+            if self._http_status(resp) == 200:
+                return getattr(resp, "text", None) or ""
+        except Exception:
+            logger.debug("Item HTML diagnostics fetch failed for %s", item_url, exc_info=True)
+        return ""
 
     async def aclose(self) -> None:
         for session in self._sessions.values():
