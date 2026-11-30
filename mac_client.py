@@ -293,3 +293,49 @@ def profile_delete(account_id: str, domain: str) -> dict:
     return _request(
         "POST", "/v1/profile/delete", {"account_id": account_id, "domain": domain}, timeout=30
     )
+
+
+def _check_ebay_account(account_id: str, domain: str | None = None) -> dict | None:
+    if not _ACCOUNT_ID_RE.fullmatch(account_id or ""):
+        return _bad("невірний account_id")
+    if domain is not None:
+        from checkout.ebay_selectors import normalize_ebay_host
+
+        if not normalize_ebay_host(domain):
+            return _bad("невірний домен eBay")
+    return None
+
+
+def ebay_session_check(account_id: str, domain: str) -> dict:
+    err = _check_ebay_account(account_id, domain)
+    if err:
+        return err
+    return _request(
+        "POST", "/v1/ebay/session/check", {"account_id": account_id, "domain": domain}, timeout=120
+    )
+
+
+def ebay_prepare(
+    request_id: str, item_url: str, account_id: str, domain: str, *, timeout_s: float = 120
+) -> dict:
+    err = _check_ebay_account(account_id, domain)
+    if err:
+        return err
+    body = {
+        "request_id": request_id,
+        "item_url": item_url,
+        "account_id": account_id,
+        "domain": domain,
+    }
+    return _request("POST", "/v1/ebay/prepare", body, timeout=timeout_s)
+
+
+def ebay_pay(checkout_id: str, expected_total_cents: int, currency: str) -> dict:
+    if not checkout_id:
+        return _bad("порожній checkout_id")
+    return _request(
+        "POST",
+        "/v1/ebay/pay/" + urllib.parse.quote(checkout_id, safe=""),
+        {"expected_total_cents": int(expected_total_cents), "currency": currency},
+        timeout=150,
+    )

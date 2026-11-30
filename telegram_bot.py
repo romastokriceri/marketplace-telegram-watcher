@@ -2817,6 +2817,9 @@ def build_application(config: Config) -> Application:
 
     purchase_handlers.register(application)
     snipe_handlers.register(application)
+    import ebay_buy_handlers
+
+    ebay_buy_handlers.register(application)
 
     application.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^newwatch:"))
     application.add_handler(CallbackQueryHandler(tag_pauseall_callback, pattern=r"^tag:pauseall:"))

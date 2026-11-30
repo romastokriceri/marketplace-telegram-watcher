@@ -548,6 +548,10 @@ class TrayBuyerApp:
                 checked=lambda _: is_autostart_enabled(),
             ),
             pystray.MenuItem("🌐 Відкрити Vinted", lambda *_: self.open_vinted()),
+            pystray.MenuItem(
+                "🛍️ Відкрити eBay",
+                lambda *_: webbrowser.open("https://www.ebay.de/"),
+            ),
             pystray.MenuItem("📂 Папка логів", lambda *_: self.open_logs_folder()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("❌ Вихід", lambda *_: self.shutdown()),

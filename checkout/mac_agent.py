@@ -81,11 +81,17 @@ def normalize_domain(value: object) -> str | None:
     return host if _VINTED_DOMAIN_RE.fullmatch(host) else None
 
 
+def normalize_any_domain(value: object) -> str | None:
+    from checkout.ebay_selectors import normalize_ebay_host
+
+    return normalize_domain(value) or normalize_ebay_host(value)
+
+
 def profile_key(account_id: str, domain: str) -> str:
     """Stable in-memory key / profile suffix: ``<account_id>-<domain>``."""
     if not valid_account_id(account_id):
         raise ValueError("invalid account_id")
-    if normalize_domain(domain) != domain:
+    if normalize_any_domain(domain) != domain:
         raise ValueError("invalid domain")
     return f"{account_id}-{domain}"
 
@@ -3247,6 +3253,40 @@ async def cancel_checkout(
 ) -> dict[str, bool]:
     _verify_secret(x_mac_agent_secret)
     return {"cancelled": await agent.cancel(checkout_id)}
+
+
+@app.post("/v1/ebay/prepare", response_model=PrepareResponse)
+async def ebay_prepare_route(
+    payload: PrepareRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> PrepareResponse:
+    _verify_secret(x_mac_agent_secret)
+    from checkout.ebay_agent import ebay_prepare
+
+    return await ebay_prepare(agent, payload)
+
+
+@app.post("/v1/ebay/pay/{checkout_id}", response_model=PayResponse)
+async def ebay_pay_route(
+    checkout_id: str,
+    payload: PayRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> PayResponse:
+    _verify_secret(x_mac_agent_secret)
+    from checkout.ebay_agent import ebay_pay
+
+    return await ebay_pay(agent, checkout_id, payload)
+
+
+@app.post("/v1/ebay/session/check", response_model=SessionCheckResponse)
+async def ebay_session_check_route(
+    payload: SessionCheckRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> SessionCheckResponse:
+    _verify_secret(x_mac_agent_secret)
+    from checkout.ebay_agent import ebay_session_check
+
+    return await ebay_session_check(agent, payload.account_id, payload.domain)
 
 
 def main() -> None:

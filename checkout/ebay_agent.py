@@ -1,0 +1,386 @@
+"""eBay Buy It Now + Checkout automation helpers for the local browser agent.
+
+Reuses the persistent Chrome profile manager and parking/pay safeguards from
+``checkout.mac_agent`` while isolating eBay selectors and flows in this module.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from urllib.parse import urlparse
+
+from checkout.ebay_selectors import (
+    EBAY_ADDRESS_SELECTORS,
+    EBAY_BUY_NOW_SELECTORS,
+    EBAY_CONTINUE_SELECTORS,
+    EBAY_COOKIE_ACCEPT_SELECTORS,
+    EBAY_LOGGED_IN_SELECTORS,
+    EBAY_PAY_SCREEN_SELECTORS,
+    EBAY_PAYMENT_SELECTORS,
+    EBAY_SHIPPING_SELECTORS,
+    EBAY_SIGNIN_SELECTORS,
+    EBAY_TOTAL_SELECTORS,
+    host_from_ebay_item_url,
+    normalize_ebay_host,
+)
+from checkout.timing import CheckoutTrace
+
+logger = logging.getLogger(__name__)
+
+
+async def _first_visible(page, selectors: tuple[str, ...], timeout_ms: int = 800):
+    for sel in selectors:
+        loc = page.locator(sel).first
+        try:
+            await loc.wait_for(state="visible", timeout=timeout_ms)
+            return loc, sel
+        except Exception:
+            continue
+    return None, None
+
+
+async def _dismiss_ebay_cookies(page) -> None:
+    loc, _ = await _first_visible(page, EBAY_COOKIE_ACCEPT_SELECTORS, timeout_ms=700)
+    if loc is not None:
+        try:
+            await loc.click()
+            await page.wait_for_timeout(200)
+        except Exception:
+            pass
+
+
+async def _is_ebay_logged_in(page) -> bool:
+    for sel in EBAY_SIGNIN_SELECTORS:
+        try:
+            if await page.locator(sel).first.is_visible():
+                return False
+        except Exception:
+            continue
+    for sel in EBAY_LOGGED_IN_SELECTORS:
+        try:
+            if await page.locator(sel).first.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _read_text(page, selectors: tuple[str, ...]) -> str | None:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible():
+                text = (await loc.inner_text(timeout=1_000)).strip()
+                if text:
+                    return text
+        except Exception:
+            continue
+    return None
+
+
+async def _read_ebay_summary(page):
+    from checkout.mac_agent import CheckoutSummary, parse_money
+
+    total_text = await _read_text(page, EBAY_TOTAL_SELECTORS)
+    shipping_text = await _read_text(page, EBAY_SHIPPING_SELECTORS)
+    pay_text = await _read_text(page, EBAY_PAYMENT_SELECTORS)
+    addr_text = await _read_text(page, EBAY_ADDRESS_SELECTORS)
+
+    parsed_total = parse_money(total_text or "")
+    parsed_ship = parse_money(shipping_text or "")
+    return CheckoutSummary(
+        total_cents=parsed_total[0] if parsed_total else None,
+        currency=parsed_total[1] if parsed_total else (parsed_ship[1] if parsed_ship else None),
+        shipping_cents=parsed_ship[0] if parsed_ship else None,
+        address_present=bool(addr_text) if addr_text is not None else None,
+        card_present=bool(pay_text) if pay_text is not None else None,
+    )
+
+
+async def ebay_session_check(agent, account_id: str, domain: str):
+    from checkout.mac_agent import (
+        ProfileBusyError,
+        ProfileLaunchError,
+        SessionCheckResponse,
+        valid_account_id,
+    )
+
+    host = normalize_ebay_host(domain)
+    if not valid_account_id(account_id):
+        return SessionCheckResponse(ok=False, code="bad_account", message="Невірний account_id.")
+    if not host:
+        return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен eBay.")
+
+    try:
+        async with agent.acquire_profile(account_id, host):
+            context = await agent._launch_profile(account_id, host)
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=20_000)
+                await _dismiss_ebay_cookies(page)
+                logged_in = await _is_ebay_logged_in(page)
+                if logged_in:
+                    return SessionCheckResponse(
+                        ok=True,
+                        code="ok",
+                        message=f"eBay ({host}) увійшов.",
+                        logged_in=True,
+                        token_fresh=True,
+                    )
+                return SessionCheckResponse(
+                    ok=False,
+                    code="login_required",
+                    message=f"У браузері потрібен вхід на {host}. Відкрийте eBay і увійдіть.",
+                    logged_in=False,
+                    token_fresh=False,
+                )
+            finally:
+                await agent._close_ctx(context)
+    except ProfileBusyError:
+        return SessionCheckResponse(ok=False, code="profile_busy", message="Профіль зайнятий.")
+    except ProfileLaunchError as exc:
+        return SessionCheckResponse(ok=False, code="browser_error", message=f"Помилка Chrome: {exc}")
+    except Exception as exc:
+        logger.exception("eBay session check failed")
+        return SessionCheckResponse(ok=False, code="browser_error", message=f"Помилка: {type(exc).__name__}")
+
+
+async def ebay_prepare(agent, request):
+    from checkout.mac_agent import (
+        PrepareResponse,
+        ProfileBusyError,
+        ProfileLaunchError,
+        _pay_armed,
+        _step_pause,
+        _timeout_ms,
+        valid_account_id,
+    )
+
+    trace = CheckoutTrace(request_id=request.request_id)
+    host = host_from_ebay_item_url(request.item_url)
+    if not host:
+        return agent._response(
+            trace,
+            ok=False,
+            code="invalid_item_url",
+            message="Потрібне HTTPS-посилання на лот eBay (/itm/...).",
+        )
+    if not valid_account_id(request.account_id):
+        return agent._response(trace, ok=False, code="bad_account", message="Невірний account_id.")
+
+    key = f"{request.account_id}-{host}"
+    keep_open = False
+    context = None
+    try:
+        async with agent.acquire_profile(request.account_id, host):
+            with trace.stage("chrome_launch"):
+                context = await agent._profile_context(key, request.account_id, host)
+                page = context.pages[0] if context.pages else await context.new_page()
+            page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
+
+            with trace.stage("item_navigation"):
+                resp = await page.goto(
+                    request.item_url,
+                    wait_until="domcontentloaded",
+                    timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
+                )
+            status = getattr(resp, "status", None)
+            if status == 404:
+                return agent._response(
+                    trace, ok=False, code="item_unavailable",
+                    message="Лот eBay більше недоступний.", domain=host,
+                )
+
+            await _dismiss_ebay_cookies(page)
+            if not await _is_ebay_logged_in(page):
+                keep_open = True
+                return agent._response(
+                    trace,
+                    ok=False,
+                    code="login_required",
+                    message=f"Потрібен вхід у {host}. Вікно браузера залишено відкритим для логіну.",
+                    domain=host,
+                )
+
+            await _step_pause(page)
+            with trace.stage("buy_now_click"):
+                buy_loc, _ = await _first_visible(page, EBAY_BUY_NOW_SELECTORS, timeout_ms=4_000)
+                if buy_loc is None:
+                    return agent._response(
+                        trace,
+                        ok=False,
+                        code="buy_not_found",
+                        message="Кнопку Buy It Now не знайдено (можливо аукціон або лот продано).",
+                        domain=host,
+                    )
+                await buy_loc.click()
+
+            await page.wait_for_timeout(400)
+            cont_loc, _ = await _first_visible(page, EBAY_CONTINUE_SELECTORS, timeout_ms=1_500)
+            if cont_loc is not None:
+                try:
+                    await cont_loc.click()
+                except Exception:
+                    pass
+
+            with trace.stage("checkout_wait"):
+                pay_loc, _ = await _first_visible(page, EBAY_PAY_SCREEN_SELECTORS, timeout_ms=15_000)
+                if pay_loc is None:
+                    cur_url = page.url or ""
+                    if "signin.ebay." in cur_url:
+                        keep_open = True
+                        return agent._response(
+                            trace, ok=False, code="login_required",
+                            message="eBay запросив повторний вхід. Вікно відкрито.", domain=host,
+                        )
+                    return agent._response(
+                        trace, ok=False, code="checkout_incomplete",
+                        message="Не вдалося дійти до екрана оплати eBay.", domain=host,
+                    )
+
+            with trace.stage("read_summary"):
+                summary = await _read_ebay_summary(page)
+
+            checkout_id = str(uuid.uuid4())
+            agent._park(key, checkout_id, host, context, page)
+            keep_open = True
+            return PrepareResponse(
+                ok=True,
+                code="checkout_ready",
+                message="eBay checkout підготовлено (оплата ще не натиснута).",
+                checkout_id=checkout_id,
+                domain=host,
+                screenshot_saved=await agent._screenshot(page, request.request_id),
+                trace_id=trace.trace_id,
+                elapsed_ms=trace.total_ms(),
+                timings=trace.as_list(),
+                summary=summary,
+                pay_armed=_pay_armed(),
+            )
+    except ProfileBusyError:
+        return agent._response(
+            trace, ok=False, code="profile_busy",
+            message="Профіль eBay зараз зайнятий іншою дією.", domain=host,
+        )
+    except ProfileLaunchError as exc:
+        return agent._response(
+            trace, ok=False, code="browser_error",
+            message=f"Помилка запуску Chrome: {exc}", domain=host,
+        )
+    except Exception as exc:
+        logger.exception("eBay prepare failed")
+        return agent._response(
+            trace, ok=False, code="browser_error",
+            message=f"Помилка eBay prepare: {type(exc).__name__}", domain=host,
+        )
+    finally:
+        if not keep_open and context is not None:
+            await agent._close_ctx(context)
+
+
+def _url_path(url: str | None) -> str | None:
+    return urlparse(url or "").path or None
+
+
+async def ebay_pay(agent, checkout_id: str, request):
+    from checkout.mac_agent import (
+        PayResponse,
+        _pay_allowed,
+        _pay_dry,
+        _watch_after_pay,
+    )
+
+    if not _pay_allowed():
+        return PayResponse(
+            ok=False, code="pay_disabled",
+            message="Оплата вимкнена (MAC_AGENT_ALLOW_PAY != 1).", checkout_id=checkout_id,
+        )
+
+    async with agent._lock:
+        slot = agent._slot_for_checkout(checkout_id)
+        if slot is None:
+            return PayResponse(
+                ok=False, code="not_ready",
+                message="Припаркований eBay checkout не знайдено або він протух.",
+                checkout_id=checkout_id,
+            )
+        if slot.paid:
+            return PayResponse(
+                ok=False, code="already_paid",
+                message="Кнопка оплати для цього checkout_id вже натискалась.",
+                checkout_id=checkout_id,
+            )
+
+        summary = await _read_ebay_summary(slot.page)
+        if summary.total_cents is None:
+            return PayResponse(
+                ok=False, code="not_ready",
+                message="Не вдалося прочитати підсумкову суму на чекауті eBay.",
+                checkout_id=checkout_id,
+            )
+        if summary.total_cents > request.expected_total_cents:
+            return PayResponse(
+                ok=False, code="amount_mismatch",
+                message=f"Сума зросла: {summary.total_cents / 100:.2f} > {request.expected_total_cents / 100:.2f}.",
+                checkout_id=checkout_id,
+                total_cents=summary.total_cents,
+                currency=summary.currency or request.currency,
+            )
+
+        pay_loc, _ = await _first_visible(slot.page, EBAY_PAY_SCREEN_SELECTORS, timeout_ms=2_000)
+        if pay_loc is None:
+            return PayResponse(
+                ok=False, code="not_ready",
+                message="Кнопка Confirm and pay недоступна.",
+                checkout_id=checkout_id,
+            )
+
+        if _pay_dry():
+            return PayResponse(
+                ok=False, code="would_click",
+                message="DRY-RUN: перевірки пройшли, але реальний клік оплати вимкнено (MAC_AGENT_PAY_DRY=1).",
+                checkout_id=checkout_id,
+                total_cents=summary.total_cents,
+                currency=summary.currency or request.currency,
+                url_path=_url_path(slot.page.url),
+            )
+
+        slot.paid = True
+        try:
+            await pay_loc.click()
+        except Exception as exc:
+            return PayResponse(
+                ok=False, code="pay_error",
+                message=f"Не вдалося натиснути Confirm and pay: {type(exc).__name__}",
+                checkout_id=checkout_id,
+            )
+
+        verdict, path = await _watch_after_pay(slot.page)
+        if verdict == "confirmed":
+            return PayResponse(
+                ok=True, code="order_confirmed",
+                message="Замовлення eBay оплачено!",
+                checkout_id=checkout_id,
+                total_cents=summary.total_cents,
+                currency=summary.currency or request.currency,
+                url_path=path,
+            )
+        if verdict == "three_ds":
+            return PayResponse(
+                ok=False, code="three_ds_required",
+                message="Потрібне підтвердження банку / 3DS у відкритому вікні браузера.",
+                checkout_id=checkout_id,
+                total_cents=summary.total_cents,
+                currency=summary.currency or request.currency,
+                url_path=path,
+            )
+        return PayResponse(
+            ok=False, code="pay_clicked_unverified",
+            message="Кнопку оплати натиснуто. Перевірте результат у відкритому вікні або в кабінеті eBay.",
+            checkout_id=checkout_id,
+            total_cents=summary.total_cents,
+            currency=summary.currency or request.currency,
+            url_path=path,
+        )

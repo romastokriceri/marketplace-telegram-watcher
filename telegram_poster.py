@@ -397,6 +397,15 @@ def build_action_button(
                 text="🎯 Снайпити",
                 callback_data=f"snipe:ask:{item.item_id}:{_ebay_marketplace_from_item(item)}",
             )
+        if not is_auction and os.getenv("CHECKOUT_MODE", "").strip().lower() == "local_playwright":
+            from ebay_parser import normalize_ebay_item_id
+
+            legacy_id = normalize_ebay_item_id(item.item_id) or item.item_id
+            if legacy_id and str(legacy_id).isdigit():
+                return InlineKeyboardButton(
+                    text="🛒 Придбати (агент)",
+                    callback_data=f"ebay:buy:{legacy_id}:{_ebay_marketplace_from_item(item)}",
+                )
         return None
 
     if platform == "kleinanzeigen":
