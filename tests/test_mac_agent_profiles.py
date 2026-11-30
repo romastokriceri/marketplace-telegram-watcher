@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -50,6 +52,11 @@ def test_profile_for_uses_root_override_and_has_no_symlink_dependency(monkeypatc
     assert path.parent == tmp_path
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="On Windows the default root is data/vinted_agent_profiles; "
+    "see test_win_agent_proxy.py::test_windows_defaults_and_chromium_kwargs",
+)
 def test_profile_for_default_root(monkeypatch):
     monkeypatch.delenv("MAC_VINTED_PROFILE_DIR", raising=False)
     path = _profile_for("test1", "vinted.fr")

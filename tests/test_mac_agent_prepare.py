@@ -353,7 +353,7 @@ def test_normal_page_does_not_start_a_cooldown(monkeypatch):
 
 def test_step_pause_is_between_half_a_second_and_two_by_default():
     values = {mac_agent._step_pause_ms() for _ in range(200)}
-    assert min(values) >= 500 and max(values) <= 2000 and len(values) > 1
+    assert min(values) >= 150 and max(values) <= 350 and len(values) > 1
 
 
 def test_step_pause_can_be_switched_off_or_capped(monkeypatch):
@@ -371,7 +371,7 @@ def test_step_pause_waits_on_the_page_only_when_enabled(monkeypatch):
             waited.append(ms)
 
     run(mac_agent._step_pause(P()))
-    assert len(waited) == 1 and 500 <= waited[0] <= 2000
+    assert len(waited) == 1 and 150 <= waited[0] <= 350
     monkeypatch.setenv("MAC_AGENT_STEP_PAUSE_MAX_MS", "0")
     run(mac_agent._step_pause(P()))
     assert len(waited) == 1

@@ -98,6 +98,8 @@ def _profiles_root() -> Path:
     configured = os.getenv("MAC_VINTED_PROFILE_DIR", "").strip()
     if configured:
         return Path(configured).expanduser()
+    if os.name == "nt":
+        return Path.cwd() / "data" / "vinted_agent_profiles"
     return Path.home() / "Library" / "Application Support" / "marketplace-vinted"
 
 
@@ -125,19 +127,80 @@ def _gate_code(domain: str) -> str:
     return SUPPORTED_HOSTS.get(host) or host.removeprefix("vinted.")
 
 
-def _human_pause_ms(lo: int = 500, hi: int = 1_500) -> int:
+def _human_pause_ms(lo: int = 150, hi: int = 350) -> int:
     return random.randint(lo, hi)
 
 
 def _chrome_launch_kwargs() -> dict:
-    chrome = os.environ.get("MAC_CHROME_PATH")
-    return {"executable_path": chrome} if chrome else {"channel": "chrome"}
+    chrome = os.environ.get("MAC_CHROME_PATH", "").strip()
+    if chrome:
+        return {"executable_path": chrome}
+    channel = os.environ.get("MAC_AGENT_BROWSER_CHANNEL", "").strip()
+    if channel:
+        return {"channel": channel}
+    if os.name == "nt":
+        return {}
+    return {"channel": "chrome"}
+
+
+def _resolve_agent_proxy_url() -> str | None:
+    """Resolve proxy for the local browser agent.
+
+    Priority:
+      1. ``MAC_AGENT_PROXY`` env (``none`` / ``direct`` disables proxy).
+      2. ``MAC_AGENT_PROXY_INDEX`` (default ``1``, i.e. 2nd proxy) in ``vinted_proxy_pool``.
+    """
+    from vinted_proxy_pool import load_proxy_urls, parse_proxy_line
+
+    raw = os.getenv("MAC_AGENT_PROXY", "").strip()
+    if raw:
+        if raw.lower() in {"none", "direct", "off", "0"}:
+            return None
+        return parse_proxy_line(raw) or raw
+
+    proxies = load_proxy_urls()
+    if not proxies:
+        return None
+    try:
+        idx = int(os.getenv("MAC_AGENT_PROXY_INDEX", "1").strip() or "1")
+    except ValueError:
+        idx = 1
+    if 0 <= idx < len(proxies):
+        return proxies[idx]
+    return proxies[-1]
+
+
+def _playwright_proxy_kwargs() -> dict:
+    proxy_url = _resolve_agent_proxy_url()
+    if not proxy_url:
+        return {}
+    parsed = urlparse(proxy_url)
+    if not parsed.hostname or not parsed.port:
+        return {"proxy": {"server": proxy_url}}
+    scheme = parsed.scheme or "http"
+    cfg: dict[str, str] = {"server": f"{scheme}://{parsed.hostname}:{parsed.port}"}
+    if parsed.username:
+        cfg["username"] = parsed.username
+    if parsed.password:
+        cfg["password"] = parsed.password
+    return {"proxy": cfg}
+
+
+def _safe_proxy_label(proxy_url: str | None) -> str:
+    if not proxy_url:
+        return "direct (no proxy)"
+    parsed = urlparse(proxy_url)
+    if parsed.hostname and parsed.port:
+        return f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"
+    return "<configured>"
 
 
 def _shots_dir() -> Path:
     configured = os.getenv("MAC_VINTED_SHOTS_DIR", "").strip()
     if configured:
         return Path(configured).expanduser()
+    if os.name == "nt":
+        return Path.cwd() / "logs" / "vinted_agent_shots"
     return Path.home() / "Library" / "Logs" / "marketplace-vinted" / "shots"
 
 
@@ -145,6 +208,8 @@ def _timings_path() -> Path:
     configured = os.getenv("MAC_VINTED_TIMINGS_PATH", "").strip()
     if configured:
         return Path(configured).expanduser()
+    if os.name == "nt":
+        return Path.cwd() / "logs" / "checkout-timings.jsonl"
     return Path.home() / "Library" / "Logs" / "marketplace-vinted" / "checkout-timings.jsonl"
 
 
@@ -412,6 +477,7 @@ class MacVintedAgent:
             context = await pw.chromium.launch_persistent_context(
                 user_data_dir=str(profile),
                 **_chrome_launch_kwargs(),
+                **_playwright_proxy_kwargs(),
                 headless=False,
                 no_viewport=True,
                 ignore_default_args=["--enable-automation"],
@@ -1046,7 +1112,9 @@ class MacVintedAgent:
                         screenshot_saved=await self._screenshot(page, request.request_id),
                     )
                 page = checkout_page
-                await page.wait_for_timeout(1500)
+                after_buy_ms = _env_int("MAC_AGENT_AFTER_BUY_MS", 300, 0)
+                if after_buy_ms:
+                    await page.wait_for_timeout(after_buy_ms)
                 await _dbg_buttons(page, 'after_buy')
                 blocked = await self._blocked_response(trace, page, request, domain)
                 if blocked is not None:
@@ -1523,7 +1591,7 @@ async def _watch_after_pay(page) -> tuple[str | None, str | None]:
     if three_ds or confirm:
         wait_s = _env_float("MAC_AGENT_PAY_WAIT_S", 90.0, 0.0)
     else:
-        wait_s = _env_float("MAC_AGENT_PAY_OBSERVE_S", 5.0, 0.0)
+        wait_s = _env_float("MAC_AGENT_PAY_OBSERVE_S", 2.0, 0.0)
     deadline = time.monotonic() + wait_s
     path: str | None = None
     frame_hosts: list[str] = []
@@ -1789,9 +1857,9 @@ async def _select_home_delivery(page) -> tuple[bool, str, CheckoutSummary]:
 
 
 def _step_pause_ms() -> int:
-    """Pause between prepare steps, 0.5-2 s. MAC_AGENT_STEP_PAUSE_MAX_MS=0 turns it off."""
-    hi = _env_int("MAC_AGENT_STEP_PAUSE_MAX_MS", 2_000, 0)
-    return 0 if hi <= 0 else random.randint(min(500, hi), hi)
+    """Pause between prepare steps, 0.15-0.35 s. MAC_AGENT_STEP_PAUSE_MAX_MS=0 turns it off."""
+    hi = _env_int("MAC_AGENT_STEP_PAUSE_MAX_MS", 350, 0)
+    return 0 if hi <= 0 else random.randint(min(150, hi), hi)
 
 
 async def _step_pause(page) -> None:
@@ -3184,7 +3252,23 @@ async def cancel_checkout(
 def main() -> None:
     import uvicorn
 
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
+
     _migrate_legacy_block()
+    if not os.getenv("MAC_AGENT_SECRET", "").strip():
+        print(
+            "[WARN] MAC_AGENT_SECRET is not set in .env; requests to the agent will be rejected.",
+            flush=True,
+        )
+    print(
+        f"[proxy] Vinted agent proxy: {_safe_proxy_label(_resolve_agent_proxy_url())}",
+        flush=True,
+    )
     print(
         f"[pay] ALLOW_PAY={'1' if _pay_allowed() else '0'} DRY={'1' if _pay_dry() else '0'} "
         "(клік можливий лише при ALLOW_PAY=1 і явному DRY=0)",

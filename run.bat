@@ -84,9 +84,15 @@ if errorlevel 1 (
     exit /b 104
 )
 
-rem eBay OAuth + Vinted Connect (окреме вікно; /k лишає вікно якщо crash)
+rem eBay OAuth + Vinted Connect (separate window; /k keeps window open on crash)
 echo Starting oauth_server.py ...
 start "oauth_server" cmd /k ""%VENV_PY%" oauth_server.py"
+
+rem Local Windows Vinted agent (binds 127.0.0.1:43128; routes traffic via 2nd proxy)
+if not "%DISABLE_WIN_AGENT%"=="1" (
+    echo Starting checkout.mac_agent ...
+    start "vinted_agent" cmd /k ""%VENV_PY%" -m checkout.mac_agent"
+)
 
 echo Starting run.py ...
 "%VENV_PY%" run.py

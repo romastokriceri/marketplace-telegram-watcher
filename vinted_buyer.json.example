@@ -1,0 +1,15 @@
+{
+  "mac_agent_secret": "REPLACE_WITH_MAC_AGENT_SECRET",
+  "port": 43128,
+  "proxy": "none",
+  "browser_channel": "chrome",
+  "auto_stop_hours": 0,
+  "stop_at": "",
+  "ssh_remote": "Administrator@YOUR_SERVER_IP",
+  "ssh_port": 22,
+  "ssh_remote_port": 43128,
+  "ssh_key_path": "",
+  "allow_pay": false,
+  "pay_dry": true,
+  "vinted_home_url": "https://www.vinted.de/"
+}

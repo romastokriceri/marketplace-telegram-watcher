@@ -16,6 +16,7 @@ RECOVERABLE_CODES = frozenset(
         "account_missing",
         "profile_busy",
         "agent_unreachable",
+        "agent_error",
         "blocked",
         "blocked_cooldown",
         "checkout_incomplete",
@@ -48,7 +49,7 @@ PREPARE_MESSAGES: dict[str, str] = {
     "agent_unreachable": "Mac недоступний: agent не запущений або SSH-тунель до нього розірваний.",
     "agent_auth": "Mac відхилив секретний ключ сервера (MAC_AGENT_SECRET).",
     "agent_unconfigured": "Не налаштовано зв'язок із Mac (MAC_CHECKOUT_URL / MAC_AGENT_SECRET).",
-    "agent_error": "Mac повернув некоректну відповідь.",
+    "agent_error": "Mac відповів у неочікуваному форматі (це не схоже на відповідь агента). Pay не натискався, нічого не списано.",
     "bad_request": "Некоректні дані запиту до Mac.",
 }
 
@@ -64,6 +65,7 @@ NEXT_STEPS: dict[str, str] = {
     "blocked_cooldown": "Спробуйте пізніше.",
     "profile_busy": "Повторіть через хвилину.",
     "agent_unreachable": "На Mac перевірте `scripts/install_launchd.sh status` і `scripts/mac_home_proxy.sh status`; коли обидва UP — натисніть «Придбати» ще раз.",
+    "agent_error": "Найчастіше це агент на Mac, що ще не оновлений або щойно перезапускався, чи збій тунелю. На Mac виконайте `git pull`, `scripts/install_launchd.sh start --allow-live-pay` і `status`; причину дивіться в ~/Library/Logs/mac_vinted_agent.log. Потім натисніть «Придбати» ще раз.",
 }
 
 
