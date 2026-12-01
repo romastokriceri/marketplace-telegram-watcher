@@ -3289,6 +3289,30 @@ async def ebay_session_check_route(
     return await ebay_session_check(agent, payload.account_id, payload.domain)
 
 
+class EbayLoginRequest(BaseModel):
+    account_id: str = Field(min_length=1, max_length=40)
+    domain: str = Field(min_length=4, max_length=40)
+    email: str = Field(default="", max_length=254)
+    password: str = Field(default="", max_length=256)
+
+
+@app.post("/v1/ebay/login", response_model=SessionCheckResponse)
+async def ebay_login_route(
+    payload: EbayLoginRequest,
+    x_mac_agent_secret: str | None = Header(default=None),
+) -> SessionCheckResponse:
+    _verify_secret(x_mac_agent_secret)
+    from checkout.ebay_agent import ebay_login
+
+    return await ebay_login(
+        agent,
+        payload.account_id,
+        payload.domain,
+        email=payload.email,
+        password=payload.password,
+    )
+
+
 def main() -> None:
     import uvicorn
 

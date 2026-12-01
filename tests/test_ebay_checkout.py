@@ -86,3 +86,36 @@ def test_ebay_prepare_rejects_non_item_url():
     )
     res = asyncio.run(ebay_prepare(mac_agent.agent, req))
     assert not res.ok and res.code == "invalid_item_url"
+
+
+def test_ebay_agent_connect_web_page(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+    import snipe_connect
+
+    monkeypatch.setenv("ACCOUNTS_DB_PATH", str(tmp_path / "init_acc.db"))
+    import oauth_server
+
+    cfg = SimpleNamespace(
+        oauth_state_secret="sec-123",
+        oauth_callback_base_url="https://bot.example.com",
+        accounts_encryption_key=Fernet.generate_key().decode(),
+        accounts_db_path=str(tmp_path / "acc.db"),
+        ebay_client_id="",
+        ebay_client_secret="",
+        ebay_ru_name="",
+        ebay_oauth_scope="https://api.ebay.com/oauth/api_scope",
+        ebay_environment="production",
+    )
+    monkeypatch.setattr(oauth_server, "config", cfg)
+
+    async def fake_summary(cid):
+        return True, "roman_ebay", None
+
+    monkeypatch.setattr(oauth_server, "_load_ebay_profile_summary", fake_summary)
+    tok = snipe_connect.mint_token(555, cfg.oauth_state_secret)
+    resp = asyncio.run(oauth_server.ebay_agent_connect_page(token=tok, domain="ebay.de"))
+    assert resp.status_code == 200
+    body = resp.body.decode("utf-8")
+    assert "roman_ebay" in body
+    assert "/ebay/agent/login" in body
+    assert "/ebay/agent/check" in body

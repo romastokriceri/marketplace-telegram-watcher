@@ -556,6 +556,17 @@ def accounts_menu_keyboard(chat_id: int, config: Config) -> InlineKeyboardMarkup
             [InlineKeyboardButton("🎯 Підключити BidSlammer (API)", url=bs_url)]
         )
 
+    import os as _os
+    from vinted_connect import mint_token as _mint_connect_token
+
+    if _os.getenv("CHECKOUT_MODE", "").strip().lower() == "local_playwright" and not bs_problem:
+        _base = config.oauth_callback_base_url.strip().rstrip("/")
+        _tok = _mint_connect_token(chat_id, config.oauth_state_secret.strip())
+        _ebay_agent_url = f"{_base}/ebay/agent/connect?token={_tok}"
+        rows.append(
+            [InlineKeyboardButton("🛍️ eBay-браузер (покупки)", url=_ebay_agent_url)]
+        )
+
     if chat_id in mac_test.owner_ids():
         rows.append([mac_test.menu_button()])
     vinted = sessions_db.list_sessions(

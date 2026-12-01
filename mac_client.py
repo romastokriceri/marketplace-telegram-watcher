@@ -315,6 +315,18 @@ def ebay_session_check(account_id: str, domain: str) -> dict:
     )
 
 
+def ebay_login(account_id: str, domain: str, email: str = "", password: str = "") -> dict:
+    err = _check_ebay_account(account_id, domain)
+    if err:
+        return err
+    return _request(
+        "POST",
+        "/v1/ebay/login",
+        {"account_id": account_id, "domain": domain, "email": email, "password": password},
+        timeout=120,
+    )
+
+
 def ebay_prepare(
     request_id: str, item_url: str, account_id: str, domain: str, *, timeout_s: float = 120
 ) -> dict:

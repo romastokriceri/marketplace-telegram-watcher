@@ -192,6 +192,19 @@ async def ebay_prepare(agent, request):
                     wait_until="domcontentloaded",
                     timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
                 )
+                title_txt = ""
+                try:
+                    title_txt = (await page.title() or "").lower()
+                except Exception:
+                    pass
+                if "error page" in title_txt or "something went wrong" in (await page.content()).lower():
+                    await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=15_000)
+                    await page.wait_for_timeout(500)
+                    resp = await page.goto(
+                        request.item_url,
+                        wait_until="domcontentloaded",
+                        timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
+                    )
             status = getattr(resp, "status", None)
             if status == 404:
                 return agent._response(
@@ -434,3 +447,89 @@ async def ebay_pay(agent, checkout_id: str, request):
         )
     finally:
         lock.release()
+
+
+async def ebay_login(agent, account_id: str, domain: str, email: str = "", password: str = ""):
+    from checkout.mac_agent import (
+        ProfileLaunchError,
+        SessionCheckResponse,
+        valid_account_id,
+    )
+
+    host = normalize_ebay_host(domain)
+    if not valid_account_id(account_id):
+        return SessionCheckResponse(ok=False, code="bad_account", message="Невірний account_id.")
+    if not host:
+        return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен eBay.")
+
+    key = f"{account_id}-{host}"
+    lease = await agent.acquire_profile(account_id, host)
+    if lease is None:
+        return SessionCheckResponse(ok=False, code="profile_busy", message="Профіль зайнятий.")
+
+    keep_open = False
+    context = None
+    try:
+        async with lease:
+            context = await agent._profile_context(key, account_id, host)
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=20_000)
+            await _dismiss_ebay_cookies(page)
+            if await _is_ebay_logged_in(page):
+                return SessionCheckResponse(
+                    ok=True,
+                    code="ok",
+                    message=f"eBay ({host}) вже залогінений!",
+                    logged_in=True,
+                    token_fresh=True,
+                )
+
+            await page.goto(f"https://signin.{host}/", wait_until="domcontentloaded", timeout=25_000)
+            await _dismiss_ebay_cookies(page)
+            if email and password:
+                try:
+                    uid = page.locator("input#userid").first
+                    await uid.wait_for(state="visible", timeout=5_000)
+                    await uid.fill(email)
+                    cont = page.locator("button#signin-continue-btn").first
+                    if await cont.is_visible():
+                        await cont.click()
+                    pw = page.locator("input#pass").first
+                    await pw.wait_for(state="visible", timeout=8_000)
+                    await pw.fill(password)
+                    sgn = page.locator("button#sgnBt").first
+                    if await sgn.is_visible():
+                        await sgn.click()
+                    await page.wait_for_timeout(3_000)
+                except Exception:
+                    pass
+
+            if await _is_ebay_logged_in(page):
+                return SessionCheckResponse(
+                    ok=True,
+                    code="ok",
+                    message=f"Вхід у eBay ({host}) виконано!",
+                    logged_in=True,
+                    token_fresh=True,
+                )
+
+            agent._hold(key, context)
+            keep_open = True
+            return SessionCheckResponse(
+                ok=False,
+                code="login_required",
+                message=(
+                    f"Вікно входу eBay ({host}) відкрито у Chrome на агенті. "
+                    "Завершіть вхід (або капчу/2FA) у вікні Chrome і натисніть «Перевірити вхід»."
+                ),
+                logged_in=False,
+                token_fresh=False,
+            )
+    except ProfileLaunchError as exc:
+        return SessionCheckResponse(ok=False, code="browser_error", message=f"Помилка Chrome: {exc}")
+    except Exception as exc:
+        logger.exception("eBay login failed")
+        return SessionCheckResponse(ok=False, code="browser_error", message=f"Помилка: {type(exc).__name__}")
+    finally:
+        if not keep_open and context is not None:
+            await agent._close_ctx(context)

@@ -812,6 +812,157 @@ async def snipe_connect_submit(
     )
 
 
+def _render_ebay_agent_connect_form(
+    *,
+    token: str,
+    ebay_linked: bool,
+    ebay_user_id: str | None,
+    ebay_auth_url: str | None,
+    selected_domain: str = "ebay.de",
+    status_msg: str = "",
+    status_ok: bool = False,
+) -> HTMLResponse:
+    from checkout.ebay_selectors import EBAY_SUPPORTED_HOSTS
+
+    if ebay_linked:
+        badge = f"<b>{html.escape(ebay_user_id)}</b>" if ebay_user_id else "підключено"
+        oauth_block = f'<p class="ok">✅ eBay OAuth: {badge}</p>'
+    elif ebay_auth_url:
+        oauth_block = (
+            '<p class="hint">OAuth ще не підключено (необов\'язково для покупок через браузер, але корисно для перевірки лотів):</p>'
+            f'<p><a href="{html.escape(ebay_auth_url)}" '
+            'style="display:inline-block;padding:.5rem .9rem;background:#0064d2;'
+            'color:#fff;border-radius:8px;text-decoration:none;font-weight:600">'
+            '➕ Підключити eBay OAuth</a></p>'
+        )
+    else:
+        oauth_block = ""
+
+    options = "\n".join(
+        f'<option value="{html.escape(h)}"{" selected" if h == selected_domain else ""}>{html.escape(h)}</option>'
+        for h in EBAY_SUPPORTED_HOSTS
+    )
+    signup_url = f"https://signup.{selected_domain}/pa/crte"
+    status_block = ""
+    if status_msg:
+        cls = "ok" if status_ok else "err"
+        status_block = f'<p class="{cls}">{html.escape(status_msg)}</p>'
+
+    body = f"""
+<h1>eBay-браузер для покупок</h1>
+<p class="hint">Форма підключає акаунт eBay у браузері агента (Mac / VintedBuyer.exe), щоб кнопка «🛒 Придбати (агент)» відкривала лоти вже залогіненою.</p>
+{oauth_block}
+{status_block}
+<p class="hint">Немає акаунта? <a href="{html.escape(signup_url)}" target="_blank" rel="noopener">Зареєструйтесь на {html.escape(selected_domain)}</a>, потім увійдіть нижче.</p>
+
+<form method="post" action="/ebay/agent/login">
+  <input type="hidden" name="token" value="{html.escape(token)}"/>
+  <label for="domain">Регіон eBay</label>
+  <select id="domain" name="domain">{options}</select>
+  <label for="email">Email / логін eBay (необов'язково, якщо входите вручну в Chrome)</label>
+  <input id="email" name="email" type="text" autocomplete="username" placeholder="email@example.com"/>
+  <label for="password">Пароль (необов'язково; не зберігається на сервері)</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
+  <button type="submit">Увійти / відкрити вікно eBay в агенті</button>
+</form>
+
+<form method="post" action="/ebay/agent/check" style="margin-top:.75rem">
+  <input type="hidden" name="token" value="{html.escape(token)}"/>
+  <input type="hidden" name="domain" value="{html.escape(selected_domain)}"/>
+  <button type="submit" style="background:#334155">🔍 Перевірити вхід у браузері</button>
+</form>
+"""
+    return _page("Підключення eBay-браузера", body)
+
+
+@app.get("/ebay/agent/connect", response_class=HTMLResponse)
+async def ebay_agent_connect_page(
+    token: str | None = Query(default=None),
+    domain: str = Query(default="ebay.de"),
+) -> HTMLResponse:
+    if not token:
+        return _page("Помилка", "<h1>Немає токена</h1><p>Відкрийте посилання з Telegram.</p>", 400)
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return _page("Посилання протухло", "<h1>Посилання протухло (30 хв)</h1>", 400)
+
+    from checkout.ebay_selectors import normalize_ebay_host
+
+    dom = normalize_ebay_host(domain) or "ebay.de"
+    ebay_linked, ebay_user_id, auth_url = await _load_ebay_profile_summary(chat_id)
+    return _render_ebay_agent_connect_form(
+        token=token,
+        ebay_linked=ebay_linked,
+        ebay_user_id=ebay_user_id,
+        ebay_auth_url=auth_url,
+        selected_domain=dom,
+    )
+
+
+@app.post("/ebay/agent/login", response_class=HTMLResponse)
+async def ebay_agent_login_submit(
+    token: str = Form(...),
+    domain: str = Form(default="ebay.de"),
+    email: str = Form(default=""),
+    password: str = Form(default=""),
+) -> HTMLResponse:
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return _page("Посилання протухло", "<h1>Посилання протухло (30 хв)</h1>", 400)
+
+    import mac_client
+    from checkout.ebay_selectors import normalize_ebay_host
+
+    dom = normalize_ebay_host(domain) or "ebay.de"
+    account_id = f"c{chat_id}"
+    res = await asyncio.to_thread(mac_client.ebay_login, account_id, dom, email.strip(), password)
+    ok = bool(res.get("ok"))
+    msg = str(res.get("message") or res.get("code") or "")
+    if ok:
+        await _notify(chat_id, f"✅ eBay ({dom}) підключено в браузері агента!")
+    ebay_linked, ebay_user_id, auth_url = await _load_ebay_profile_summary(chat_id)
+    return _render_ebay_agent_connect_form(
+        token=token,
+        ebay_linked=ebay_linked,
+        ebay_user_id=ebay_user_id,
+        ebay_auth_url=auth_url,
+        selected_domain=dom,
+        status_msg=msg,
+        status_ok=ok,
+    )
+
+
+@app.post("/ebay/agent/check", response_class=HTMLResponse)
+async def ebay_agent_check_submit(
+    token: str = Form(...),
+    domain: str = Form(default="ebay.de"),
+) -> HTMLResponse:
+    chat_id = verify_token(token, config.oauth_state_secret)
+    if chat_id is None:
+        return _page("Посилання протухло", "<h1>Посилання протухло (30 хв)</h1>", 400)
+
+    import mac_client
+    from checkout.ebay_selectors import normalize_ebay_host
+
+    dom = normalize_ebay_host(domain) or "ebay.de"
+    account_id = f"c{chat_id}"
+    res = await asyncio.to_thread(mac_client.ebay_session_check, account_id, dom)
+    ok = bool(res.get("ok"))
+    msg = str(res.get("message") or res.get("code") or "")
+    if ok:
+        await _notify(chat_id, f"✅ eBay ({dom}) підтверджено в браузері агента!")
+    ebay_linked, ebay_user_id, auth_url = await _load_ebay_profile_summary(chat_id)
+    return _render_ebay_agent_connect_form(
+        token=token,
+        ebay_linked=ebay_linked,
+        ebay_user_id=ebay_user_id,
+        ebay_auth_url=auth_url,
+        selected_domain=dom,
+        status_msg=msg,
+        status_ok=ok,
+    )
+
+
 @app.get("/")
 async def root() -> HTMLResponse:
     # Не редіректити на зовнішній t.me: cloudflared/CF інколи йдуть за 302
