@@ -101,7 +101,6 @@ async def _read_ebay_summary(page):
 
 async def ebay_session_check(agent, account_id: str, domain: str):
     from checkout.mac_agent import (
-        ProfileBusyError,
         ProfileLaunchError,
         SessionCheckResponse,
         valid_account_id,
@@ -113,8 +112,12 @@ async def ebay_session_check(agent, account_id: str, domain: str):
     if not host:
         return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен eBay.")
 
+    lease = await agent.acquire_profile(account_id, host)
+    if lease is None:
+        return SessionCheckResponse(ok=False, code="profile_busy", message="Профіль зайнятий.")
+
     try:
-        async with agent.acquire_profile(account_id, host):
+        async with lease:
             context = await agent._launch_profile(account_id, host)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
@@ -138,8 +141,6 @@ async def ebay_session_check(agent, account_id: str, domain: str):
                 )
             finally:
                 await agent._close_ctx(context)
-    except ProfileBusyError:
-        return SessionCheckResponse(ok=False, code="profile_busy", message="Профіль зайнятий.")
     except ProfileLaunchError as exc:
         return SessionCheckResponse(ok=False, code="browser_error", message=f"Помилка Chrome: {exc}")
     except Exception as exc:
@@ -149,16 +150,14 @@ async def ebay_session_check(agent, account_id: str, domain: str):
 
 async def ebay_prepare(agent, request):
     from checkout.mac_agent import (
-        PrepareResponse,
-        ProfileBusyError,
+        ParkedCheckout,
         ProfileLaunchError,
-        _pay_armed,
         _step_pause,
         _timeout_ms,
         valid_account_id,
     )
 
-    trace = CheckoutTrace(request_id=request.request_id)
+    trace = CheckoutTrace(request.request_id, kind="prepare")
     host = host_from_ebay_item_url(request.item_url)
     if not host:
         return agent._response(
@@ -171,10 +170,17 @@ async def ebay_prepare(agent, request):
         return agent._response(trace, ok=False, code="bad_account", message="Невірний account_id.")
 
     key = f"{request.account_id}-{host}"
+    lease = await agent.acquire_profile(request.account_id, host)
+    if lease is None:
+        return agent._response(
+            trace, ok=False, code="profile_busy",
+            message="Профіль eBay зараз зайнятий іншою дією.", domain=host,
+        )
+
     keep_open = False
     context = None
     try:
-        async with agent.acquire_profile(request.account_id, host):
+        async with lease:
             with trace.stage("chrome_launch"):
                 context = await agent._profile_context(key, request.account_id, host)
                 page = context.pages[0] if context.pages else await context.new_page()
@@ -244,26 +250,23 @@ async def ebay_prepare(agent, request):
                 summary = await _read_ebay_summary(page)
 
             checkout_id = str(uuid.uuid4())
-            agent._park(key, checkout_id, host, context, page)
+            agent._park(
+                key,
+                ParkedCheckout(
+                    checkout_id, host, page, context=context, account_id=request.account_id
+                ),
+            )
             keep_open = True
-            return PrepareResponse(
+            return agent._response(
+                trace,
                 ok=True,
                 code="checkout_ready",
                 message="eBay checkout підготовлено (оплата ще не натиснута).",
                 checkout_id=checkout_id,
                 domain=host,
                 screenshot_saved=await agent._screenshot(page, request.request_id),
-                trace_id=trace.trace_id,
-                elapsed_ms=trace.total_ms(),
-                timings=trace.as_list(),
                 summary=summary,
-                pay_armed=_pay_armed(),
             )
-    except ProfileBusyError:
-        return agent._response(
-            trace, ok=False, code="profile_busy",
-            message="Профіль eBay зараз зайнятий іншою дією.", domain=host,
-        )
     except ProfileLaunchError as exc:
         return agent._response(
             trace, ok=False, code="browser_error",
@@ -285,8 +288,12 @@ def _url_path(url: str | None) -> str | None:
 
 
 async def ebay_pay(agent, checkout_id: str, request):
+    import asyncio
+    import hmac
+
     from checkout.mac_agent import (
         PayResponse,
+        _lock_wait_s,
         _pay_allowed,
         _pay_dry,
         _watch_after_pay,
@@ -297,23 +304,64 @@ async def ebay_pay(agent, checkout_id: str, request):
             ok=False, code="pay_disabled",
             message="Оплата вимкнена (MAC_AGENT_ALLOW_PAY != 1).", checkout_id=checkout_id,
         )
+    if checkout_id in agent._paid:
+        return PayResponse(
+            ok=False, code="already_paid",
+            message="Кнопка оплати для цього checkout_id вже натискалась.",
+            checkout_id=checkout_id,
+        )
 
-    async with agent._lock:
-        slot = agent._slot_for_checkout(checkout_id)
-        if slot is None:
-            return PayResponse(
-                ok=False, code="not_ready",
-                message="Припаркований eBay checkout не знайдено або він протух.",
-                checkout_id=checkout_id,
-            )
-        if slot.paid:
+    wanted = checkout_id.encode("utf-8", "replace")
+    key = next(
+        (
+            k
+            for k, slot in list(agent._slots.items())
+            if slot is not None
+            and slot.checkout is not None
+            and hmac.compare_digest(slot.checkout.checkout_id.encode("utf-8", "replace"), wanted)
+        ),
+        None,
+    )
+    if key is None:
+        return PayResponse(
+            ok=False, code="not_ready",
+            message="Припаркований eBay checkout не знайдено або він протух.",
+            checkout_id=checkout_id,
+        )
+
+    lock = agent._account_locks.setdefault(key, asyncio.Lock())
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=min(_lock_wait_s(), 5.0))
+    except TimeoutError:
+        return PayResponse(
+            ok=False, code="not_ready",
+            message="Профіль цього акаунта зайнятий.",
+            checkout_id=checkout_id,
+        )
+
+    try:
+        if checkout_id in agent._paid:
             return PayResponse(
                 ok=False, code="already_paid",
                 message="Кнопка оплати для цього checkout_id вже натискалась.",
                 checkout_id=checkout_id,
             )
+        slot = agent._slots.get(key)
+        if slot is None or slot.checkout is None or slot.checkout.checkout_id != checkout_id:
+            return PayResponse(
+                ok=False, code="not_ready",
+                message="Припаркований eBay checkout не знайдено або він протух.",
+                checkout_id=checkout_id,
+            )
+        page = slot.checkout.page
+        if page.is_closed():
+            return PayResponse(
+                ok=False, code="not_ready",
+                message="Вікно checkout закрите.",
+                checkout_id=checkout_id,
+            )
 
-        summary = await _read_ebay_summary(slot.page)
+        summary = await _read_ebay_summary(page)
         if summary.total_cents is None:
             return PayResponse(
                 ok=False, code="not_ready",
@@ -329,7 +377,7 @@ async def ebay_pay(agent, checkout_id: str, request):
                 currency=summary.currency or request.currency,
             )
 
-        pay_loc, _ = await _first_visible(slot.page, EBAY_PAY_SCREEN_SELECTORS, timeout_ms=2_000)
+        pay_loc, _ = await _first_visible(page, EBAY_PAY_SCREEN_SELECTORS, timeout_ms=2_000)
         if pay_loc is None:
             return PayResponse(
                 ok=False, code="not_ready",
@@ -344,10 +392,10 @@ async def ebay_pay(agent, checkout_id: str, request):
                 checkout_id=checkout_id,
                 total_cents=summary.total_cents,
                 currency=summary.currency or request.currency,
-                url_path=_url_path(slot.page.url),
+                url_path=_url_path(page.url),
             )
 
-        slot.paid = True
+        agent._paid[checkout_id] = time.time()
         try:
             await pay_loc.click()
         except Exception as exc:
@@ -357,7 +405,7 @@ async def ebay_pay(agent, checkout_id: str, request):
                 checkout_id=checkout_id,
             )
 
-        verdict, path = await _watch_after_pay(slot.page)
+        verdict, path = await _watch_after_pay(page)
         if verdict == "confirmed":
             return PayResponse(
                 ok=True, code="order_confirmed",
@@ -384,3 +432,5 @@ async def ebay_pay(agent, checkout_id: str, request):
             currency=summary.currency or request.currency,
             url_path=path,
         )
+    finally:
+        lock.release()

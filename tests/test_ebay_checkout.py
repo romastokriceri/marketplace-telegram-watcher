@@ -73,3 +73,16 @@ def test_ebay_pay_respects_allow_pay_and_dry(monkeypatch):
     req = mac_agent.PayRequest(expected_total_cents=2500, currency="EUR")
     res = asyncio.run(ebay_pay(mac_agent.agent, "chk-1", req))
     assert not res.ok and res.code == "pay_disabled"
+
+
+def test_ebay_prepare_rejects_non_item_url():
+    from checkout.ebay_agent import ebay_prepare
+
+    req = mac_agent.PrepareRequest(
+        request_id="req-12345678",
+        item_url="https://www.ebay.de/sch/i.html",
+        account_id="c100",
+        domain="ebay.de",
+    )
+    res = asyncio.run(ebay_prepare(mac_agent.agent, req))
+    assert not res.ok and res.code == "invalid_item_url"
