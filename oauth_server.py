@@ -915,7 +915,17 @@ async def ebay_agent_login_submit(
 
     dom = normalize_ebay_host(domain) or "ebay.de"
     account_id = f"c{chat_id}"
-    res = await asyncio.to_thread(mac_client.ebay_login, account_id, dom, email.strip(), password)
+    try:
+        res = await asyncio.wait_for(
+            asyncio.to_thread(mac_client.ebay_login, account_id, dom, email.strip(), password),
+            timeout=45.0,
+        )
+    except asyncio.TimeoutError:
+        res = {
+            "ok": False,
+            "code": "timeout",
+            "message": "Агент не відповів за 45 с. Перевірте, що Mac і SSH-тунель працюють, або завершіть вхід у Chrome.",
+        }
     ok = bool(res.get("ok"))
     msg = str(res.get("message") or res.get("code") or "")
     if ok:
@@ -946,7 +956,17 @@ async def ebay_agent_check_submit(
 
     dom = normalize_ebay_host(domain) or "ebay.de"
     account_id = f"c{chat_id}"
-    res = await asyncio.to_thread(mac_client.ebay_session_check, account_id, dom)
+    try:
+        res = await asyncio.wait_for(
+            asyncio.to_thread(mac_client.ebay_session_check, account_id, dom),
+            timeout=45.0,
+        )
+    except asyncio.TimeoutError:
+        res = {
+            "ok": False,
+            "code": "timeout",
+            "message": "Агент не відповів за 45 с. Перевірте, що Mac і SSH-тунель працюють.",
+        }
     ok = bool(res.get("ok"))
     msg = str(res.get("message") or res.get("code") or "")
     if ok:
