@@ -64,6 +64,12 @@ async def _is_ebay_logged_in(page) -> bool:
                 return True
         except Exception:
             continue
+    try:
+        # 2026 eBay header renders .gh-identity + .gh-my-ebay without signed-out wrapper when logged in.
+        if await page.locator(".gh-identity").first.is_visible() and await page.locator(".gh-my-ebay").first.is_visible():
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -419,6 +425,10 @@ async def ebay_pay(agent, checkout_id: str, request):
             )
 
         verdict, path = await _watch_after_pay(page)
+        if verdict is None and path:
+            low_path = path.lower()
+            if any(marker in low_path for marker in ("confirmation", "thank", "order-placed", "success")):
+                verdict = "confirmed"
         if verdict == "confirmed":
             return PayResponse(
                 ok=True, code="order_confirmed",
