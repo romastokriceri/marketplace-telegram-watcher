@@ -12,6 +12,42 @@ PLATFORM_BIDSLAMMER = "bidslammer"
 BIDSLAMMER_SIGNUP_URL = "https://www.bidslammer.com/"
 
 
+def resolve_provider_credentials(
+    requester_id: int | None,
+    config: Config,
+    provider: str = PLATFORM_BIDSLAMMER,
+) -> str | None:
+    """Resolve stored credentials/key for a sniper provider from accounts_db."""
+    from snipe.provider import normalize_provider
+
+    plat = normalize_provider(provider)
+    candidates: list[int] = []
+    for raw in (
+        requester_id,
+        getattr(config, "owner_chat_id", None),
+        getattr(config, "owner_client_chat_id", None),
+    ):
+        if not raw:
+            continue
+        cid = int(raw)
+        if cid not in candidates:
+            candidates.append(cid)
+
+    for cid in candidates:
+        try:
+            acc = accounts_db.get_account(
+                cid,
+                plat,
+                config.accounts_encryption_key,
+                config.accounts_db_path,
+            )
+        except Exception:
+            acc = None
+        if acc and (acc.access_token or "").strip():
+            return acc.access_token.strip()
+    return None
+
+
 def build_snipe_connect_url(chat_id: int, config: Config) -> str:
     """Build signed URL to the domain form where a client links BidSlammer + eBay."""
     problem = connect_config_problem(config)

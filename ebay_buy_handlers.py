@@ -10,11 +10,12 @@ import uuid
 from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 import mac_client
-from checkout.ebay_selectors import market_to_ebay_host
+from checkout.ebay_selectors import host_from_ebay_item_url, market_to_ebay_host
 from config import Config
+from ebay_parser import normalize_ebay_item_id
 from telegram_bot import _require_access
 
 logger = logging.getLogger(__name__)
@@ -38,29 +39,27 @@ def _resolve_ebay_buyer_account_id(requester_id: int, config: Config) -> str:
     return f"c{int(owner)}"
 
 
-async def ebay_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    user = await _require_access(update, context)
-    if user is None:
-        return
+def _pay_max_cents() -> int:
+    try:
+        return max(0, int((os.getenv("EBAY_PAY_MAX_CENTS") or "0").strip() or "0"))
+    except ValueError:
+        return 0
 
-    config: Config = context.application.bot_data["config"]
-    if not _local_checkout_enabled() or not config.enable_buy_button:
-        return
 
-    match = EBAY_BUY_RE.match(query.data or "")
-    if not match:
-        await query.message.reply_text("Не вдалося розпізнати лот eBay.")
-        return
-
-    item_id, market = match.group(1), match.group(2)
+async def _run_ebay_prepare(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    config: Config,
+    requester_id: int,
+    item_id: str,
+    market: str,
+    item_url: str,
+) -> None:
     host = market_to_ebay_host(market)
-    item_url = f"https://www.{host}/itm/{item_id}"
-    account_id = _resolve_ebay_buyer_account_id(user.chat_id, config)
+    account_id = _resolve_ebay_buyer_account_id(requester_id, config)
     req_id = f"ebay-{uuid.uuid4().hex[:12]}"
 
-    status_msg = await query.message.reply_text("⏳ Готую eBay checkout у браузері...")
+    status_msg = await message.reply_text("⏳ Готую eBay checkout у браузері...")
     res = await asyncio.to_thread(
         mac_client.ebay_prepare, req_id, item_url, account_id, host
     )
@@ -83,15 +82,34 @@ async def ebay_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
 
+    max_cents = _pay_max_cents()
+    if max_cents and int(total_cents) > max_cents:
+        await asyncio.to_thread(mac_client.cancel, checkout_id)
+        await status_msg.edit_text(
+            f"🛑 Сума {total_cents / 100:.2f} {escape(str(currency))} перевищує "
+            f"ліміт EBAY_PAY_MAX_CENTS ({max_cents / 100:.2f}). Покупку скасовано."
+        )
+        return
+
     store = context.application.bot_data.setdefault(PENDING_KEY, {})
     store[checkout_id] = {
-        "owner_chat_id": user.chat_id,
+        "owner_chat_id": requester_id,
         "expected_total_cents": int(total_cents),
         "currency": str(currency),
         "item_id": item_id,
     }
 
     ship_line = f"\nДоставка: {ship_cents / 100:.2f} {currency}" if ship_cents is not None else ""
+    addr_flag = summary.get("address_present")
+    card_flag = summary.get("card_present")
+    meta_parts = []
+    if addr_flag is not None:
+        meta_parts.append("Адреса: ✅" if addr_flag else "Адреса: ⚠️ не знайдено")
+    if card_flag is not None:
+        meta_parts.append("Оплата: ✅" if card_flag else "Оплата: ⚠️ не знайдено")
+    meta_line = ("\n" + " · ".join(meta_parts)) if meta_parts else ""
+    dry_note = "" if res.get("pay_armed") else "\n<i>(Увага: агент у dry-run / ALLOW_PAY=0)</i>"
+
     keyboard = InlineKeyboardMarkup(
         [
             [
@@ -102,12 +120,59 @@ async def ebay_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     )
     await status_msg.edit_text(
         f"🛒 <b>eBay Checkout готовий</b>\n"
-        f"Лот: <code>{item_id}</code>{ship_line}\n"
-        f"Разом до сплати: <b>{total_cents / 100:.2f} {escape(str(currency))}</b>\n\n"
+        f"Лот: <code>{item_id}</code>{ship_line}{meta_line}\n"
+        f"Разом до сплати: <b>{total_cents / 100:.2f} {escape(str(currency))}</b>{dry_note}\n\n"
         "Підтвердити оплату?",
         parse_mode="HTML",
         reply_markup=keyboard,
     )
+
+
+async def ebay_buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = await _require_access(update, context)
+    if user is None:
+        return
+
+    config: Config = context.application.bot_data["config"]
+    if not _local_checkout_enabled() or not config.enable_buy_button:
+        return
+
+    match = EBAY_BUY_RE.match(query.data or "")
+    if not match:
+        await query.message.reply_text("Не вдалося розпізнати лот eBay.")
+        return
+
+    item_id, market = match.group(1), match.group(2)
+    host = market_to_ebay_host(market)
+    item_url = f"https://www.{host}/itm/{item_id}"
+    await _run_ebay_prepare(query.message, context, config, user.chat_id, item_id, market, item_url)
+
+
+async def ebay_buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = await _require_access(update, context)
+    if user is None:
+        return
+    config: Config = context.application.bot_data["config"]
+    if not _local_checkout_enabled() or not config.enable_buy_button:
+        await update.effective_message.reply_text("Локальний checkout вимкнений (CHECKOUT_MODE != local_playwright).")
+        return
+
+    raw = " ".join(context.args or []).strip()
+    if not raw:
+        await update.effective_message.reply_text("Використання: /ebay_buy <посилання_ebay_або_item_id>")
+        return
+    item_id = normalize_ebay_item_id(raw)
+    if not item_id:
+        await update.effective_message.reply_text("Не вдалося знайти номер лоту eBay (/itm/... або 9-15 цифр).")
+        return
+    host = host_from_ebay_item_url(raw) or "ebay.de"
+    from checkout.ebay_selectors import EBAY_SUPPORTED_HOSTS
+
+    market = EBAY_SUPPORTED_HOSTS.get(host, "de")
+    item_url = f"https://www.{host}/itm/{item_id}"
+    await _run_ebay_prepare(update.effective_message, context, config, user.chat_id, item_id, market, item_url)
 
 
 async def ebay_pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -161,6 +226,7 @@ def register(application: Application) -> None:
     config: Config = application.bot_data["config"]
     if not _local_checkout_enabled() or not config.enable_buy_button:
         return
+    application.add_handler(CommandHandler("ebay_buy", ebay_buy_command))
     application.add_handler(CallbackQueryHandler(ebay_buy_callback, pattern=r"^ebay:buy:"))
     application.add_handler(CallbackQueryHandler(ebay_pay_callback, pattern=r"^ebay:pay:"))
     application.add_handler(CallbackQueryHandler(ebay_cancel_callback, pattern=r"^ebay:cancel:"))

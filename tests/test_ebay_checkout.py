@@ -60,7 +60,7 @@ def test_ebay_buy_handlers_registration_gate(monkeypatch):
     monkeypatch.setenv("CHECKOUT_MODE", "local_playwright")
     app2 = FakeApp(True)
     ebay_buy_handlers.register(app2)
-    assert len(app2.handlers) == 3
+    assert len(app2.handlers) == 4
 
 
 def test_mac_client_ebay_validation(monkeypatch):
