@@ -18,6 +18,8 @@ def test_ebay_selectors_and_url_helpers():
 
 
 def test_mac_agent_accepts_ebay_profile_key():
+    assert mac_agent.profile_key("c100", "ebay") == "c100-ebay"
+    assert mac_agent.profile_name("c100", "ebay") == "acct-c100-ebay"
     assert mac_agent.profile_key("c100", "ebay.de") == "c100-ebay.de"
     assert mac_agent.profile_name("c100", "ebay.co.uk") == "acct-c100-ebay.co.uk"
 

@@ -22,6 +22,7 @@ from checkout.ebay_selectors import (
     EBAY_SHIPPING_SELECTORS,
     EBAY_SIGNIN_SELECTORS,
     EBAY_TOTAL_SELECTORS,
+    EBAY_PROFILE_DOMAIN,
     host_from_ebay_item_url,
     normalize_ebay_host,
 )
@@ -86,6 +87,35 @@ async def _read_text(page, selectors: tuple[str, ...]) -> str | None:
     return None
 
 
+async def _dbg_ebay_summary_candidates(page) -> None:
+    from checkout.mac_agent import _debug_enabled
+
+    if not _debug_enabled():
+        return
+    try:
+        rows = await page.evaluate(
+            r"""() => {
+  const money = /(?:€|£|\$|zł)\s?\d[\d\s.,]*|\d[\d\s.,]*\s?(?:€|£|\$|zł|EUR|GBP|USD|PLN)/g;
+  const out = [];
+  document.querySelectorAll('[data-test-id],[data-testid]').forEach(e => {
+    if (out.length >= 50) return;
+    const text = (e.innerText || '').slice(0, 300);
+    const amounts = (text.match(money) || []).slice(0, 3);
+    if (!amounts.length) return;
+    out.push({
+      id: e.getAttribute('data-test-id') || e.getAttribute('data-testid') || '',
+      tag: e.tagName.toLowerCase(),
+      amounts: amounts,
+    });
+  });
+  return out;
+}"""
+        )
+        print(f"[ebay:dbg:summary] url={urlparse(page.url).path} rows={rows}", flush=True)
+    except Exception as exc:
+        print(f"[ebay:dbg:summary] failed: {type(exc).__name__}", flush=True)
+
+
 async def _read_ebay_summary(page):
     from checkout.mac_agent import CheckoutSummary, parse_money
 
@@ -96,6 +126,8 @@ async def _read_ebay_summary(page):
 
     parsed_total = parse_money(total_text or "")
     parsed_ship = parse_money(shipping_text or "")
+    if parsed_total is None:
+        await _dbg_ebay_summary_candidates(page)
     return CheckoutSummary(
         total_cents=parsed_total[0] if parsed_total else None,
         currency=parsed_total[1] if parsed_total else (parsed_ship[1] if parsed_ship else None),
@@ -118,13 +150,13 @@ async def ebay_session_check(agent, account_id: str, domain: str):
     if not host:
         return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен eBay.")
 
-    lease = await agent.acquire_profile(account_id, host)
+    lease = await agent.acquire_profile(account_id, EBAY_PROFILE_DOMAIN)
     if lease is None:
         return SessionCheckResponse(ok=False, code="profile_busy", message="Профіль зайнятий.")
 
     try:
         async with lease:
-            context = await agent._launch_profile(account_id, host)
+            context = await agent._launch_profile(account_id, EBAY_PROFILE_DOMAIN)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=20_000)
@@ -175,8 +207,8 @@ async def ebay_prepare(agent, request):
     if not valid_account_id(request.account_id):
         return agent._response(trace, ok=False, code="bad_account", message="Невірний account_id.")
 
-    key = f"{request.account_id}-{host}"
-    lease = await agent.acquire_profile(request.account_id, host)
+    key = f"{request.account_id}-{EBAY_PROFILE_DOMAIN}"
+    lease = await agent.acquire_profile(request.account_id, EBAY_PROFILE_DOMAIN)
     if lease is None:
         return agent._response(
             trace, ok=False, code="profile_busy",
@@ -188,7 +220,7 @@ async def ebay_prepare(agent, request):
     try:
         async with lease:
             with trace.stage("chrome_launch"):
-                context = await agent._profile_context(key, request.account_id, host)
+                context = await agent._profile_context(key, request.account_id, EBAY_PROFILE_DOMAIN)
                 page = context.pages[0] if context.pages else await context.new_page()
             page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
 
@@ -220,12 +252,14 @@ async def ebay_prepare(agent, request):
 
             await _dismiss_ebay_cookies(page)
             if not await _is_ebay_logged_in(page):
-                keep_open = True
                 return agent._response(
                     trace,
                     ok=False,
                     code="login_required",
-                    message=f"Потрібен вхід у {host}. Вікно браузера залишено відкритим для логіну.",
+                    message=(
+                        f"Потрібен вхід у eBay ({host}). Увійдіть через Telegram → "
+                        "«Мої акаунти» → «🛍️ eBay-браузер (покупки)» на нашому домені."
+                    ),
                     domain=host,
                 )
 
@@ -472,8 +506,8 @@ async def ebay_login(agent, account_id: str, domain: str, email: str = "", passw
     if not host:
         return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен eBay.")
 
-    key = f"{account_id}-{host}"
-    lease = await agent.acquire_profile(account_id, host)
+    key = f"{account_id}-{EBAY_PROFILE_DOMAIN}"
+    lease = await agent.acquire_profile(account_id, EBAY_PROFILE_DOMAIN)
     if lease is None:
         return SessionCheckResponse(ok=False, code="profile_busy", message="Профіль зайнятий.")
 
@@ -481,7 +515,7 @@ async def ebay_login(agent, account_id: str, domain: str, email: str = "", passw
     context = None
     try:
         async with lease:
-            context = await agent._profile_context(key, account_id, host)
+            context = await agent._profile_context(key, account_id, EBAY_PROFILE_DOMAIN)
             page = context.pages[0] if context.pages else await context.new_page()
             await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=20_000)
             await _dismiss_ebay_cookies(page)

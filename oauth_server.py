@@ -850,7 +850,7 @@ def _render_ebay_agent_connect_form(
 
     body = f"""
 <h1>eBay-браузер для покупок</h1>
-<p class="hint">Форма підключає акаунт eBay у браузері агента (Mac / VintedBuyer.exe), щоб кнопка «🛒 Придбати (агент)» відкривала лоти вже залогіненою.</p>
+<p class="hint">Єдиний eBay-акаунт для всіх регіонів (.de, .com, .co.uk тощо). Вхід через цю форму зберігає сесію в браузері агента.</p>
 {oauth_block}
 {status_block}
 <p class="hint">Немає акаунта? <a href="{html.escape(signup_url)}" target="_blank" rel="noopener">Зареєструйтесь на {html.escape(selected_domain)}</a>, потім увійдіть нижче.</p>

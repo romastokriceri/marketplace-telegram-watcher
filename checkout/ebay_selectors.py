@@ -114,10 +114,15 @@ EBAY_SIGNIN_SELECTORS: tuple[str, ...] = (
 )
 
 
+EBAY_PROFILE_DOMAIN = "ebay"
+
+
 def normalize_ebay_host(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     host = value.strip().lower().removeprefix("www.")
+    if host == EBAY_PROFILE_DOMAIN:
+        return host
     return host if host in EBAY_SUPPORTED_HOSTS else None
 
 
