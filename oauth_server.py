@@ -822,8 +822,6 @@ def _render_ebay_agent_connect_form(
     status_msg: str = "",
     status_ok: bool = False,
 ) -> HTMLResponse:
-    from checkout.ebay_selectors import EBAY_SUPPORTED_HOSTS
-
     if ebay_linked:
         badge = f"<b>{html.escape(ebay_user_id)}</b>" if ebay_user_id else "підключено"
         oauth_block = f'<p class="ok">✅ eBay OAuth: {badge}</p>'
@@ -838,11 +836,7 @@ def _render_ebay_agent_connect_form(
     else:
         oauth_block = ""
 
-    options = "\n".join(
-        f'<option value="{html.escape(h)}"{" selected" if h == selected_domain else ""}>{html.escape(h)}</option>'
-        for h in EBAY_SUPPORTED_HOSTS
-    )
-    signup_url = f"https://signup.{selected_domain}/pa/crte"
+    signup_url = "https://signup.ebay.de/pa/crte"
     status_block = ""
     if status_msg:
         cls = "ok" if status_ok else "err"
@@ -850,15 +844,14 @@ def _render_ebay_agent_connect_form(
 
     body = f"""
 <h1>eBay-браузер для покупок</h1>
-<p class="hint">Єдиний eBay-акаунт для всіх регіонів (.de, .com, .co.uk тощо). Вхід через цю форму зберігає сесію в браузері агента.</p>
+<p class="hint">Єдиний eBay-акаунт для всіх маркетплейсів. Вхід через цю форму зберігає сесію в браузері агента.</p>
 {oauth_block}
 {status_block}
-<p class="hint">Немає акаунта? <a href="{html.escape(signup_url)}" target="_blank" rel="noopener">Зареєструйтесь на {html.escape(selected_domain)}</a>, потім увійдіть нижче.</p>
+<p class="hint">Немає акаунта? <a href="{html.escape(signup_url)}" target="_blank" rel="noopener">Зареєструйтесь на eBay</a>, потім увійдіть нижче.</p>
 
 <form method="post" action="/ebay/agent/login">
   <input type="hidden" name="token" value="{html.escape(token)}"/>
-  <label for="domain">Регіон eBay</label>
-  <select id="domain" name="domain">{options}</select>
+  <input type="hidden" name="domain" value="{html.escape(selected_domain)}"/>
   <label for="email">Email / логін eBay (необов'язково, якщо входите вручну в Chrome)</label>
   <input id="email" name="email" type="text" autocomplete="username" placeholder="email@example.com"/>
   <label for="password">Пароль (необов'язково; не зберігається на сервері)</label>

@@ -226,23 +226,26 @@ async def ebay_prepare(agent, request):
             page.set_default_timeout(_timeout_ms("MAC_AGENT_STEP_TIMEOUT_MS", 10_000))
 
             with trace.stage("item_navigation"):
+                cur_url = (page.url or "").lower()
+                if not cur_url.startswith(f"https://www.{host}"):
+                    try:
+                        await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=15_000)
+                        await page.wait_for_timeout(350)
+                    except Exception:
+                        pass
                 resp = await page.goto(
                     request.item_url,
                     wait_until="domcontentloaded",
                     timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
                 )
-                title_txt = ""
-                try:
-                    title_txt = (await page.title() or "").lower()
-                except Exception:
-                    pass
-                if "error page" in title_txt or "something went wrong" in (await page.content()).lower():
-                    await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=15_000)
-                    await page.wait_for_timeout(500)
-                    resp = await page.goto(
-                        request.item_url,
-                        wait_until="domcontentloaded",
-                        timeout=_timeout_ms("MAC_AGENT_NAV_TIMEOUT_MS", 25_000),
+                page_html_low = (await page.content()).lower()
+                if "something went wrong on our end" in page_html_low or "error page" in (await page.title() or "").lower():
+                    return agent._response(
+                        trace,
+                        ok=False,
+                        code="blocked",
+                        message="eBay тимчасово показав сторінку захисту (Something went wrong). Спробуйте ще раз через хвилину.",
+                        domain=host,
                     )
             status = getattr(resp, "status", None)
             if status == 404:
