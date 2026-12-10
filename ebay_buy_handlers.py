@@ -32,10 +32,12 @@ def _local_checkout_enabled() -> bool:
 
 
 def _resolve_ebay_buyer_account_id(requester_id: int, config: Config) -> str:
-    env_buyer = (os.getenv("EBAY_BUYER_CHAT_ID") or os.getenv("VINTED_BUYER_CHAT_ID") or "").strip()
+    env_buyer = (os.getenv("EBAY_BUYER_CHAT_ID") or "").strip()
     if env_buyer.isdigit():
         return f"c{env_buyer}"
-    owner = getattr(config, "owner_client_chat_id", None) or getattr(config, "owner_chat_id", None) or requester_id
+    if requester_id:
+        return f"c{int(requester_id)}"
+    owner = getattr(config, "owner_client_chat_id", None) or getattr(config, "owner_chat_id", None)
     return f"c{int(owner)}"
 
 

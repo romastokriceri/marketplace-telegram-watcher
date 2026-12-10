@@ -150,13 +150,14 @@ async def ebay_session_check(agent, account_id: str, domain: str):
     if not host:
         return SessionCheckResponse(ok=False, code="bad_domain", message="Невірний домен eBay.")
 
+    key = f"{account_id}-{EBAY_PROFILE_DOMAIN}"
     lease = await agent.acquire_profile(account_id, EBAY_PROFILE_DOMAIN)
     if lease is None:
         return SessionCheckResponse(ok=False, code="profile_busy", message="Профіль зайнятий.")
 
     try:
         async with lease:
-            context = await agent._launch_profile(account_id, EBAY_PROFILE_DOMAIN)
+            context = await agent._profile_context(key, account_id, EBAY_PROFILE_DOMAIN)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto(f"https://www.{host}/", wait_until="domcontentloaded", timeout=20_000)
