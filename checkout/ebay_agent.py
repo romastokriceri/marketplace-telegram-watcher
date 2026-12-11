@@ -326,7 +326,7 @@ async def ebay_prepare(agent, request):
                 checkout_id=checkout_id,
                 domain=host,
                 screenshot_saved=await agent._screenshot(page, request.request_id),
-                summary=summary,
+                summary=summary.model_dump() if hasattr(summary, "model_dump") else summary,
             )
     except ProfileLaunchError as exc:
         return agent._response(
