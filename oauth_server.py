@@ -818,7 +818,7 @@ def _render_ebay_agent_connect_form(
     ebay_linked: bool,
     ebay_user_id: str | None,
     ebay_auth_url: str | None,
-    selected_domain: str = "ebay.de",
+    selected_domain: str = "ebay.com",
     status_msg: str = "",
     status_ok: bool = False,
 ) -> HTMLResponse:
@@ -836,7 +836,7 @@ def _render_ebay_agent_connect_form(
     else:
         oauth_block = ""
 
-    signup_url = "https://signup.ebay.de/pa/crte"
+    signup_url = "https://signup.ebay.com/pa/crte"
     status_block = ""
     if status_msg:
         cls = "ok" if status_ok else "err"
@@ -871,7 +871,7 @@ def _render_ebay_agent_connect_form(
 @app.get("/ebay/agent/connect", response_class=HTMLResponse)
 async def ebay_agent_connect_page(
     token: str | None = Query(default=None),
-    domain: str = Query(default="ebay.de"),
+    domain: str = Query(default="ebay.com"),
 ) -> HTMLResponse:
     if not token:
         return _page("Помилка", "<h1>Немає токена</h1><p>Відкрийте посилання з Telegram.</p>", 400)
@@ -881,7 +881,7 @@ async def ebay_agent_connect_page(
 
     from checkout.ebay_selectors import normalize_ebay_host
 
-    dom = normalize_ebay_host(domain) or "ebay.de"
+    dom = normalize_ebay_host(domain) or "ebay.com"
     ebay_linked, ebay_user_id, auth_url = await _load_ebay_profile_summary(chat_id)
     return _render_ebay_agent_connect_form(
         token=token,
@@ -895,7 +895,7 @@ async def ebay_agent_connect_page(
 @app.post("/ebay/agent/login", response_class=HTMLResponse)
 async def ebay_agent_login_submit(
     token: str = Form(...),
-    domain: str = Form(default="ebay.de"),
+    domain: str = Form(default="ebay.com"),
     email: str = Form(default=""),
     password: str = Form(default=""),
 ) -> HTMLResponse:
@@ -906,7 +906,7 @@ async def ebay_agent_login_submit(
     import mac_client
     from checkout.ebay_selectors import normalize_ebay_host
 
-    dom = normalize_ebay_host(domain) or "ebay.de"
+    dom = normalize_ebay_host(domain) or "ebay.com"
     account_id = f"c{chat_id}"
     try:
         res = await asyncio.wait_for(
@@ -938,7 +938,7 @@ async def ebay_agent_login_submit(
 @app.post("/ebay/agent/check", response_class=HTMLResponse)
 async def ebay_agent_check_submit(
     token: str = Form(...),
-    domain: str = Form(default="ebay.de"),
+    domain: str = Form(default="ebay.com"),
 ) -> HTMLResponse:
     chat_id = verify_token(token, config.oauth_state_secret)
     if chat_id is None:
@@ -947,7 +947,7 @@ async def ebay_agent_check_submit(
     import mac_client
     from checkout.ebay_selectors import normalize_ebay_host
 
-    dom = normalize_ebay_host(domain) or "ebay.de"
+    dom = normalize_ebay_host(domain) or "ebay.com"
     account_id = f"c{chat_id}"
     try:
         res = await asyncio.wait_for(

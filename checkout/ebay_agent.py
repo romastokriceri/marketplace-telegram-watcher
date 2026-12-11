@@ -536,21 +536,60 @@ async def ebay_login(agent, account_id: str, domain: str, email: str = "", passw
             await _dismiss_ebay_cookies(page)
             if email and password:
                 try:
-                    uid = page.locator("input#userid").first
-                    await uid.wait_for(state="visible", timeout=5_000)
-                    await uid.fill(email)
-                    cont = page.locator("button#signin-continue-btn").first
-                    if await cont.is_visible():
-                        await cont.click()
-                    pw = page.locator("input#pass").first
-                    await pw.wait_for(state="visible", timeout=8_000)
-                    await pw.fill(password)
-                    sgn = page.locator("button#sgnBt").first
-                    if await sgn.is_visible():
-                        await sgn.click()
-                    await page.wait_for_timeout(3_000)
-                except Exception:
-                    pass
+                    uid, uid_sel = await _first_visible(
+                        page,
+                        ("input#userid", "input[name='userid']", "input[autocomplete='username']", "input[type='email']"),
+                        timeout_ms=6_000,
+                    )
+                    if uid is not None:
+                        print(f"[ebay:login] userid matched={uid_sel}", flush=True)
+                        await uid.click()
+                        await uid.fill(email)
+                        cont, cont_sel = await _first_visible(
+                            page,
+                            (
+                                "button#signin-continue-btn",
+                                "#signin-continue-btn",
+                                "button[name='signin-continue-btn']",
+                                "button[type='submit']",
+                            ),
+                            timeout_ms=2_000,
+                        )
+                        if cont is not None:
+                            print(f"[ebay:login] continue matched={cont_sel}", flush=True)
+                            await cont.click()
+                        else:
+                            await uid.press("Enter")
+
+                    pw, pw_sel = await _first_visible(
+                        page,
+                        (
+                            "input#pass",
+                            "input[name='pass']",
+                            "input[type='password']",
+                            "input[autocomplete='current-password']",
+                        ),
+                        timeout_ms=12_000,
+                    )
+                    if pw is not None:
+                        print(f"[ebay:login] password matched={pw_sel}", flush=True)
+                        await pw.click()
+                        await pw.fill(password)
+                        sgn, sgn_sel = await _first_visible(
+                            page,
+                            ("button#sgnBt", "#sgnBt", "button[name='sgnBt']", "button[type='submit']"),
+                            timeout_ms=2_000,
+                        )
+                        if sgn is not None:
+                            print(f"[ebay:login] submit matched={sgn_sel}", flush=True)
+                            await sgn.click()
+                        else:
+                            await pw.press("Enter")
+                        await page.wait_for_timeout(3_000)
+                    else:
+                        print(f"[ebay:login] password input not visible url={urlparse(page.url).path}", flush=True)
+                except Exception as exc:
+                    print(f"[ebay:login] form step error={type(exc).__name__}", flush=True)
 
             if await _is_ebay_logged_in(page):
                 return SessionCheckResponse(

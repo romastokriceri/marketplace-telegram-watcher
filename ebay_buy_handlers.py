@@ -169,10 +169,10 @@ async def ebay_buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not item_id:
         await update.effective_message.reply_text("Не вдалося знайти номер лоту eBay (/itm/... або 9-15 цифр).")
         return
-    host = host_from_ebay_item_url(raw) or "ebay.de"
+    host = host_from_ebay_item_url(raw) or "ebay.com"
     from checkout.ebay_selectors import EBAY_SUPPORTED_HOSTS
 
-    market = EBAY_SUPPORTED_HOSTS.get(host, "de")
+    market = EBAY_SUPPORTED_HOSTS.get(host, "us")
     item_url = f"https://www.{host}/itm/{item_id}"
     await _run_ebay_prepare(update.effective_message, context, config, user.chat_id, item_id, market, item_url)
 
