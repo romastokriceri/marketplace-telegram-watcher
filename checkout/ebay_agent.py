@@ -7,6 +7,7 @@ Reuses the persistent Chrome profile manager and parking/pay safeguards from
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 from urllib.parse import urlparse
@@ -256,7 +257,7 @@ async def ebay_prepare(agent, request):
 
             await _dismiss_ebay_cookies(page)
             logged_in = await _is_ebay_logged_in(page)
-            if _debug_enabled():
+            if os.getenv("MAC_AGENT_DEBUG", "").strip() == "1":
                 print(f"[ebay:prepare] url={page.url} host={host} logged_in={logged_in}", flush=True)
             if not logged_in:
                 return agent._response(
