@@ -255,7 +255,10 @@ async def ebay_prepare(agent, request):
                 )
 
             await _dismiss_ebay_cookies(page)
-            if not await _is_ebay_logged_in(page):
+            logged_in = await _is_ebay_logged_in(page)
+            if _debug_enabled():
+                print(f"[ebay:prepare] url={page.url} host={host} logged_in={logged_in}", flush=True)
+            if not logged_in:
                 return agent._response(
                     trace,
                     ok=False,

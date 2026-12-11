@@ -108,7 +108,6 @@ EBAY_SIGNIN_SELECTORS: tuple[str, ...] = (
     ".gh-identity a[href*='SignIn']",
     ".gh-identity a[href*='signin.ebay']",
     "#gh-ug a[href*='signin']",
-    "a[href*='signin.ebay.']",
     "#signin-form",
     "input#userid",
 )
