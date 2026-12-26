@@ -392,7 +392,8 @@ def build_action_button(
     if platform == "ebay":
         is_auction = (item.listing_type or "FIXED_PRICE").upper() == "AUCTION"
         provider = os.getenv("EBAY_SNIPER_PROVIDER", "").strip().lower()
-        if is_auction and provider == "bidslammer_api":
+        from snipe.provider import is_bidslammer_configured
+        if is_auction and is_bidslammer_configured(provider):
             return InlineKeyboardButton(
                 text="🎯 Снайпити",
                 callback_data=f"snipe:ask:{item.item_id}:{_ebay_marketplace_from_item(item)}",

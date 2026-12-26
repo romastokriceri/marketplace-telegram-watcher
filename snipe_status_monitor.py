@@ -24,6 +24,7 @@ from telegram.ext import Application
 import snipes_db
 from config import Config
 from snipe import bidslammer_adapter
+from snipe.provider import is_bidslammer_configured
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 300
@@ -172,7 +173,7 @@ async def _recover_stale(
 async def _poll_once(
     application: Application, config: Config, misses: dict[int, int] | None = None
 ) -> None:
-    if config.ebay_sniper_provider != "bidslammer_api":
+    if not is_bidslammer_configured(config.ebay_sniper_provider):
         return
     if misses is None:
         misses = _MISSES

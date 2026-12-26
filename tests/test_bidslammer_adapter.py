@@ -41,3 +41,33 @@ def test_status_only_marks_documented_success_as_win(monkeypatch):
     monkeypatch.setattr(adapter.httpx, "get", fake_get)
     result = adapter.check_status("12345678901")
     assert result.terminal and result.won
+
+
+def test_status_temporary_error_is_not_a_loss(monkeypatch):
+    def fake_get(url, *, params, timeout):
+        return httpx.Response(200, json={"bidResult": {"success": 0, "status": "error", "message": "try later"}})
+
+    monkeypatch.setenv("BIDSLAMMER_API_KEY", "not-a-real-key")
+    monkeypatch.setattr(adapter.httpx, "get", fake_get)
+    result = adapter.check_status("12345678901")
+    assert not result.terminal and not result.won
+
+
+def test_status_missing_success_is_not_a_loss(monkeypatch):
+    def fake_get(url, *, params, timeout):
+        return httpx.Response(200, json={"bidResult": {"status": "Lost"}})
+
+    monkeypatch.setenv("BIDSLAMMER_API_KEY", "not-a-real-key")
+    monkeypatch.setattr(adapter.httpx, "get", fake_get)
+    result = adapter.check_status("12345678901")
+    assert not result.terminal
+
+
+def test_status_explicit_non_win_is_terminal(monkeypatch):
+    def fake_get(url, *, params, timeout):
+        return httpx.Response(200, json={"bidResult": {"success": 0, "status": "Outbid", "message": "lost"}})
+
+    monkeypatch.setenv("BIDSLAMMER_API_KEY", "not-a-real-key")
+    monkeypatch.setattr(adapter.httpx, "get", fake_get)
+    result = adapter.check_status("12345678901")
+    assert result.terminal and not result.won

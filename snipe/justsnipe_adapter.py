@@ -25,7 +25,8 @@ def verify_api_key(api_key: str) -> tuple[bool, str]:
     cleaned = (api_key or "").strip()
     if not cleaned:
         return False, "Дані доступу JustSnipe порожні."
-    return True, "Формат доступу JustSnipe збережено (очікує живої перевірки сесії)."
+    # Not connected yet: never tell the user the credentials are working.
+    return False, "Інтеграцію JustSnipe ще не підключено. Скористайтесь BidSlammer."
 
 
 def add(

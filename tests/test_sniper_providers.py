@@ -3,6 +3,15 @@ from decimal import Decimal
 from snipe import bidslammer_adapter, justsnipe_adapter, myibidder_adapter, provider
 
 
+def test_is_bidslammer_configured_aliases_and_empty():
+    assert provider.is_bidslammer_configured("bidslammer") is True
+    assert provider.is_bidslammer_configured("bidslammer_api") is True
+    assert provider.is_bidslammer_configured(" BidSlammer ") is True
+    assert provider.is_bidslammer_configured("") is False
+    assert provider.is_bidslammer_configured(None) is False
+    assert provider.is_bidslammer_configured("myibidder") is False
+
+
 def test_provider_router_returns_expected_adapters():
     assert provider.get_adapter("bidslammer_api") is bidslammer_adapter
     assert provider.get_adapter("myibidder") is myibidder_adapter
@@ -15,7 +24,7 @@ def test_provider_router_returns_expected_adapters():
 def test_backup_adapters_share_contract():
     for mod in (myibidder_adapter, justsnipe_adapter):
         ok, _ = mod.verify_api_key("user:pass")
-        assert ok is True
+        assert ok is False  # not connected yet: must never claim credentials work
         ok_empty, _ = mod.verify_api_key("")
         assert ok_empty is False
 

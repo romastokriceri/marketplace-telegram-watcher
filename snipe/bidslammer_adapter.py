@@ -349,14 +349,17 @@ def check_status(item_id: str, *, api_key: str | None = None) -> SnipeStatus:
     message = str(bid_result.get("message") or "")
     if str(success) == "1":
         return SnipeStatus(True, won=True, status=status, message=message)
-    # Documented pending status is not a loss. Any non-pending final response
-    # is a terminal non-win and retains the provider's reason verbatim.
-    if status.strip().lower() in {"", "pending", "scheduled", "active"}:
-        return SnipeStatus(False, status="pending")
-    return SnipeStatus(
-        True, won=False, status=status, message=message,
-        error_code=_error_code(bid_result),
-    )
+    # A non-win is terminal only when the provider explicitly reports
+    # success == 0 with a concrete final status. Missing fields, pending-like
+    # states and error/unknown states stay non-terminal, so a temporary
+    # provider problem can never be recorded as a loss.
+    status_key = status.strip().lower()
+    if str(success) == "0" and status_key not in {"", "pending", "scheduled", "active", "error", "unknown"}:
+        return SnipeStatus(
+            True, won=False, status=status, message=message,
+            error_code=_error_code(bid_result),
+        )
+    return SnipeStatus(False, status="pending", message=message)
 
 
 def verify_api_key(api_key: str) -> tuple[bool, str]:

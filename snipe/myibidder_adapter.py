@@ -25,7 +25,8 @@ def verify_api_key(api_key: str) -> tuple[bool, str]:
     cleaned = (api_key or "").strip()
     if not cleaned:
         return False, "Дані доступу Myibidder порожні."
-    return True, "Формат доступу Myibidder збережено (очікує живої перевірки сесії)."
+    # Not connected yet: never tell the user the credentials are working.
+    return False, "Інтеграцію Myibidder ще не підключено. Скористайтесь BidSlammer."
 
 
 def add(

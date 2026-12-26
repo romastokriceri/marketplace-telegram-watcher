@@ -29,6 +29,7 @@ import stats
 from config import Config
 from ebay_token import ensure_fresh_token
 from ebay_trading import EbayTradingError, get_item_status
+from snipe.provider import is_bidslammer_configured
 # _require_access вже реалізує "перевір доступ і сама відповідь на відмову"
 # — перевикористовуємо, а не дублюємо той самий патерн.
 from telegram_bot import _require_access
@@ -339,7 +340,7 @@ async def snipe_ask_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if user is None:
         return
     config: Config = context.application.bot_data["config"]
-    if config.ebay_sniper_provider != "bidslammer_api" or not config.enable_buy_button:
+    if not is_bidslammer_configured(config.ebay_sniper_provider) or not config.enable_buy_button:
         return
     match = SNIPE_ASK_RE.match(query.data or "")
     if not match:
@@ -659,7 +660,7 @@ async def cancel_snipe_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
 def register(application) -> None:
     config = application.bot_data["config"]
-    if config.ebay_sniper_provider != "bidslammer_api" or not config.enable_buy_button:
+    if not is_bidslammer_configured(config.ebay_sniper_provider) or not config.enable_buy_button:
         return
     snipes_db.init_db(config.snipes_db_path)
     # Nothing can be in flight right after start, so any leftover 'pending'

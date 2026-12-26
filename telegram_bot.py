@@ -2920,7 +2920,8 @@ async def run_bot() -> None:
     await application.start()
     await application.updater.start_polling()
     status_monitor_task = None
-    if config.ebay_sniper_provider == "bidslammer_api":
+    from snipe.provider import is_bidslammer_configured
+    if is_bidslammer_configured(config.ebay_sniper_provider):
         from snipe_status_monitor import run as run_snipe_status_monitor
 
         status_monitor_task = asyncio.create_task(
