@@ -697,13 +697,15 @@ class Scheduler:
             if not self._owner_can_receive(watch):
                 continue
             tag = AI_REJECTED_TAG if not relevant else watch.tag or None
-            destination = self._post_destination(watch, group.platform, relevant, item)
+            bot_token, chat_id, thread_id = self._resolve_feed_target(
+                watch, group.platform, relevant, item
+            )
             posted = await post_item(
                 item,
-                self.config.telegram_bot_token,
-                str(destination[0]),
+                bot_token,
+                chat_id,
                 tag=tag,
-                message_thread_id=destination[1],
+                message_thread_id=thread_id,
                 purchase_intents_db_path=self.config.purchase_intents_db_path,
                 enable_buy_button=self.config.enable_buy_button,
             )
@@ -759,6 +761,37 @@ class Scheduler:
         ):
             return watch.owner_chat_id, None
 
+    def _resolve_feed_target(
+        self, watch: Watch, platform: str, relevant: bool, item: Item | None = None
+    ) -> tuple[str, str, int | None]:
+        """Resolve (bot_token, chat_id, message_thread_id) for posting an item.
+
+        When FEED_ROUTING_MODE=split_bots, Vinted and eBay items are routed to
+        their dedicated feed bots (direct chats, no topic_id) if configured.
+        Otherwise falls back to the main bot and group/topic destination.
+        """
+        mode = getattr(self.config, "feed_routing_mode", "main")
+        if mode == "split_bots":
+            if platform == "vinted":
+                token = getattr(self.config, "vinted_feed_bot_token", "")
+                if token:
+                    chat_id = getattr(self.config, "vinted_feed_chat_id", "") or str(
+                        watch.owner_chat_id
+                    )
+                    return token, chat_id, None
+            elif platform == "ebay":
+                token = getattr(self.config, "ebay_feed_bot_token", "")
+                if token:
+                    chat_id = getattr(self.config, "ebay_feed_chat_id", "") or str(
+                        watch.owner_chat_id
+                    )
+                    return token, chat_id, None
+
+        dest_chat_id, thread_id = self._post_destination(
+            watch, platform, relevant, item
+        )
+        return self.config.telegram_bot_token, str(dest_chat_id), thread_id
+
         topic_key = platform if relevant else "ai_rejected"
         destination = group_topics.get_destination(
             watch.owner_chat_id,
@@ -786,6 +819,37 @@ class Scheduler:
                 return fallback_destination
 
         return watch.owner_chat_id, None
+
+    def _resolve_feed_target(
+        self, watch: Watch, platform: str, relevant: bool, item: Item | None = None
+    ) -> tuple[str, str, int | None]:
+        """Resolve (bot_token, chat_id, message_thread_id) for posting an item.
+
+        When FEED_ROUTING_MODE=split_bots, Vinted and eBay items are routed to
+        their dedicated feed bots (direct chats, no topic_id) if configured.
+        Otherwise falls back to the main bot and group/topic destination.
+        """
+        mode = getattr(self.config, "feed_routing_mode", "main")
+        if mode == "split_bots":
+            if platform == "vinted":
+                token = getattr(self.config, "vinted_feed_bot_token", "")
+                if token:
+                    chat_id = getattr(self.config, "vinted_feed_chat_id", "") or str(
+                        watch.owner_chat_id
+                    )
+                    return token, chat_id, None
+            elif platform == "ebay":
+                token = getattr(self.config, "ebay_feed_bot_token", "")
+                if token:
+                    chat_id = getattr(self.config, "ebay_feed_chat_id", "") or str(
+                        watch.owner_chat_id
+                    )
+                    return token, chat_id, None
+
+        dest_chat_id, thread_id = self._post_destination(
+            watch, platform, relevant, item
+        )
+        return self.config.telegram_bot_token, str(dest_chat_id), thread_id
 
     def _owner_can_receive(self, watch: Watch) -> bool:
         if not watch.owner_chat_id:

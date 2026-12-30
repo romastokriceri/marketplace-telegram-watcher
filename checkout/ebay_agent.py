@@ -445,6 +445,12 @@ async def ebay_pay(agent, checkout_id: str, request):
                 message="Кнопка Confirm and pay недоступна.",
                 checkout_id=checkout_id,
             )
+        if await pay_loc.is_disabled():
+            return PayResponse(
+                ok=False, code="payment_method_required",
+                message="Кнопка Confirm and pay неактивна — додайте або виберіть картку в акаунті eBay.",
+                checkout_id=checkout_id,
+            )
 
         if _pay_dry():
             return PayResponse(

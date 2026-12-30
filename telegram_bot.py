@@ -2901,6 +2901,33 @@ class _SuppressCancelledShutdown(logging.Filter):
         return True
 
 
+def _build_feed_bot_application(token: str, config: Config, platform: str) -> Application:
+    """Lightweight Telegram Application for a dedicated Vinted/eBay feed bot.
+
+    Handles /start and inline buy-button callbacks so purchases work directly
+    inside the feed chat without jumping back to the main bot.
+    """
+    app = Application.builder().token(token).build()
+
+    async def _feed_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_message is None:
+            return
+        label = "Vinted" if platform == "vinted" else "eBay"
+        await update.effective_message.reply_text(
+            f"👋 Це фід-бот для нових лотів {label}.\n"
+            "Керування пошуками та налаштуваннями — в основному боті."
+        )
+
+    app.add_handler(CommandHandler("start", _feed_start))
+    if platform == "vinted":
+        register_buy_handlers(app, config)
+    elif platform == "ebay":
+        from ebay_buy_handlers import register_ebay_buy_handlers
+
+        register_ebay_buy_handlers(app, config)
+    return app
+
+
 async def run_bot() -> None:
     """Async entrypoint — сумісний з asyncio.gather в run.py (без run_polling())."""
     config = load_config()
@@ -2919,6 +2946,20 @@ async def run_bot() -> None:
     await application.initialize()
     await application.start()
     await application.updater.start_polling()
+
+    feed_apps: list[Application] = []
+    if getattr(config, "feed_routing_mode", "main") == "split_bots":
+        for platform, token in (
+            ("vinted", getattr(config, "vinted_feed_bot_token", "")),
+            ("ebay", getattr(config, "ebay_feed_bot_token", "")),
+        ):
+            if token and token != config.telegram_bot_token:
+                f_app = _build_feed_bot_application(token, config, platform)
+                await f_app.initialize()
+                await f_app.start()
+                await f_app.updater.start_polling()
+                feed_apps.append(f_app)
+                logger.info("Feed bot polling started for platform=%s", platform)
     status_monitor_task = None
     from snipe.provider import is_bidslammer_configured
     if is_bidslammer_configured(config.ebay_sniper_provider):
@@ -2933,6 +2974,20 @@ async def run_bot() -> None:
     except asyncio.CancelledError:
         logger.info("Telegram bot task cancelled — shutting down")
     finally:
+        for f_app in feed_apps:
+            try:
+                if f_app.updater.running:
+                    await f_app.updater.stop()
+            except asyncio.CancelledError:
+                pass
+            try:
+                await f_app.stop()
+            except asyncio.CancelledError:
+                pass
+            try:
+                await f_app.shutdown()
+            except asyncio.CancelledError:
+                pass
         if status_monitor_task is not None:
             status_monitor_task.cancel()
             try:

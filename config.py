@@ -107,6 +107,11 @@ class Config:
     omnirouter_models: list[str] | None = None
     ai_model: str = "auto"
     checkout_metrics_db_path: str = "data/checkout_metrics.db"
+    feed_routing_mode: str = "main"
+    vinted_feed_bot_token: str = ""
+    ebay_feed_bot_token: str = ""
+    vinted_feed_chat_id: str = ""
+    ebay_feed_chat_id: str = ""
 
 
 def load_config() -> Config:
@@ -209,4 +214,11 @@ def load_config() -> Config:
         checkout_metrics_db_path=os.getenv(
             "CHECKOUT_METRICS_DB_PATH", "data/checkout_metrics.db"
         ),
+        feed_routing_mode=(
+            os.getenv("FEED_ROUTING_MODE", "main").strip().lower() or "main"
+        ),
+        vinted_feed_bot_token=os.getenv("VINTED_FEED_BOT_TOKEN", "").strip(),
+        ebay_feed_bot_token=os.getenv("EBAY_FEED_BOT_TOKEN", "").strip(),
+        vinted_feed_chat_id=os.getenv("VINTED_FEED_CHAT_ID", "").strip(),
+        ebay_feed_chat_id=os.getenv("EBAY_FEED_CHAT_ID", "").strip(),
     )
